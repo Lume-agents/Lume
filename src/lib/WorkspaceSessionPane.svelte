@@ -513,6 +513,11 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     !/^functions\s*[·:]\s*(?:create_goal|get_goal|update_goal)$/i.test(activity.title.trim())
     && !isGenericAnalysisPlaceholder(activity)
   ));
+  // The session often runs in a subfolder (src-tauri) of the project it edits, so its parent counts as the project too.
+  const projectRoots = $derived.by(() => {
+    const directory = session.workingDirectory?.replace(/[\\/]+$/, "");
+    return directory ? [directory, directory.replace(/[\\/][^\\/]*$/, "")] : [];
+  });
   const entries = $derived.by(() => buildConversationEntries(
     session,
     chatActivities,
@@ -3043,7 +3048,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
                       {#each changedFiles as file}
                         <button class="changed-file" type="button" title={tr(`Review ${file.path}`, `Revisar ${file.path}`)} onclick={() => onOpenReview?.(file.path)}>
                           <FileTypeIcon path={file.path} />
-                          <span>{displayFileChangePath(file.path)}</span>
+                          <span>{displayFileChangePath(file.path, projectRoots)}</span>
                           {#if file.added > 0 || file.removed > 0}<b class="added">+{file.added}</b><b class="removed">-{file.removed}</b>{/if}
                           <LumeIcon name="chevron-down" size={12} />
                         </button>

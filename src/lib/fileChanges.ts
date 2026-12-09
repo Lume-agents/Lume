@@ -4,11 +4,19 @@ export interface FileChangeSummary {
   removed: number;
 }
 
-export function displayFileChangePath(path: string): string {
+/** A file outside the project keeps its full path; `roots` are the folders that count as the project. */
+export function displayFileChangePath(path: string, roots: string[] = []): string {
   const normalized = path.trim();
   const isExternal =
     /^(?:[a-z]:[\\/]|[\\/]{1,2}|\.\.[\\/])/i.test(normalized);
-  if (isExternal) return normalized;
+  if (isExternal) {
+    const flat = normalized.replace(/\\/g, "/");
+    const inside = roots.some((root) => {
+      const base = root.replace(/\\/g, "/").replace(/\/+$/, "");
+      return base && flat.toLowerCase().startsWith(`${base.toLowerCase()}/`);
+    });
+    if (!inside) return normalized;
+  }
   return normalized.split(/[\\/]/).pop() || normalized;
 }
 
@@ -182,14 +190,16 @@ export function addFileChanges(
 }
 
 /**
- * A final response can name a file without its folder ("ActivityTraceGroup.svelte"), and that mention reaches the
- * list next to the edit of the same file ("src/lib/ActivityTraceGroup.svelte"). A bare name joins the one path it
- * stands for; when two folders hold a file with that name it is left as it is.
+ * A final response can name a file without its folder ("ActivityTraceGroup.svelte") or with a path relative to a
+ * folder the session does not run in ("src/lib/ActivityTraceGroup.svelte"), and that mention reaches the list next
+ * to the edit of the same file, which carries the full path. A relative path joins the one longer path it stands
+ * for; when two folders hold a file that ends the same way it is left as it is.
  */
 function absorbBareNames(list: FileChangeSummary[]): void {
+  const absolute = (path: string) => /^(?:[a-z]:\/|\/)/i.test(path);
   for (const bare of [...list]) {
-    if (bare.path.includes("/")) continue;
-    const owners = list.filter((other) => other !== bare && other.path.endsWith(`/${bare.path}`));
+    if (absolute(bare.path)) continue;
+    const owners = list.filter((other) => other !== bare && other.path.length > bare.path.length && other.path.endsWith(`/${bare.path}`));
     if (owners.length !== 1) continue;
     owners[0].added = Math.max(owners[0].added, bare.added);
     owners[0].removed = Math.max(owners[0].removed, bare.removed);

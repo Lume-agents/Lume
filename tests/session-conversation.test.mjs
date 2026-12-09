@@ -425,6 +425,23 @@ test("a file the final response names without its folder is not listed twice", a
   assert.equal(twoFolders.length, 3, "a name two folders share stays on its own");
 });
 
+test("a file named relative to another folder joins the absolute path of its edit, and a project file shows only its name", async () => {
+  const { mergeFileChanges, displayFileChangePath } = await import("../src/lib/fileChanges.ts");
+  // The session runs in /work/app/src-tauri but edits files of the project above it.
+  const files = [{ path: "/work/app/src/lib/A.svelte", added: 7, removed: 6 }, { path: "/work/app/src/routes/+page.svelte", added: 8, removed: 8 }];
+  mergeFileChanges(files, [{ path: "src/lib/A.svelte", added: 0, removed: 0 }, { path: "+page.svelte", added: 0, removed: 0 }], "/work/app/src-tauri");
+  assert.deepEqual(files.map((file) => [file.path, file.added, file.removed]), [
+    ["/work/app/src/lib/A.svelte", 7, 6], ["/work/app/src/routes/+page.svelte", 8, 8],
+  ]);
+  const roots = ["/work/app/src-tauri", "/work/app"];
+  assert.equal(displayFileChangePath("/work/app/src/lib/A.svelte", roots), "A.svelte");
+  assert.equal(displayFileChangePath("/other/place/B.ts", roots), "/other/place/B.ts", "a file outside the project keeps its folder");
+  assert.equal(displayFileChangePath("src/lib/A.svelte"), "A.svelte");
+  const twoOwners = [{ path: "/w/a/src/x.ts", added: 1, removed: 0 }, { path: "/w/b/src/x.ts", added: 2, removed: 0 }];
+  mergeFileChanges(twoOwners, [{ path: "src/x.ts", added: 0, removed: 0 }]);
+  assert.equal(twoOwners.length, 3, "a relative path two folders could own stays on its own");
+});
+
 test("a message sent while the agent works is marked, for Claude's queue and for a Codex turn", async () => {
   const { SENT_DURING_TURN_TITLE } = await import("../src/lib/sessionConversation.ts");
   const activities = [

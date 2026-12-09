@@ -840,6 +840,7 @@ fn launch_claude_print_prompt(
         .spawn(move || {
             let _in_flight = in_flight;
             let mut child = child;
+            let mut _owned = crate::claude_control::OwnedProcess::new(child.id());
             let mut retries = OAUTH_RETRY_DELAYS.iter();
             // Two Claude processes refreshing the login together make one of them fail with a message that says
             // to retry in a minute. Retrying right away succeeds, so the person never sees it.
@@ -851,7 +852,10 @@ fn launch_claude_print_prompt(
                 };
                 thread::sleep(*delay);
                 match spawn_claude_prompt(&payload) {
-                    Ok(next) => child = next,
+                    Ok(next) => {
+                        _owned = crate::claude_control::OwnedProcess::new(next.id());
+                        child = next;
+                    }
                     Err(_) => break output,
                 }
             };

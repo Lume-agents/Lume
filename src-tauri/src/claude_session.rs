@@ -258,6 +258,8 @@ pub struct Live {
     pub controls: Controls,
     /// Held while a turn runs so background probes stay out of its way.
     in_flight: Mutex<Option<crate::launcher::InFlight>>,
+    /// Keeps discovery from listing this process as a session of its own.
+    _owned: crate::claude_control::OwnedProcess,
 }
 
 impl Live {
@@ -277,6 +279,7 @@ impl Live {
         let stdout = child.stdout.take().ok_or("Claude closed its output")?;
         let stderr = child.stderr.take();
         let stdin = child.stdin.take();
+        let owned = crate::claude_control::OwnedProcess::new(child.id());
         let live = Arc::new(Self {
             signature,
             stdin: Mutex::new(stdin),
@@ -288,6 +291,7 @@ impl Live {
             last_used: Mutex::new(Instant::now()),
             controls: Controls::default(),
             in_flight: Mutex::new(None),
+            _owned: owned,
         });
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         if let Some(mut stderr) = stderr {

@@ -100,12 +100,43 @@ fn probe_pids() -> &'static Mutex<HashSet<u32>> {
     PIDS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Discovery must not mistake a short-lived probe for a Claude session.
+fn owned_pids() -> &'static Mutex<HashSet<u32>> {
+    static PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    PIDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// A Claude process Lume started to run a prompt. Discovery would otherwise list it as a second Claude Code session
+/// in the same folder whenever its command line is not read the way the headless-resume check expects (as happens on
+/// Windows with the different ways Claude is installed). It is forgotten when this is dropped, so a reused PID is not.
+pub struct OwnedProcess(u32);
+
+impl OwnedProcess {
+    pub fn new(pid: u32) -> Self {
+        if let Ok(mut pids) = owned_pids().lock() {
+            pids.insert(pid);
+        }
+        Self(pid)
+    }
+}
+
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        if let Ok(mut pids) = owned_pids().lock() {
+            pids.remove(&self.0);
+        }
+    }
+}
+
+/// Discovery must not mistake a short-lived probe, or a prompt Lume itself is running, for a Claude session.
 pub fn is_probe_process(pid: u32) -> bool {
     probe_pids()
         .lock()
         .map(|pids| pids.contains(&pid))
         .unwrap_or(false)
+        || owned_pids()
+            .lock()
+            .map(|pids| pids.contains(&pid))
+            .unwrap_or(false)
 }
 
 /// The `initialize` response (`commands`, `models`, `agents`...), cached per folder.

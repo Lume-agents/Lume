@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use crate::domain::{
     AgentKind, AgentSession, HistoryEntry, MobileScope, PairedDevice, Preferences, ResultNote,
     ReviewDecision, ReviewDecisionKind, ReviewNote, SessionActivity, SessionControlOrigin,
-    SessionModelOverride, SessionNote, SessionStatus, WorkflowHistoryRecord,
+    SessionModelOverride, SessionNote, SessionResult, SessionStatus, WorkflowHistoryRecord,
 };
 
 pub struct Store {
@@ -168,8 +168,18 @@ impl Store {
                  );
                  CREATE INDEX IF NOT EXISTS idx_conversation_activities_thread
                     ON conversation_activities(thread_key, created_at ASC);
+                 CREATE TABLE IF NOT EXISTS conversation_results (
+                    thread_key TEXT NOT NULL,
+                    result_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY(thread_key, result_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_conversation_results_thread
+                    ON conversation_results(thread_key, created_at ASC);
                  -- omp JSONL is the conversation source; do not retain a second copy in Lume.
                  DELETE FROM conversation_activities WHERE thread_key LIKE 'omp:%';
+                 DELETE FROM conversation_results WHERE thread_key LIKE 'omp:%';
                  -- Claude's internal helper forks (recap, prompt suggestion) were once recorded as subagents named claude.
                  DELETE FROM conversation_activities
                     WHERE activity_id LIKE 'claude:%:subagent:%'
@@ -324,20 +334,25 @@ impl Store {
             .iter()
             .filter(|activity| Self::is_archivable_conversation_activity(activity))
             .collect::<Vec<_>>();
-        if durable.is_empty() {
+        if durable.is_empty() && session.results.is_empty() {
             return Ok(());
         }
-        let synced = self
-            .connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM conversation_event_sync WHERE thread_key = ?1)",
-                [&thread_key],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(|error| error.to_string())?;
+        let synced = if durable.is_empty() {
+            true
+        } else {
+            self.connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversation_event_sync WHERE thread_key = ?1)",
+                    [&thread_key],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|error| error.to_string())?
+        };
         // A thread is written in full the first time (so the events that already happened are kept too),
         // then only what is recent: the last few items, or anything newer than ten minutes before the newest stored one.
-        let start = if synced {
+        let start = if durable.is_empty() {
+            0
+        } else if synced {
             let newest = self
                 .connection
                 .query_row(
@@ -379,11 +394,24 @@ impl Store {
                 )
                 .map_err(|error| error.to_string())?;
         }
-        if !synced {
+        if !durable.is_empty() && !synced {
             transaction
                 .execute(
                     "INSERT OR IGNORE INTO conversation_event_sync(thread_key) VALUES (?1)",
                     [&thread_key],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        for result in &session.results {
+            let payload = serde_json::to_string(result).map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "INSERT INTO conversation_results(thread_key, result_id, payload, created_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(thread_key, result_id) DO UPDATE SET
+                        payload = excluded.payload,
+                        created_at = excluded.created_at",
+                    params![thread_key, result.id, payload, result.created_at],
                 )
                 .map_err(|error| error.to_string())?;
         }
@@ -743,6 +771,68 @@ impl Store {
             }
         }
         Ok(activities)
+    }
+
+    pub fn conversation_results(
+        &self,
+        session: &AgentSession,
+    ) -> Result<Vec<SessionResult>, String> {
+        let Some(thread_key) = Self::conversation_key(session) else {
+            return Ok(Vec::new());
+        };
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT payload FROM conversation_results
+                 WHERE thread_key = ?1 ORDER BY created_at ASC, result_id ASC",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([thread_key], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        let mut results = Vec::new();
+        for payload in rows {
+            let payload = payload.map_err(|error| error.to_string())?;
+            if let Ok(result) = serde_json::from_str::<SessionResult>(&payload) {
+                results.push(result);
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn recent_conversation_results(
+        &self,
+        session: &AgentSession,
+        limit: usize,
+    ) -> Result<Vec<SessionResult>, String> {
+        let Some(thread_key) = Self::conversation_key(session) else {
+            return Ok(Vec::new());
+        };
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT payload FROM (
+                    SELECT payload, created_at, result_id
+                    FROM conversation_results
+                    WHERE thread_key = ?1
+                    ORDER BY created_at DESC, result_id DESC
+                    LIMIT ?2
+                 ) ORDER BY created_at ASC, result_id ASC",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![thread_key, limit.max(1) as i64], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|error| error.to_string())?;
+        let mut results = Vec::new();
+        for payload in rows {
+            let payload = payload.map_err(|error| error.to_string())?;
+            if let Ok(result) = serde_json::from_str::<SessionResult>(&payload) {
+                results.push(result);
+            }
+        }
+        Ok(results)
     }
 
     pub fn conversation_activities_before(
@@ -1584,6 +1674,12 @@ impl Store {
                 [older_than],
             )
             .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "DELETE FROM conversation_results WHERE created_at < ?1",
+                [older_than],
+            )
+            .map_err(|error| error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -1692,6 +1788,8 @@ mod tests {
                 created_at: 1,
                 files: Vec::new(),
                 tests: Vec::new(),
+                duration_ms: None,
+                file_changes: Vec::new(),
             }],
             activities: Vec::new(),
             rate_limits: Vec::new(),
@@ -2224,6 +2322,107 @@ mod tests {
         assert_eq!(kept["result"]["total_count"], 75);
         assert_eq!(kept["result"]["items"][3]["number"], 3);
         assert!(kept["result"]["items"][3].get("body").is_none());
+    }
+
+    #[test]
+    fn conversation_results_persist_duration_and_file_changes_and_respect_purge_and_omp_exclusion() {
+        use crate::domain::FileChangeStat;
+        let store = Store::open(Path::new(":memory:")).expect("database");
+        let mut session = AgentSession {
+            id: "claude:thread-results".into(),
+            agent: AgentKind::ClaudeCode,
+            agent_label: "Claude Code".into(),
+            session_name: "Lume".into(),
+            project: "Lume".into(),
+            source: SessionSource::Cli,
+            source_app: None,
+            control_origin: SessionControlOrigin::Lume,
+            status: SessionStatus::WaitingForInput,
+            status_label: "Ready".into(),
+            started_at: "0".into(),
+            updated_at: 50_000,
+            process_id: None,
+            native_session_id: Some("thread-results".into()),
+            working_directory: Some("/work/lume".into()),
+            permission_profile: PermissionProfile {
+                mode: AccessMode::Custom,
+                label: "Sessão".into(),
+                approval_policy: "on-request".into(),
+                approvals_reviewer: None,
+                can_respond_from_lume: true,
+                available_actions: vec![PermissionAction::Deny],
+            },
+            pending_permission: None,
+            pending_question: None,
+            last_response: None,
+            results: vec![
+                SessionResult {
+                    id: "res-1".into(),
+                    response: "Primeiro turno.".into(),
+                    created_at: 10_000,
+                    files: vec!["src/a.rs".into()],
+                    tests: vec!["cargo test".into()],
+                    duration_ms: Some(9_000),
+                    file_changes: vec![FileChangeStat {
+                        path: "src/a.rs".into(),
+                        added: 12,
+                        removed: 4,
+                    }],
+                },
+                SessionResult {
+                    id: "res-2".into(),
+                    response: "Segundo turno.".into(),
+                    created_at: 50_000,
+                    files: vec!["src/b.rs".into()],
+                    tests: Vec::new(),
+                    duration_ms: Some(15_000),
+                    file_changes: vec![FileChangeStat {
+                        path: "src/b.rs".into(),
+                        added: 3,
+                        removed: 1,
+                    }],
+                },
+            ],
+            activities: Vec::new(),
+            rate_limits: Vec::new(),
+            rate_limits_error: None,
+            prompt_token_usage: Vec::new(),
+            forked_from: None,
+            remote: None,
+        };
+        store.save_session(&session).expect("save");
+
+        let all = store.conversation_results(&session).expect("all results");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].duration_ms, Some(9_000));
+        assert_eq!(
+            all[0].file_changes,
+            vec![FileChangeStat {
+                path: "src/a.rs".into(),
+                added: 12,
+                removed: 4,
+            }]
+        );
+        let recent = store
+            .recent_conversation_results(&session, 1)
+            .expect("recent results");
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, "res-2");
+        assert_eq!(recent[0].duration_ms, Some(15_000));
+
+        store.purge_history(20_000).expect("purge old results");
+        let after_purge = store.conversation_results(&session).expect("after purge");
+        assert_eq!(after_purge.len(), 1);
+        assert_eq!(after_purge[0].id, "res-2");
+
+        // OMP conversations must never persist results.
+        session.agent = AgentKind::Omp;
+        session.id = "omp:thread-results".into();
+        store.save_session(&session).expect("omp save");
+        assert!(store
+            .conversation_results(&session)
+            .expect("omp results")
+            .is_empty());
     }
 
 }

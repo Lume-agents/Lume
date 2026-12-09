@@ -269,8 +269,16 @@ export function buildConversationEntries(
     });
   }
 
+  const earliestConversationAt = entries.find((entry) =>
+    entry.activity.kind === "prompt" || entry.activity.kind === "message"
+  )?.activity.createdAt;
+
   for (const result of session?.results ?? []) {
     const resultFiles = summarizeFileChanges(result.response, result.files, session?.workingDirectory);
+    if (result.fileChanges?.length) {
+      mergeFileChanges(resultFiles, result.fileChanges, session?.workingDirectory);
+    }
+    const durationMs = result.durationMs ?? durationFromPrompt(result.createdAt);
     const responseKey = textKey(result.response);
     const matchingMessage = entries.findLast((entry) =>
       entry.activity.kind === "message"
@@ -288,13 +296,17 @@ export function buildConversationEntries(
         matchingMessage.activity.status = "completed";
       }
       mergeFileChanges(matchingMessage.files, resultFiles, session?.workingDirectory);
-      matchingMessage.durationMs = durationFromPrompt(result.createdAt);
+      matchingMessage.durationMs = durationMs;
       matchingMessage.isFinalResponse = true;
       matchingMessage.activity.files = Array.from(new Set([
         ...matchingMessage.activity.files,
         ...result.files,
+        ...resultFiles.map((file) => file.path),
       ]));
-    } else if (result.response || resultFiles.length) {
+    } else if (
+      (result.response || resultFiles.length)
+      && (earliestConversationAt === undefined || result.createdAt >= earliestConversationAt)
+    ) {
       entries.push({
         id: `result:${result.id}`,
         activity: {
@@ -304,11 +316,14 @@ export function buildConversationEntries(
           detail: result.response || undefined,
           status: "completed",
           createdAt: result.createdAt,
-          files: result.files,
+          files: Array.from(new Set([
+            ...result.files,
+            ...resultFiles.map((file) => file.path),
+          ])),
         },
         files: resultFiles,
         sequence: sequence++,
-        durationMs: durationFromPrompt(result.createdAt),
+        durationMs,
         isFinalResponse: true,
       });
     }
@@ -330,7 +345,7 @@ export function buildConversationEntries(
       );
       matchingMessage.activity.status = "completed";
       if (matchingMessage.durationMs === undefined && ["completed", "failed"].includes(session.status)) {
-        matchingMessage.durationMs = durationFromPrompt(responseAt);
+        matchingMessage.durationMs = matchingResult?.durationMs ?? durationFromPrompt(responseAt);
       }
       matchingMessage.isFinalResponse = true;
     } else if (matchingResult || !["running", "permission_required"].includes(session.status)) {
@@ -349,7 +364,7 @@ export function buildConversationEntries(
         files: [],
         sequence: sequence++,
         durationMs: ["completed", "failed"].includes(session.status)
-          ? durationFromPrompt(responseAt)
+          ? (matchingResult?.durationMs ?? durationFromPrompt(responseAt))
           : undefined,
         isFinalResponse: true,
       });
@@ -359,6 +374,43 @@ export function buildConversationEntries(
   const sortedEntries = entries.sort((left, right) =>
     left.activity.createdAt - right.activity.createdAt || left.sequence - right.sequence
   );
+  if (session && !["running", "permission_required"].includes(session.status)) {
+    const earliestResultAt = session.results.length
+      ? Math.min(...session.results.map((result) => result.createdAt))
+      : undefined;
+    const segments: ConversationEntry[][] = [];
+    let currentSegment: ConversationEntry[] = [];
+    for (const entry of sortedEntries) {
+      if (entry.activity.kind === "prompt" && !entry.sentDuringTurn && currentSegment.length) {
+        segments.push(currentSegment);
+        currentSegment = [entry];
+      } else {
+        currentSegment.push(entry);
+      }
+    }
+    if (currentSegment.length) segments.push(currentSegment);
+
+    for (let index = 0; index < segments.length; index += 1) {
+      const segment = segments[index];
+      if (segment.some((entry) => entry.isFinalResponse)) continue;
+      const isLastSegment = index === segments.length - 1;
+      const lastNonRunningMessageIndex = segment.findLastIndex((entry) =>
+        entry.activity.kind === "message" && entry.activity.status !== "running"
+      );
+      if (lastNonRunningMessageIndex < 0) continue;
+      if (segment.slice(lastNonRunningMessageIndex + 1).some((entry) => entry.activity.kind === "interrupt")) {
+        continue;
+      }
+      const candidate = segment[lastNonRunningMessageIndex];
+      const canInferFinal = isLastSegment
+        ? !session.lastResponse
+        : (!session.lastResponse && !session.results.length)
+          || (earliestResultAt !== undefined && candidate.activity.createdAt < earliestResultAt);
+      if (canInferFinal) {
+        candidate.isFinalResponse = true;
+      }
+    }
+  }
   let observedTurnStart: number | undefined;
   for (const entry of sortedEntries) {
     if (entry.activity.kind === "prompt") {

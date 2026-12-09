@@ -465,3 +465,138 @@ test("a /compact command is recognized with or without instructions, and nothing
   assert.equal(isCompactCommand("/compacted"), false);
   assert.equal(isCompactCommand("please /compact"), false);
 });
+
+test("restored SessionResult keeps exact durationMs and fileChanges even after file diffs are stripped", async () => {
+  const { summarizeFileChanges } = await import("../src/lib/fileChanges.ts");
+  const activities = [
+    activity("p1", "prompt", 1_000, "Corrija o arquivo"),
+    // Archived file activity stripped of its diff body on restart.
+    activity("claude:s:file:1", "file", 2_000, "Editou src/app.ts", {
+      title: "src/app.ts",
+      files: ["src/app.ts"],
+    }),
+    activity("m1", "message", 18_000, "Correção concluída em src/app.ts."),
+  ];
+  const session = {
+    id: "claude:restored",
+    status: "waiting_for_input",
+    workingDirectory: "/work",
+    updatedAt: 18_000,
+    results: [
+      {
+        id: "claude:restored-result-18000",
+        response: "Correção concluída em src/app.ts.",
+        createdAt: 18_000,
+        files: ["src/app.ts"],
+        tests: [],
+        durationMs: 17_000,
+        fileChanges: [{ path: "src/app.ts", added: 14, removed: 3 }],
+      },
+    ],
+  };
+
+  const entries = entriesFor(activities, session, (item) =>
+    summarizeFileChanges(item.detail ?? "", item.files, "/work"),
+  );
+  const finalEntry = entries.find((entry) => entry.activity.id === "m1");
+  assert.equal(finalEntry?.isFinalResponse, true);
+  assert.equal(finalEntry?.durationMs, 17_000);
+
+  const feed = buildConversationFeed(entries, { workingDirectory: "/work" });
+  const files = fileChangesForFinalResponses(feed, "/work").get(finalEntry.id);
+  assert.deepEqual(files, [{ path: "src/app.ts", added: 14, removed: 3 }]);
+});
+
+test("persisted result fileChanges do not double-count live separate edits and preserve duration when prompt is paged out", async () => {
+  const { summarizeFileChanges } = await import("../src/lib/fileChanges.ts");
+  const diff = [
+    "diff --git a/src/a.ts b/src/a.ts",
+    "--- a/src/a.ts",
+    "+++ b/src/a.ts",
+    "@@ -1,2 +1,4 @@",
+    " const x = 1;",
+    "-const y = 2;",
+    "+const y = 3;",
+    "+const z = 4;",
+    "+const w = 5;",
+  ].join("\n");
+  const activities = [
+    activity("claude:s:file:1", "file", 50_000, diff, { title: "src/a.ts", files: ["src/a.ts"] }),
+    activity("claude:s:file:2", "file", 55_000, diff, { title: "src/a.ts", files: ["src/a.ts"] }),
+    activity("m2", "message", 60_000, "Pronto."),
+  ];
+  const session = {
+    id: "claude:long-turn",
+    status: "waiting_for_input",
+    workingDirectory: "/work",
+    updatedAt: 60_000,
+    results: [
+      // Older result from a turn before the loaded window must not appear as an orphan entry.
+      {
+        id: "claude:long-turn-result-5000",
+        response: "Turno antigo fora da página.",
+        createdAt: 5_000,
+        files: [],
+        tests: [],
+        durationMs: 4_000,
+        fileChanges: [],
+      },
+      {
+        id: "claude:long-turn-result-60000",
+        response: "Pronto.",
+        createdAt: 60_000,
+        files: ["src/a.ts"],
+        tests: [],
+        durationMs: 45_000,
+        fileChanges: [{ path: "src/a.ts", added: 6, removed: 2 }],
+      },
+    ],
+  };
+
+  const entries = entriesFor(activities, session, (item) =>
+    summarizeFileChanges(item.detail ?? "", item.files, "/work"),
+  );
+  assert.equal(entries.some((entry) => entry.activity.detail?.includes("Turno antigo")), false);
+  const finalEntry = entries.find((entry) => entry.activity.id === "m2");
+  assert.equal(finalEntry?.isFinalResponse, true);
+  assert.equal(finalEntry?.durationMs, 45_000);
+
+  const feed = buildConversationFeed(entries, { workingDirectory: "/work" });
+  const files = fileChangesForFinalResponses(feed, "/work").get(finalEntry.id);
+  assert.deepEqual(files, [{ path: "src/a.ts", added: 6, removed: 2 }]);
+});
+
+test("legacy restored chat without persisted results infers final responses, duration, and changed files for completed turns", async () => {
+  const { summarizeFileChanges } = await import("../src/lib/fileChanges.ts");
+  const activities = [
+    activity("p1", "prompt", 1_000, "Analise o repo"),
+    activity("f1", "file", 3_000, "Editou notes.md", { title: "notes.md", files: ["notes.md"] }),
+    activity("m1", "message", 11_000, "Primeira resposta."),
+    activity("p2", "prompt", 20_000, "Tente outra coisa"),
+    activity("m2", "message", 22_000, "Começando..."),
+    activity("i2", "interrupt", 23_000, "Interrompido"),
+    activity("p3", "prompt", 30_000, "Conclua agora"),
+    activity("m3", "message", 45_000, "Tudo concluído."),
+  ];
+  const session = {
+    id: "claude:legacy",
+    status: "waiting_for_input",
+    workingDirectory: "/work",
+    updatedAt: 45_000,
+    results: [],
+  };
+
+  const entries = entriesFor(activities, session, (item) =>
+    summarizeFileChanges(item.detail ?? "", item.files, "/work"),
+  );
+  const byId = new Map(entries.map((entry) => [entry.activity.id, entry]));
+  assert.equal(byId.get("m1")?.isFinalResponse, true);
+  assert.equal(byId.get("m1")?.durationMs, 10_000);
+  assert.equal(byId.get("m2")?.isFinalResponse, undefined, "interrupted turn is not marked final");
+  assert.equal(byId.get("m3")?.isFinalResponse, true);
+  assert.equal(byId.get("m3")?.durationMs, 15_000);
+
+  const feed = buildConversationFeed(entries, { workingDirectory: "/work" });
+  const files = fileChangesForFinalResponses(feed, "/work").get(byId.get("m1").id);
+  assert.deepEqual(files, [{ path: "notes.md", added: 0, removed: 0 }]);
+});

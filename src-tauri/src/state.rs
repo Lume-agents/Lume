@@ -17,12 +17,12 @@ use crate::{
     codex_identity_probe::ProcessIdentity,
     discovery::{DiscoveredProcess, ExternalWriterAttempt},
     domain::{
-        AccessMode, AgentKind, AgentRateLimit, AgentSession, HistoryEntry, HookEvent,
-        HookEventKind, PairedDevice, PermissionAction, PermissionProfile, PermissionRequest,
-        Preferences, PromptAttachment, PromptTokenUsage, QuestionAnswer, ResultNote,
-        ReviewDecision, ReviewDecisionKind, ReviewNote, SessionActivity, SessionControlOrigin,
-        SessionModelOverride, SessionNote, SessionNoteLinks, SessionResult, SessionSource, SessionStatus,
-        WorkflowHistoryRecord,
+        AccessMode, AgentKind, AgentRateLimit, AgentSession, FileChangeStat, HistoryEntry,
+        HookEvent, HookEventKind, PairedDevice, PermissionAction, PermissionProfile,
+        PermissionRequest, Preferences, PromptAttachment, PromptTokenUsage, QuestionAnswer,
+        ResultNote, ReviewDecision, ReviewDecisionKind, ReviewNote, SessionActivity,
+        SessionControlOrigin, SessionModelOverride, SessionNote, SessionNoteLinks, SessionResult,
+        SessionSource, SessionStatus, WorkflowHistoryRecord,
     },
     integrations::{self, IntegrationKind},
     store::Store,
@@ -1247,6 +1247,9 @@ impl AppState {
             session
                 .activities
                 .sort_by_key(|activity| activity.created_at);
+            let archived_results =
+                store.recent_conversation_results(session, activity_limit.max(24))?;
+            merge_archived_results(session, archived_results);
         }
         Ok(())
     }
@@ -1388,6 +1391,8 @@ impl AppState {
             session
                 .activities
                 .sort_by_key(|activity| activity.created_at);
+            let archived_results = store.conversation_results(session)?;
+            merge_archived_results(session, archived_results);
         }
         Ok(())
     }
@@ -5270,37 +5275,747 @@ fn equivalent_result_in_same_turn(
         && !has_prompt_between(session, existing.created_at, created_at)
 }
 
+fn is_synthetic_prompt_text_for_duration(text: Option<&str>) -> bool {
+    let raw = text.unwrap_or("").trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if crate::codex_sessions::is_injected_prompt_text(raw) {
+        return true;
+    }
+    if raw == "Tool loaded." {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "<task-notification>",
+        "<system-reminder>",
+        "<command-",
+        "<local-command-",
+        "<bash-input>",
+        "<bash-stdout>",
+        "<bash-stderr>",
+        "The user sent a new message while you were working:",
+        "This session is being continued from a previous conversation",
+    ];
+    if PREFIXES.iter().any(|prefix| raw.starts_with(prefix)) {
+        return true;
+    }
+    if raw.starts_with("<codex_internal_context") {
+        if let Some(end) = raw.find("</codex_internal_context>") {
+            if raw[end + "</codex_internal_context>".len()..].trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    let is_env = |content: &str| {
+        content.starts_with("<environment_context>") && content.ends_with("</environment_context>")
+    };
+    if is_env(raw) {
+        return true;
+    }
+    if raw.starts_with("# AGENTS.md instructions") {
+        if let Some(end) = raw.find("</INSTRUCTIONS>") {
+            let remainder = raw[end + "</INSTRUCTIONS>".len()..].trim();
+            return remainder.is_empty() || is_env(remainder);
+        }
+    }
+    false
+}
+
+fn is_compact_prompt_text(text: Option<&str>) -> bool {
+    let trimmed = text.unwrap_or("").trim();
+    trimmed == "/compact"
+        || trimmed
+            .strip_prefix("/compact")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+fn is_resume_filler_text(text: Option<&str>) -> bool {
+    text.unwrap_or("").trim() == "No response requested."
+}
+
+fn turn_bounds_for_result(
+    session: &AgentSession,
+    now: i64,
+    previous_result_at: Option<i64>,
+) -> (i64, Option<i64>) {
+    let mut activities = session
+        .activities
+        .iter()
+        .filter(|activity| activity.created_at <= now)
+        .filter(|activity| {
+            activity.kind != "prompt"
+                || !is_synthetic_prompt_text_for_duration(activity.detail.as_deref())
+        })
+        .collect::<Vec<_>>();
+    activities.sort_by_key(|activity| activity.created_at);
+
+    let mut compacting = false;
+    let mut filtered = Vec::with_capacity(activities.len());
+    for activity in activities {
+        if matches!(
+            activity.kind.as_str(),
+            "prompt" | "queued_prompt" | "codex_queued_prompt"
+        ) {
+            compacting = activity.kind == "prompt"
+                && is_compact_prompt_text(activity.detail.as_deref());
+            if !compacting {
+                filtered.push(activity);
+            }
+        } else if !compacting || activity.kind == "compact" {
+            filtered.push(activity);
+        }
+    }
+
+    let mut unique_prompts: Vec<&SessionActivity> = Vec::new();
+    let mut message_since_last_prompt = false;
+    for activity in &filtered {
+        if activity.kind == "message" && !is_resume_filler_text(activity.detail.as_deref()) {
+            message_since_last_prompt = true;
+        }
+        if activity.kind != "prompt" {
+            continue;
+        }
+        let duplicate = unique_prompts.last().is_some_and(|existing| {
+            !message_since_last_prompt
+                && !(existing.id.starts_with("local:") && activity.id.starts_with("local:"))
+                && existing
+                    .detail
+                    .as_deref()
+                    .map(normalized_chat_text)
+                    .unwrap_or_default()
+                    == activity
+                        .detail
+                        .as_deref()
+                        .map(normalized_chat_text)
+                        .unwrap_or_default()
+                && (existing.created_at - activity.created_at).abs() < 60_000
+        });
+        if !duplicate {
+            unique_prompts.push(activity);
+        }
+        message_since_last_prompt = false;
+    }
+
+    let latest_prompt_at = unique_prompts.last().map(|activity| activity.created_at);
+    if let Some(started_at) = latest_prompt_at {
+        if previous_result_at.is_none_or(|prev| started_at > prev) {
+            let duration_ms = (now >= started_at).then_some(now - started_at);
+            return (started_at, duration_ms);
+        }
+    }
+
+    let prev_floor = previous_result_at.map(|prev| prev.saturating_add(1));
+    let earliest_observed = filtered
+        .iter()
+        .filter(|activity| {
+            prev_floor.is_none_or(|floor| activity.created_at >= floor)
+                && !matches!(
+                    activity.kind.as_str(),
+                    "queued_prompt" | "codex_queued_prompt" | "plan" | "plan_document" | "shell" | "warning"
+                )
+        })
+        .map(|activity| activity.created_at)
+        .min();
+
+    let started_at = earliest_observed.or(latest_prompt_at);
+    let duration_ms = started_at.and_then(|start| (now >= start).then_some(now - start));
+    let turn_floor = prev_floor
+        .or(started_at)
+        .unwrap_or(i64::MIN);
+    (turn_floor, duration_ms)
+}
+
+fn extract_patch_file_path(value: &str) -> Option<&str> {
+    const MARKERS: &[&str] = &[
+        "*** Update File:",
+        "*** Add File:",
+        "*** Delete File:",
+    ];
+    for marker in MARKERS {
+        if let Some(index) = value.find(marker) {
+            let rest = value[index + marker.len()..].trim_start();
+            let end = rest
+                .find(" ***")
+                .into_iter()
+                .chain(rest.find(" @@"))
+                .chain(rest.find(['\r', '\n']))
+                .min()
+                .unwrap_or(rest.len());
+            let candidate = rest[..end].trim();
+            if !candidate.is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn clean_file_change_path(value: &str, working_directory: Option<&str>) -> Option<String> {
+    let mut path = value
+        .trim()
+        .trim_matches(|character| matches!(character, '"' | '\''))
+        .to_string();
+    if let Some(patch_path) = extract_patch_file_path(&path) {
+        path = patch_path.to_string();
+    }
+    if let Some((head, _)) = path.split_once(" @@ ") {
+        path = head.trim().to_string();
+    }
+    if let Some((head, _)) = path.split_once(" *** ") {
+        path = head.trim().to_string();
+    }
+    if path.contains(['\r', '\n']) || path == "/dev/null" {
+        return None;
+    }
+    path = path.replace('\\', "/");
+    if let Some(stripped) = path.strip_prefix("//?/") {
+        path = stripped.to_string();
+    }
+    while let Some(stripped) = path.strip_prefix("./") {
+        path = stripped.to_string();
+    }
+    if let Some(stripped) = path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")) {
+        path = stripped.to_string();
+    }
+    if let Some(root) = working_directory {
+        let mut root = root.replace('\\', "/");
+        if let Some(stripped) = root.strip_prefix("//?/") {
+            root = stripped.to_string();
+        }
+        let root = root.trim_end_matches('/');
+        if !root.is_empty() {
+            let windows_root = root.starts_with("//")
+                || (root.as_bytes().len() >= 2
+                    && root.as_bytes()[0].is_ascii_alphabetic()
+                    && root.as_bytes()[1] == b':');
+            let matches_root = if windows_root {
+                let candidate = path.to_ascii_lowercase();
+                let base = root.to_ascii_lowercase();
+                candidate == base || candidate.starts_with(&format!("{base}/"))
+            } else {
+                path == root || path.starts_with(&format!("{root}/"))
+            };
+            if matches_root && path.len() >= root.len() {
+                path = path[root.len()..].trim_start_matches('/').to_string();
+            }
+        }
+    }
+    (!path.is_empty()).then_some(path)
+}
+
+fn normalize_file_change_path(path: &str, working_directory: Option<&str>) -> String {
+    clean_file_change_path(path, working_directory).unwrap_or_else(|| path.trim().to_string())
+}
+
+fn parse_hunk_sizes(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_part, rest) = rest.split_once(" +")?;
+    let (new_part, _) = rest.split_once(" @@")?;
+    let parse_count = |segment: &str| -> Option<usize> {
+        if let Some((start, count)) = segment.split_once(',') {
+            if !start.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            count.parse::<usize>().ok()
+        } else if !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()) {
+            Some(1)
+        } else {
+            None
+        }
+    };
+    Some((parse_count(old_part)?, parse_count(new_part)?))
+}
+
+fn record_file_change(
+    order: &mut Vec<String>,
+    summaries: &mut HashMap<String, FileChangeStat>,
+    path: Option<String>,
+    added: u32,
+    removed: u32,
+) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Some(current) = summaries.get_mut(&path) {
+        current.added = current.added.max(added);
+        current.removed = current.removed.max(removed);
+    } else {
+        order.push(path.clone());
+        summaries.insert(
+            path.clone(),
+            FileChangeStat {
+                path,
+                added,
+                removed,
+            },
+        );
+    }
+}
+
+fn summarize_file_changes(
+    detail: &str,
+    reported_files: &[String],
+    working_directory: Option<&str>,
+) -> Vec<FileChangeStat> {
+    let mut order = Vec::new();
+    let mut summaries = HashMap::new();
+    let mut explicitly_reported = HashSet::new();
+    let mut current_path: Option<String> = None;
+    let mut added: u32 = 0;
+    let mut removed: u32 = 0;
+    let mut counting = false;
+    let mut hunk_old: usize = 0;
+    let mut hunk_new: usize = 0;
+
+    let flush = |order: &mut Vec<String>,
+                 summaries: &mut HashMap<String, FileChangeStat>,
+                 current_path: &Option<String>,
+                 added: &mut u32,
+                 removed: &mut u32| {
+        record_file_change(order, summaries, current_path.clone(), *added, *removed);
+        *added = 0;
+        *removed = 0;
+    };
+
+    for line in detail.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if counting && current_path.is_some() && (hunk_old > 0 || hunk_new > 0) {
+            if line.starts_with('+') {
+                added = added.saturating_add(1);
+                hunk_new = hunk_new.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('-') {
+                removed = removed.saturating_add(1);
+                hunk_old = hunk_old.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('\\') {
+                continue;
+            }
+            if line.starts_with(' ') || line.is_empty() {
+                hunk_old = hunk_old.saturating_sub(1);
+                hunk_new = hunk_new.saturating_sub(1);
+                continue;
+            }
+            hunk_old = 0;
+            hunk_new = 0;
+        }
+
+        let patch_header = line
+            .strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Add File: "))
+            .or_else(|| line.strip_prefix("*** Delete File: "))
+            .map(str::trim);
+        let git_header = line
+            .strip_prefix("diff --git a/")
+            .and_then(|rest| rest.split_once(" b/"))
+            .map(|(_, right)| right);
+        let next_file = line
+            .strip_prefix("+++ ")
+            .map(str::trim)
+            .map(|rest| rest.strip_prefix("b/").unwrap_or(rest));
+
+        if let Some(header_path) = patch_header.or(git_header).or(next_file) {
+            flush(
+                &mut order,
+                &mut summaries,
+                &current_path,
+                &mut added,
+                &mut removed,
+            );
+            current_path = clean_file_change_path(header_path, working_directory);
+            counting = patch_header.is_some() || git_header.is_some();
+            continue;
+        }
+        if line.starts_with("@@") {
+            counting = true;
+            if let Some((old_count, new_count)) = parse_hunk_sizes(line) {
+                hunk_old = old_count;
+                hunk_new = new_count;
+            } else {
+                hunk_old = 0;
+                hunk_new = 0;
+            }
+            continue;
+        }
+        if line == "*** End Patch" {
+            flush(
+                &mut order,
+                &mut summaries,
+                &current_path,
+                &mut added,
+                &mut removed,
+            );
+            current_path = None;
+            counting = false;
+            continue;
+        }
+        if current_path.is_none() || !counting {
+            continue;
+        }
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added = added.saturating_add(1);
+        }
+        if line.starts_with('-') && !line.starts_with("---") {
+            removed = removed.saturating_add(1);
+        }
+    }
+    flush(
+        &mut order,
+        &mut summaries,
+        &current_path,
+        &mut added,
+        &mut removed,
+    );
+
+    let mut search_from = 0;
+    while search_from < detail.len() {
+        let slice = &detail[search_from..];
+        let next_marker = [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+        ]
+        .iter()
+        .filter_map(|marker| slice.find(marker).map(|pos| (pos, marker.len())))
+        .min_by_key(|(pos, _)| *pos);
+        let Some((pos, marker_len)) = next_marker else {
+            break;
+        };
+        if let Some(patch_path) = extract_patch_file_path(&slice[pos..]) {
+            record_file_change(
+                &mut order,
+                &mut summaries,
+                clean_file_change_path(patch_path, working_directory),
+                0,
+                0,
+            );
+        }
+        search_from += pos + marker_len;
+    }
+
+    for reported in reported_files {
+        if reported.contains('\n')
+            || reported.contains("*** Begin Patch")
+            || extract_patch_file_path(reported).is_some()
+        {
+            for summary in summarize_file_changes(reported, &[], working_directory) {
+                explicitly_reported.insert(summary.path.clone());
+                record_file_change(
+                    &mut order,
+                    &mut summaries,
+                    Some(summary.path),
+                    summary.added,
+                    summary.removed,
+                );
+            }
+            continue;
+        }
+        if let Some(path) = clean_file_change_path(reported, working_directory) {
+            explicitly_reported.insert(path.clone());
+            record_file_change(&mut order, &mut summaries, Some(path), 0, 0);
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|path| summaries.remove(&path))
+        .filter(|change| {
+            change.added > 0 || change.removed > 0 || explicitly_reported.contains(&change.path)
+        })
+        .collect()
+}
+
+fn is_separate_edit_activity(activity: &SessionActivity) -> bool {
+    activity.kind == "file"
+        && (activity.id.starts_with("claude:")
+            || activity.id.starts_with("agy-tool:")
+            || activity.id.starts_with("antigravity:")
+            || activity.id.starts_with("antigravity-stream:"))
+}
+
+fn activity_reported_files(activity: &SessionActivity) -> Vec<String> {
+    let mut files = activity.files.clone();
+    if activity.kind == "file" {
+        let title = activity.title.trim();
+        let lower = title.to_ascii_lowercase();
+        let generic = lower == "arquivos alterados"
+            || lower == "alterações da tarefa"
+            || lower
+                .strip_suffix(" arquivos alterados")
+                .is_some_and(|prefix| !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()));
+        let has_extension = title
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()));
+        let looks_like_path = !title.is_empty()
+            && !generic
+            && (title.contains('/') || title.contains('\\') || has_extension);
+        if looks_like_path && !files.iter().any(|existing| existing == title) {
+            files.push(title.to_string());
+        }
+    }
+    files
+}
+
+fn absorb_bare_file_change_names(list: &mut Vec<FileChangeStat>) {
+    let is_absolute = |path: &str| {
+        path.starts_with('/')
+            || (path.as_bytes().len() >= 3
+                && path.as_bytes()[0].is_ascii_alphabetic()
+                && path.as_bytes()[1] == b':'
+                && path.as_bytes()[2] == b'/')
+    };
+    let snapshot = list.clone();
+    for bare in snapshot {
+        if is_absolute(&bare.path) {
+            continue;
+        }
+        let suffix = format!("/{}", bare.path);
+        let owners = list
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| {
+                other.path != bare.path
+                    && other.path.len() > bare.path.len()
+                    && other.path.ends_with(&suffix)
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if owners.len() != 1 {
+            continue;
+        }
+        let owner_index = owners[0];
+        list[owner_index].added = list[owner_index].added.max(bare.added);
+        list[owner_index].removed = list[owner_index].removed.max(bare.removed);
+        if let Some(bare_index) = list.iter().position(|item| item.path == bare.path) {
+            list.remove(bare_index);
+        }
+    }
+}
+
+fn add_file_changes(
+    target: &mut Vec<FileChangeStat>,
+    incoming: &[FileChangeStat],
+    working_directory: Option<&str>,
+) {
+    for change in incoming {
+        let path = normalize_file_change_path(&change.path, working_directory);
+        if let Some(current) = target
+            .iter_mut()
+            .find(|item| normalize_file_change_path(&item.path, working_directory) == path)
+        {
+            current.added = current.added.saturating_add(change.added);
+            current.removed = current.removed.saturating_add(change.removed);
+        } else {
+            target.push(FileChangeStat {
+                path,
+                added: change.added,
+                removed: change.removed,
+            });
+        }
+    }
+    absorb_bare_file_change_names(target);
+}
+
+fn merge_file_changes(
+    target: &mut Vec<FileChangeStat>,
+    incoming: &[FileChangeStat],
+    working_directory: Option<&str>,
+) {
+    let mut order = Vec::new();
+    let mut merged: HashMap<String, FileChangeStat> = HashMap::new();
+    for change in target.iter().chain(incoming.iter()) {
+        let path = normalize_file_change_path(&change.path, working_directory);
+        if let Some(current) = merged.get_mut(&path) {
+            current.added = current.added.max(change.added);
+            current.removed = current.removed.max(change.removed);
+        } else {
+            order.push(path.clone());
+            merged.insert(
+                path.clone(),
+                FileChangeStat {
+                    path,
+                    added: change.added,
+                    removed: change.removed,
+                },
+            );
+        }
+    }
+    *target = order
+        .into_iter()
+        .filter_map(|path| merged.remove(&path))
+        .collect();
+    absorb_bare_file_change_names(target);
+}
+
+fn summarize_turn_file_changes(
+    session: &AgentSession,
+    turn_floor: i64,
+    now: i64,
+    response: &str,
+    result_files: &[String],
+) -> Vec<FileChangeStat> {
+    let working_directory = session.working_directory.as_deref();
+    let mut activities = session
+        .activities
+        .iter()
+        .filter(|activity| {
+            activity.created_at >= turn_floor
+                && activity.created_at <= now
+                && !matches!(
+                    activity.kind.as_str(),
+                    "prompt"
+                        | "queued_prompt"
+                        | "codex_queued_prompt"
+                        | "plan"
+                        | "plan_document"
+                        | "shell"
+                        | "warning"
+                )
+        })
+        .collect::<Vec<_>>();
+    activities.sort_by_key(|activity| activity.created_at);
+
+    let mut turn_files = Vec::new();
+    for activity in activities {
+        let reported = activity_reported_files(activity);
+        let changes = summarize_file_changes(
+            activity.detail.as_deref().unwrap_or(""),
+            &reported,
+            working_directory,
+        );
+        if changes.is_empty() {
+            continue;
+        }
+        if is_separate_edit_activity(activity) {
+            add_file_changes(&mut turn_files, &changes, working_directory);
+        } else {
+            merge_file_changes(&mut turn_files, &changes, working_directory);
+        }
+    }
+    let response_changes = summarize_file_changes(response, result_files, working_directory);
+    merge_file_changes(&mut turn_files, &response_changes, working_directory);
+    turn_files.truncate(128);
+    turn_files
+}
+
+fn merge_result_entry(
+    existing: &mut SessionResult,
+    incoming: &SessionResult,
+    working_directory: Option<&str>,
+) {
+    if incoming.response.trim().len() > existing.response.trim().len() {
+        existing.response = incoming.response.clone();
+    }
+    for file in &incoming.files {
+        if !existing.files.contains(file) {
+            existing.files.push(file.clone());
+        }
+    }
+    for test in &incoming.tests {
+        if !existing.tests.contains(test) {
+            existing.tests.push(test.clone());
+        }
+    }
+    if !incoming.file_changes.is_empty() {
+        merge_file_changes(
+            &mut existing.file_changes,
+            &incoming.file_changes,
+            working_directory,
+        );
+    }
+    if existing.duration_ms.is_none() {
+        existing.duration_ms = incoming.duration_ms;
+    }
+}
+
+fn merge_archived_results(session: &mut AgentSession, archived: Vec<SessionResult>) {
+    if archived.is_empty() {
+        return;
+    }
+    let working_directory = session.working_directory.clone();
+    for result in archived {
+        let match_index = session.results.iter().position(|existing| {
+            existing.id == result.id
+                || equivalent_result_in_same_turn(
+                    session,
+                    existing,
+                    &result.response,
+                    result.created_at,
+                )
+        });
+        if let Some(index) = match_index {
+            merge_result_entry(
+                &mut session.results[index],
+                &result,
+                working_directory.as_deref(),
+            );
+        } else {
+            session.results.push(result);
+        }
+    }
+    session.results.sort_by_key(|result| result.created_at);
+}
+
 fn remember_result(session: &mut AgentSession, now: i64, observed_files: &[String]) {
     let Some(response) = session
         .last_response
         .as_deref()
         .map(str::trim)
         .filter(|response| !response.is_empty())
+        .map(str::to_string)
     else {
         return;
     };
-    if session
+    let existing_index = session
         .results
         .iter()
-        .any(|result| equivalent_result_in_same_turn(session, result, response, now))
-    {
-        return;
-    }
-    let (mut files, tests) = extract_result_artifacts(response);
+        .position(|result| equivalent_result_in_same_turn(session, result, &response, now));
+    let previous_result_at = session
+        .results
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != existing_index)
+        .map(|(_, result)| result.created_at)
+        .max();
+    let (turn_floor, duration_ms) = turn_bounds_for_result(session, now, previous_result_at);
+    let (mut files, tests) = extract_result_artifacts(&response);
     for file in observed_files {
         if !files.contains(file) {
             files.push(file.clone());
         }
     }
-    session.results.push(SessionResult {
+    let file_changes =
+        summarize_turn_file_changes(session, turn_floor, now, &response, &files);
+    for change in &file_changes {
+        if !files.contains(&change.path) {
+            files.push(change.path.clone());
+        }
+    }
+    files.truncate(64);
+    let incoming = SessionResult {
         id: format!("{}-result-{}", session.id, now),
-        response: response.to_string(),
+        response,
         created_at: now,
         files,
         tests,
-    });
-    if session.results.len() > 12 {
-        session.results.drain(..session.results.len() - 12);
+        duration_ms,
+        file_changes,
+    };
+    if let Some(index) = existing_index {
+        let working_directory = session.working_directory.clone();
+        merge_result_entry(
+            &mut session.results[index],
+            &incoming,
+            working_directory.as_deref(),
+        );
+        return;
+    }
+    session.results.push(incoming);
+    if session.results.len() > 24 {
+        session.results.drain(..session.results.len() - 24);
     }
 }
 
@@ -5477,8 +6192,9 @@ fn merge_results(target: &mut AgentSession, source: &AgentSession) {
     for activity in &source.activities {
         remember_activity(target, activity.clone());
     }
+    let working_directory = target.working_directory.clone();
     for result in &source.results {
-        if !target.results.iter().any(|existing| {
+        let match_index = target.results.iter().position(|existing| {
             existing.id == result.id
                 || equivalent_result_in_same_turn(
                     target,
@@ -5486,13 +6202,20 @@ fn merge_results(target: &mut AgentSession, source: &AgentSession) {
                     &result.response,
                     result.created_at,
                 )
-        }) {
+        });
+        if let Some(index) = match_index {
+            merge_result_entry(
+                &mut target.results[index],
+                result,
+                working_directory.as_deref(),
+            );
+        } else {
             target.results.push(result.clone());
         }
     }
     target.results.sort_by_key(|result| result.created_at);
-    if target.results.len() > 12 {
-        target.results.drain(..target.results.len() - 12);
+    if target.results.len() > 24 {
+        target.results.drain(..target.results.len() - 24);
     }
 }
 
@@ -8050,6 +8773,8 @@ mod tests {
             created_at: 10_000,
             files: Vec::new(),
             tests: Vec::new(),
+            duration_ms: None,
+            file_changes: Vec::new(),
         });
         source.results.push(SessionResult {
             id: "rollout-result".into(),
@@ -8057,6 +8782,8 @@ mod tests {
             created_at: 42_000,
             files: Vec::new(),
             tests: Vec::new(),
+            duration_ms: None,
+            file_changes: Vec::new(),
         });
 
         merge_results(&mut target, &source);
@@ -8075,6 +8802,8 @@ mod tests {
             created_at: 10_000,
             files: Vec::new(),
             tests: Vec::new(),
+            duration_ms: None,
+            file_changes: Vec::new(),
         });
         source.activities.push(SessionActivity {
             id: "second-prompt".into(),
@@ -8093,6 +8822,8 @@ mod tests {
             created_at: 30_000,
             files: Vec::new(),
             tests: Vec::new(),
+            duration_ms: None,
+            file_changes: Vec::new(),
         });
 
         merge_results(&mut target, &source);
@@ -10300,6 +11031,133 @@ mod tests {
         state
             .undo_prompt_activity("claude:nobody", &recorded)
             .expect("sessão ausente");
+    }
+
+    #[test]
+    fn restart_restores_persisted_result_duration_and_file_change_stats() {
+        let db_path = std::env::temp_dir().join(format!(
+            "lume-restart-results-{}-{}.sqlite3",
+            std::process::id(),
+            now_millis()
+        ));
+        let diff_a = "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,2 +1,4 @@\n line1\n-old\n+new1\n+new2\n+new3\n";
+        let diff_b = "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,2 +1,2 @@\n line1\n-old2\n+new4\n";
+        let prompt_at = now_millis().saturating_sub(25_000);
+        let edit_1_at = prompt_at + 4_000;
+        let edit_2_at = prompt_at + 9_000;
+        let response_at = prompt_at + 18_000;
+        {
+            let state = AppState::new(&db_path).expect("estado inicial");
+            let mut started = started_event("claude:persist-footer", 4242);
+            started.agent = AgentKind::ClaudeCode;
+            started.source = Some(SessionSource::Cli);
+            started.control_origin = SessionControlOrigin::Lume;
+            started.native_session_id = Some("persist-footer-thread".into());
+            started.working_directory = Some("/work/lume".into());
+            state.ingest(started).expect("start");
+
+            let mut prompt_event = started_event("claude:persist-footer", 4242);
+            prompt_event.agent = AgentKind::ClaudeCode;
+            prompt_event.control_origin = SessionControlOrigin::Lume;
+            prompt_event.native_session_id = Some("persist-footer-thread".into());
+            prompt_event.event = HookEventKind::Activity;
+            prompt_event.activity = Some(SessionActivity {
+                id: "claude:persist-footer-thread:prompt:1".into(),
+                kind: "prompt".into(),
+                title: "You".into(),
+                detail: Some("Atualize src/app.ts".into()),
+                status: "completed".into(),
+                created_at: prompt_at,
+                files: Vec::new(),
+                attachments: Vec::new(),
+                append_detail: false,
+            });
+            state.ingest(prompt_event).expect("prompt");
+
+            for (idx, (at, diff)) in [(edit_1_at, diff_a), (edit_2_at, diff_b)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut file_event = started_event("claude:persist-footer", 4242);
+                file_event.agent = AgentKind::ClaudeCode;
+                file_event.control_origin = SessionControlOrigin::Lume;
+                file_event.native_session_id = Some("persist-footer-thread".into());
+                file_event.event = HookEventKind::Activity;
+                file_event.activity = Some(SessionActivity {
+                    id: format!("claude:persist-footer-thread:edit:{idx}"),
+                    kind: "file".into(),
+                    title: "/work/lume/src/app.ts".into(),
+                    detail: Some(diff.into()),
+                    status: "completed".into(),
+                    created_at: at,
+                    files: vec!["/work/lume/src/app.ts".into()],
+                    attachments: Vec::new(),
+                    append_detail: false,
+                });
+                state.ingest(file_event).expect("edit");
+            }
+
+            let mut message_event = started_event("claude:persist-footer", 4242);
+            message_event.agent = AgentKind::ClaudeCode;
+            message_event.control_origin = SessionControlOrigin::Lume;
+            message_event.native_session_id = Some("persist-footer-thread".into());
+            message_event.event = HookEventKind::Activity;
+            message_event.activity = Some(SessionActivity {
+                id: "claude:persist-footer-thread:message:1".into(),
+                kind: "message".into(),
+                title: "Claude".into(),
+                detail: Some("Atualizei src/app.ts com sucesso.".into()),
+                status: "completed".into(),
+                created_at: response_at,
+                files: Vec::new(),
+                attachments: Vec::new(),
+                append_detail: false,
+            });
+            state.ingest(message_event).expect("message");
+
+            let mut completed = started_event("claude:persist-footer", 4242);
+            completed.agent = AgentKind::ClaudeCode;
+            completed.control_origin = SessionControlOrigin::Lume;
+            completed.native_session_id = Some("persist-footer-thread".into());
+            completed.event = HookEventKind::Completed;
+            completed.last_response = Some("Atualizei src/app.ts com sucesso.".into());
+            state.ingest(completed).expect("completed");
+        }
+
+        let restarted = AppState::new(&db_path).expect("estado reiniciado");
+        let bounded = restarted
+            .bounded_sessions(60)
+            .expect("sessões após reinício");
+        assert_eq!(bounded.len(), 1);
+        let session = &bounded[0];
+        assert_eq!(session.results.len(), 1);
+        let result = &session.results[0];
+        assert_eq!(result.response, "Atualizei src/app.ts com sucesso.");
+        assert!(
+            result.duration_ms.is_some_and(|ms| ms >= 18_000),
+            "expected persisted duration_ms >= 18_000, got {:?}",
+            result.duration_ms
+        );
+        assert_eq!(
+            result.file_changes,
+            vec![FileChangeStat {
+                path: "src/app.ts".into(),
+                added: 4,
+                removed: 2,
+            }]
+        );
+
+        let full = restarted
+            .session_with_history(&session.id)
+            .expect("histórico completo");
+        assert_eq!(full.results.len(), 1);
+        assert_eq!(full.results[0].file_changes, result.file_changes);
+        assert_eq!(full.results[0].duration_ms, result.duration_ms);
+
+        drop(restarted);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
     }
 }
 

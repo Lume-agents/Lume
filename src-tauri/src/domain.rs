@@ -140,6 +140,14 @@ pub struct PermissionRequest {
     pub requested_at: String,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChangeStat {
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionResult {
@@ -150,6 +158,10 @@ pub struct SessionResult {
     pub files: Vec<String>,
     #[serde(default)]
     pub tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_changes: Vec<FileChangeStat>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]

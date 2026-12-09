@@ -171,12 +171,20 @@ export interface SessionActivity {
   attachments?: PromptAttachment[];
 }
 
+export interface FileChangeStat {
+  path: string;
+  added: number;
+  removed: number;
+}
+
 export interface SessionResult {
   id: string;
   response: string;
   createdAt: number;
   files: string[];
   tests: string[];
+  durationMs?: number;
+  fileChanges?: FileChangeStat[];
 }
 
 export interface ResultNote {

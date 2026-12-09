@@ -405,6 +405,8 @@ fn select_source_result(
                 created_at: activity.created_at,
                 files,
                 tests,
+                duration_ms: None,
+                file_changes: Vec::new(),
             },
         ));
     }
@@ -423,6 +425,8 @@ fn select_source_result(
                             created_at: session.updated_at,
                             files,
                             tests,
+                            duration_ms: None,
+                            file_changes: Vec::new(),
                         },
                     )
                 })
@@ -1328,6 +1332,8 @@ mod tests {
                     "/workspace/lume/.env".into(),
                 ],
                 tests: vec!["cargo test: passed".into()],
+                duration_ms: None,
+                file_changes: Vec::new(),
             }],
             activities: vec![
                 SessionActivity {
@@ -1872,6 +1878,8 @@ mod tests {
                 "cargo test: passed".into(),
                 "token=workflow-history-secret".into(),
             ],
+            duration_ms: None,
+            file_changes: Vec::new(),
         };
 
         let (response, files, tests) =

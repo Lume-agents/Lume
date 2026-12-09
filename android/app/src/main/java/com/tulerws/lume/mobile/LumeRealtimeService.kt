@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -35,9 +37,12 @@ internal class LumeRealtimeService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+    private val relayClient = client.newBuilder()
+        .pingInterval(0, TimeUnit.MILLISECONDS)
         .build()
     private lateinit var credentialStore: LumeCredentialStore
     private lateinit var snapshotCache: LumeSnapshotCache
@@ -45,6 +50,7 @@ internal class LumeRealtimeService : Service() {
     private lateinit var notifier: LumeAgentNotifier
     private var credentials: LumeStoredCredentials? = null
     private var socket: WebSocket? = null
+    private var relayConnection: LumeRelayConnection? = null
     private var reconnectFuture: ScheduledFuture<*>? = null
     private var generation = 0L
     private var reconnectAttempt = 0
@@ -87,6 +93,8 @@ internal class LumeRealtimeService : Service() {
             reconnectFuture = null
             socket?.cancel()
             socket = null
+            relayConnection?.close()
+            relayConnection = null
         }
         scope.cancel()
         scheduler.shutdownNow()
@@ -99,7 +107,7 @@ internal class LumeRealtimeService : Service() {
     private fun beginConnection(next: LumeStoredCredentials) {
         val nextGeneration: Long
         synchronized(lock) {
-            if (credentials == next && socket != null) return
+            if (credentials == next && (socket != null || relayConnection != null)) return
             generation += 1
             nextGeneration = generation
             credentials = next
@@ -108,16 +116,38 @@ internal class LumeRealtimeService : Service() {
             reconnectFuture = null
             socket?.cancel()
             socket = null
+            relayConnection?.close()
+            relayConnection = null
             streamNonce = null
             receivedSequence = 0
             discoveryInProgress = false
         }
         updateForeground("Connecting to Lume…")
-        openSocket(next, nextGeneration)
+        openConnection(next, nextGeneration, preferRelay = !next.hasGateway)
+    }
+
+    private fun openConnection(
+        config: LumeStoredCredentials,
+        activeGeneration: Long,
+        preferRelay: Boolean = false,
+    ) {
+        if (!isCurrent(config, activeGeneration)) return
+        val shouldUseRelay = config.hasRelay && (preferRelay || !config.hasGateway || !isLocalNetworkAvailable())
+        if (shouldUseRelay) {
+            openRelay(config, activeGeneration)
+        } else if (config.hasGateway) {
+            openSocket(config, activeGeneration)
+        } else {
+            scheduleReconnect(config, activeGeneration, fromRelay = preferRelay)
+        }
     }
 
     private fun openSocket(config: LumeStoredCredentials, activeGeneration: Long) {
         if (!isCurrent(config, activeGeneration)) return
+        synchronized(lock) {
+            relayConnection?.close()
+            relayConnection = null
+        }
         try {
             val request = Request.Builder()
                 .url(realtimeUrl(config.gateway))
@@ -125,7 +155,100 @@ internal class LumeRealtimeService : Service() {
                 .build()
             socket = client.newWebSocket(request, socketListener(config, activeGeneration))
         } catch (error: Exception) {
-            scheduleReconnect(config, activeGeneration)
+            scheduleReconnect(config, activeGeneration, fromRelay = false)
+        }
+    }
+
+    private fun openRelay(config: LumeStoredCredentials, activeGeneration: Long) {
+        if (!isCurrent(config, activeGeneration)) return
+        if (!config.hasRelay) {
+            scheduleReconnect(config, activeGeneration, fromRelay = true)
+            return
+        }
+        val (withSeed, seed) = LumeRelayProtocol.ensureSeed(config)
+        synchronized(lock) {
+            socket?.cancel()
+            socket = null
+            relayConnection?.close()
+            relayConnection = null
+        }
+        val conn = LumeRelayConnection(
+            client = relayClient,
+            credentials = withSeed,
+            seed = seed,
+            scheduler = scheduler,
+            listener = object : LumeRelayListener {
+                override fun onAuthenticated() {
+                    if (!isCurrent(config, activeGeneration)) return
+                    synchronized(lock) {
+                        reconnectAttempt = 0
+                        reconnectFuture?.cancel(false)
+                        reconnectFuture = null
+                        discoveryInProgress = false
+                    }
+                    updateForeground("Monitoring your Lume agents (Relay)")
+                }
+
+                override fun onSnapshot(snapshot: JSONObject, sequence: Long) {
+                    if (!isCurrent(config, activeGeneration)) return
+                    notifier.observe(snapshot)
+                    val serialized = snapshot.toString()
+                    scope.launch {
+                        runCatching { snapshotCache.save(config.deviceId, serialized) }
+                    }
+                }
+
+                override fun onUpdate(snapshot: JSONObject, events: org.json.JSONArray?) {
+                    if (!isCurrent(config, activeGeneration)) return
+                    notifier.observeEvents(events)
+                    notifier.observe(snapshot)
+                    val serialized = snapshot.toString()
+                    scope.launch {
+                        runCatching { snapshotCache.save(config.deviceId, serialized) }
+                    }
+                }
+
+                override fun onStreamError(
+                    code: String,
+                    message: String,
+                    unauthorized: Boolean,
+                    fromRelay: Boolean,
+                ) {
+                    if (!isCurrent(config, activeGeneration)) return
+                    if (unauthorized && !fromRelay) {
+                        updateForeground("Pair this phone with Lume again.")
+                        stopSelf()
+                    }
+                }
+
+                override fun onDisconnected(reason: String?) {
+                    if (!isCurrent(config, activeGeneration)) return
+                    synchronized(lock) {
+                        relayConnection = null
+                    }
+                    scheduleReconnect(config, activeGeneration, fromRelay = true)
+                }
+
+                override fun onNodePresence(online: Boolean) {
+                    if (!isCurrent(config, activeGeneration)) return
+                    if (!online) {
+                        updateForeground("Computer offline on Relay…")
+                    }
+                }
+            },
+        )
+        synchronized(lock) {
+            if (!isCurrentLocked(config, activeGeneration)) {
+                conn.close()
+                return
+            }
+            relayConnection = conn
+        }
+        try {
+            conn.connect()
+        } catch (_: Exception) {
+            conn.close()
+            scheduleReconnect(config, activeGeneration, fromRelay = true)
         }
     }
 
@@ -133,6 +256,8 @@ internal class LumeRealtimeService : Service() {
         config: LumeStoredCredentials,
         activeGeneration: Long,
     ) = object : WebSocketListener() {
+        private val cachedTransportKey = LumeTransportCrypto.keyFromToken(config.token)
+
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (!isCurrent(config, activeGeneration)) {
                 webSocket.cancel()
@@ -149,7 +274,7 @@ internal class LumeRealtimeService : Service() {
                 .put("requestNonce", requestNonce)
                 .put("streamNonce", activeStreamNonce)
             val encrypted = LumeTransportCrypto.encrypt(
-                LumeTransportCrypto.keyFromToken(config.token),
+                cachedTransportKey,
                 payload.toString(),
                 "lume-stream-auth-v1",
             )
@@ -164,7 +289,7 @@ internal class LumeRealtimeService : Service() {
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             if (!isCurrent(config, activeGeneration)) return
-            runCatching { handleStreamMessage(config, text) }
+            runCatching { handleStreamMessage(config, cachedTransportKey, text) }
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -189,7 +314,11 @@ internal class LumeRealtimeService : Service() {
         }
     }
 
-    private fun handleStreamMessage(config: LumeStoredCredentials, text: String) {
+    private fun handleStreamMessage(
+        config: LumeStoredCredentials,
+        key: ByteArray,
+        text: String,
+    ) {
         val outer = JSONObject(text)
         if (outer.optString("type") != "secure_message") return
         val sequence = outer.getLong("sequence")
@@ -198,7 +327,7 @@ internal class LumeRealtimeService : Service() {
             streamNonce ?: return
         }
         val decoded = LumeTransportCrypto.decrypt(
-            LumeTransportCrypto.keyFromToken(config.token),
+            key,
             LumeEncryptedEnvelope(
                 outer.getString("nonce"),
                 outer.getString("ciphertext"),
@@ -235,29 +364,45 @@ internal class LumeRealtimeService : Service() {
     private fun scheduleReconnect(
         config: LumeStoredCredentials,
         activeGeneration: Long,
+        fromRelay: Boolean = false,
     ) {
         val shouldDiscover: Boolean
+        val immediateRelayFallback: Boolean
         synchronized(lock) {
             if (!isCurrentLocked(config, activeGeneration)) return
             if (reconnectFuture?.isDone == false || discoveryInProgress) return
             socket = null
+            if (fromRelay) relayConnection = null
             reconnectAttempt += 1
+            val localNetwork = isLocalNetworkAvailable()
+            immediateRelayFallback = !fromRelay && config.hasRelay && reconnectAttempt == 1
             val now = System.currentTimeMillis()
-            shouldDiscover = reconnectAttempt >= 2 &&
+            shouldDiscover = !immediateRelayFallback &&
+                localNetwork &&
+                reconnectAttempt >= 2 &&
                 config.desktopId != null &&
                 now - lastDiscoveryAt >= DISCOVERY_INTERVAL_MS
-            if (shouldDiscover) {
+            if (immediateRelayFallback) {
+                reconnectFuture = null
+            } else if (shouldDiscover) {
                 discoveryInProgress = true
                 lastDiscoveryAt = now
             } else {
                 val multiplier = 1L shl min(reconnectAttempt - 1, 5)
                 val delay = min(15_000L, 500L * multiplier)
+                val useRelayNext = config.hasRelay &&
+                    (!config.hasGateway || !localNetwork || !fromRelay)
                 reconnectFuture = scheduler.schedule(
-                    { openSocket(config, activeGeneration) },
+                    { openConnection(config, activeGeneration, preferRelay = useRelayNext) },
                     delay,
                     TimeUnit.MILLISECONDS,
                 )
             }
+        }
+        if (immediateRelayFallback) {
+            updateForeground("Connecting via Relay…")
+            openConnection(config, activeGeneration, preferRelay = true)
+            return
         }
         updateForeground(
             if (shouldDiscover) "Finding this Lume desktop…" else "Reconnecting to Lume…",
@@ -299,7 +444,21 @@ internal class LumeRealtimeService : Service() {
     private fun isCurrentLocked(
         config: LumeStoredCredentials,
         activeGeneration: Long,
-    ): Boolean = credentials == config && generation == activeGeneration
+    ): Boolean {
+        val current = credentials ?: return false
+        return generation == activeGeneration &&
+            current.deviceId == config.deviceId &&
+            current.gateway == config.gateway
+    }
+
+    private fun isLocalNetworkAvailable(): Boolean = runCatching {
+        val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return true
+        val active = cm.activeNetwork ?: return true
+        val caps = cm.getNetworkCapabilities(active) ?: return true
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }.getOrDefault(true)
 
     private fun updateForeground(detail: String) {
         val manager = getSystemService(NotificationManager::class.java)

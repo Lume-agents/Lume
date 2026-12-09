@@ -36,6 +36,7 @@ mod legacy_cli_gateway_cleanup;
 #[cfg(target_os = "macos")]
 mod macos_process_supervisor;
 mod mobile_gateway;
+mod mobile_relay;
 mod mobile_server;
 mod node_audit;
 mod node_auth;
@@ -1051,10 +1052,13 @@ fn begin_mobile_pairing(
     gateway: State<'_, mobile_gateway::MobileGateway>,
     server: State<'_, mobile_server::MobileServer>,
 ) -> Result<mobile_gateway::PairingOffer, String> {
-    if !server.status().network_reachable {
-        return Err("Ative o acesso pela rede local antes de parear um dispositivo".into());
+    let status = server.status();
+    if !status.network_reachable && !status.relay_enabled {
+        return Err("Ative o acesso pela rede local ou o Relay antes de parear um dispositivo".into());
     }
-    gateway.begin_pairing()
+    let offer = gateway.begin_pairing()?;
+    server.notify_pairing_opened();
+    Ok(offer)
 }
 
 #[tauri::command]
@@ -1095,6 +1099,48 @@ fn disable_mobile_gateway(
 }
 
 #[tauri::command]
+async fn enable_mobile_relay(
+    state: State<'_, AppState>,
+    server: State<'_, mobile_server::MobileServer>,
+) -> Result<mobile_server::MobileServerStatus, String> {
+    let state = state.inner().clone();
+    let server = server.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let status = server.enable_relay()?;
+        let mut preferences = state.preferences()?;
+        preferences.mobile_relay_enabled = true;
+        if let Err(error) = state.save_preferences(&preferences) {
+            let _ = server.disable_relay();
+            return Err(error);
+        }
+        Ok(status)
+    })
+    .await
+    .map_err(|error| format!("Não foi possível ativar o Relay mobile: {error}"))?
+}
+
+#[tauri::command]
+async fn disable_mobile_relay(
+    state: State<'_, AppState>,
+    server: State<'_, mobile_server::MobileServer>,
+) -> Result<mobile_server::MobileServerStatus, String> {
+    let state = state.inner().clone();
+    let server = server.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let status = server.disable_relay();
+        let mut preferences = state.preferences()?;
+        preferences.mobile_relay_enabled = false;
+        if let Err(error) = state.save_preferences(&preferences) {
+            let _ = server.enable_relay();
+            return Err(error);
+        }
+        Ok(status)
+    })
+    .await
+    .map_err(|error| format!("Não foi possível desativar o Relay mobile: {error}"))?
+}
+
+#[tauri::command]
 fn list_paired_devices(
     state: State<'_, AppState>,
     gateway: State<'_, mobile_gateway::MobileGateway>,
@@ -1106,9 +1152,15 @@ fn list_paired_devices(
 fn revoke_paired_device(
     state: State<'_, AppState>,
     gateway: State<'_, mobile_gateway::MobileGateway>,
+    server: State<'_, mobile_server::MobileServer>,
     id: String,
 ) -> Result<bool, String> {
-    gateway.revoke(state.inner(), &id)
+    let relay_key = state.mobile_device_relay_key(&id).ok().flatten();
+    let revoked = gateway.revoke(state.inner(), &id)?;
+    if revoked {
+        server.revoke_device_relay_key(&id, relay_key);
+    }
+    Ok(revoked)
 }
 
 #[tauri::command]
@@ -4476,9 +4528,15 @@ pub fn run() {
                 eprintln!("{error}");
                 mobile_server::MobileServer::default()
             });
-            if state.preferences()?.mobile_gateway_enabled {
+            let mobile_prefs = state.preferences()?;
+            if mobile_prefs.mobile_gateway_enabled {
                 if let Err(error) = mobile_server.enable_network() {
                     eprintln!("Could not restore mobile network access: {error}");
+                }
+            }
+            if mobile_prefs.mobile_relay_enabled {
+                if let Err(error) = mobile_server.enable_relay() {
+                    eprintln!("Could not restore mobile relay access: {error}");
                 }
             }
             trace.mark("mobile server");
@@ -4649,6 +4707,8 @@ pub fn run() {
             get_mobile_gateway_status,
             enable_mobile_gateway,
             disable_mobile_gateway,
+            enable_mobile_relay,
+            disable_mobile_relay,
             list_paired_devices,
             revoke_paired_device,
             set_paired_device_scopes,

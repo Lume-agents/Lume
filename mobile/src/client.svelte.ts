@@ -4,8 +4,10 @@ import type { WorkflowBoardBackend } from "$lib/workflowBoardBackend";
 import type { AgentSlashCommand } from "$lib/slashCommands";
 import type { CodexThreadModelSettings, PathMention } from "$lib/lume";
 import { decodeBytes, decryptPayload, encodeBytes, encryptPayload, keyFromSecret, randomBytes, type Envelope } from "./crypto";
+import { ed25519PublicKey, generateEd25519Seed } from "./ed25519";
 import { isNativeShell, nativePlatform, plugin, realtimePlugin, updaterPlugin, type MonitoringStatus, type RealtimeState } from "./native";
 import { pairingIntentUrl, parsePairingTarget, suggestedDeviceName, type PairingTarget } from "./pairing";
+import { isAllowedRelayUrl, MobileRelayClient, pairOverRelay, RelayHttpError } from "./relay";
 import type { PreparedImage } from "./images";
 import { usageResetNotice } from "./usageReset";
 
@@ -16,6 +18,9 @@ const keys = {
   gateway: "lume-mobile-gateway-v1",
   device: "lume-mobile-device-v1",
   desktop: "lume-mobile-desktop-v1",
+  relayUrl: "lume-mobile-relay-url-v1",
+  relayRoom: "lume-mobile-relay-room-v1",
+  relaySeed: "lume-mobile-relay-seed-v1",
   biometric: "lume-mobile-biometric-v1",
   notifications: "lume-mobile-notifications-v1",
   background: "lume-mobile-background-v1",
@@ -85,6 +90,9 @@ export class MobileClient {
   phase = $state<Phase>("starting");
   pairingCode = $state<string | null>(null);
   apiBase = $state(read(keys.gateway) || "");
+  relayUrl = $state(read(keys.relayUrl) || "");
+  relayRoom = $state(read(keys.relayRoom) || "");
+  transport = $state<"lan" | "relay" | null>(null);
   deviceName = $state(suggestedDeviceName());
   pairing = $state(false);
   pairMessage = $state("");
@@ -123,6 +131,11 @@ export class MobileClient {
   private desktopId = read(keys.desktop);
   private nativeCredentials = false;
   private transportKey: Promise<CryptoKey> | undefined;
+  private webRelay: MobileRelayClient | null = null;
+  private webRelayConnecting: Promise<MobileRelayClient> | null = null;
+  private lastRelaySyncAt = 0;
+  private relaySyncInFlight = false;
+  private lanProbeInFlight = false;
   private lastSequence = 0;
   private realtimeConnected = false;
   private realtimeListeners = false;
@@ -150,6 +163,12 @@ export class MobileClient {
   constructor() {
     const params = new URLSearchParams(location.hash.slice(1) || location.search);
     this.pairingCode = params.get("code");
+    const relay = params.get("relay");
+    const room = params.get("room");
+    if (relay && room && isAllowedRelayUrl(relay)) {
+      this.relayUrl = relay.replace(/\/+$/, "");
+      this.relayRoom = room;
+    }
   }
 
   get pt() { return this.language === "pt-BR"; }
@@ -157,6 +176,7 @@ export class MobileClient {
   get sessions(): HubSession[] { return this.snapshot?.sessions ?? []; }
   get scopes(): string[] { return this.device?.scopes ?? []; }
   get paired() { return Boolean(this.token || this.nativeCredentials); }
+  get hasRelay() { return Boolean(this.relayUrl && this.relayRoom); }
   get platform() { return nativePlatform(); }
   get nativeBackground() { return nativePlatform() === "android" && Boolean(realtimePlugin()); }
   get showInstallPrompt() {
@@ -235,22 +255,198 @@ export class MobileClient {
 
   // ---------------------------------------------------------------- transport
 
-  private localFetch(url: string, options: RequestInit) {
-    return fetch(url, { ...options, targetAddressSpace: "local" } as RequestInit);
+  private connectedLabel() {
+    return this.transport === "relay"
+      ? this.tr("Connected (Relay)", "Conectado (Relay)")
+      : this.tr("Connected", "Conectado");
   }
 
-  private async securePair(body: { code: string | null; deviceName: string }) {
+  private getOrCreateRelaySeed(): Uint8Array {
+    const stored = read(keys.relaySeed);
+    if (stored) {
+      try {
+        const bytes = decodeBytes(stored);
+        if (bytes.byteLength === 32) return bytes;
+      } catch { /* regenerate below */ }
+    }
+    const seed = generateEd25519Seed();
+    write(keys.relaySeed, encodeBytes(seed));
+    return seed;
+  }
+
+  private async getRelayPublicKeyB64(): Promise<string> {
+    const seed = this.getOrCreateRelaySeed();
+    return encodeBytes(await ed25519PublicKey(seed));
+  }
+
+  private setRelayConfig(relayUrl: string | null | undefined, relayRoom: string | null | undefined) {
+    const cleanUrl = String(relayUrl || "").trim().replace(/\/+$/, "");
+    const cleanRoom = String(relayRoom || "").trim();
+    if (cleanUrl && cleanRoom && isAllowedRelayUrl(cleanUrl)) {
+      this.relayUrl = cleanUrl;
+      this.relayRoom = cleanRoom;
+      write(keys.relayUrl, cleanUrl);
+      write(keys.relayRoom, cleanRoom);
+    }
+  }
+
+  private clearRelayConfig() {
+    this.relayUrl = "";
+    this.relayRoom = "";
+    write(keys.relayUrl, null);
+    write(keys.relayRoom, null);
+  }
+
+  private closeWebRelay() {
+    const current = this.webRelay;
+    this.webRelay = null;
+    this.webRelayConnecting = null;
+    if (current) {
+      current.close();
+      if (!realtimePlugin()) this.realtimeConnected = false;
+    }
+  }
+
+  private async ensureWebRelay(): Promise<MobileRelayClient> {
+    if (this.webRelay?.connected) return this.webRelay;
+    if (this.webRelayConnecting) return this.webRelayConnecting;
+    if (!this.hasRelay || !this.token || !this.deviceId) {
+      throw new Error(this.tr("Relay is not configured for this device.", "O Relay não está configurado para este aparelho."));
+    }
+    const promise = (async () => {
+      this.transportKey ||= keyFromSecret(this.token!);
+      const key = await this.transportKey;
+      const client = new MobileRelayClient(
+        this.relayUrl,
+        this.relayRoom,
+        this.getOrCreateRelaySeed(),
+        this.deviceId!,
+        key,
+      );
+      await client.connect();
+      this.webRelay = client;
+      this.transport = "relay";
+      await client.startStream({
+        onSnapshot: (snapshot, sequence) => {
+          this.realtimeConnected = true;
+          this.transport = "relay";
+          this.applyRealtimeSnapshot(snapshot, sequence, false);
+        },
+        onUpdate: (snapshot, events) => {
+          this.realtimeConnected = true;
+          this.transport = "relay";
+          this.notifyUsageResetEvents(events);
+          for (const event of events) this.lastSequence = Math.max(this.lastSequence, Number(event.sequence || 0));
+          this.applyRealtimeSnapshot(snapshot, undefined, false);
+        },
+        onStreamError: (code, message) => {
+          if (code === "unauthorized") {
+            void this.forget();
+          } else {
+            this.showBanner(message || this.tr("Relay stream error.", "Erro no canal do Relay."), "error", "connection");
+          }
+        },
+        onClose: () => {
+          if (this.webRelay === client) {
+            this.webRelay = null;
+            this.realtimeConnected = false;
+            if (this.paired) {
+              this.connection = { state: "offline", label: this.tr("Reconnecting", "Reconectando") };
+              clearTimeout(this.pollTimer);
+              this.pollTimer = setTimeout(() => void this.poll(), 1_500);
+            }
+          }
+        },
+        onNodePresence: (online) => {
+          if (!online) {
+            this.connection = { state: "offline", label: this.tr("Computer offline", "Computador offline") };
+          } else if (this.webRelay === client) {
+            this.connection = { state: "offline", label: this.tr("Reconnecting", "Reconectando") };
+          }
+        },
+      });
+      this.realtimeConnected = true;
+      return client;
+    })().finally(() => {
+      this.webRelayConnecting = null;
+    });
+    this.webRelayConnecting = promise;
+    return promise;
+  }
+
+  private async syncRelayRegistration() {
+    if (this.relaySyncInFlight || this.nativeCredentials || !this.paired || !this.apiBase) return;
+    const minInterval = this.hasRelay ? 300_000 : 30_000;
+    if (Date.now() - this.lastRelaySyncAt < minInterval) return;
+    this.relaySyncInFlight = true;
+    try {
+      const publicKey = await this.getRelayPublicKeyB64();
+      const response = await this.secureApi("/api/v1/relay/register", "POST", { publicKey }, 4_000);
+      this.lastRelaySyncAt = Date.now();
+      if (response?.enabled && response.relayUrl && response.room) {
+        this.setRelayConfig(response.relayUrl, response.room);
+      } else if (response && response.enabled === false) {
+        this.clearRelayConfig();
+      }
+    } catch {
+      // Retry on a subsequent LAN refresh.
+    } finally {
+      this.relaySyncInFlight = false;
+    }
+  }
+
+  private async maybeReturnToLan() {
+    if (this.lanProbeInFlight || this.nativeCredentials || !this.paired || !this.webRelay?.connected) return;
+    if (!this.apiBase.startsWith("http://")) return;
+    this.lanProbeInFlight = true;
+    try {
+      const response = await this.localFetch(`${this.apiBase}/api/v1/health`, { method: "GET", cache: "no-store" }, 1_500);
+      if (response.ok && this.webRelay?.connected) {
+        this.closeWebRelay();
+        await this.refresh();
+      }
+    } catch {
+      // Still outside the local network; stay on Relay.
+    } finally {
+      this.lanProbeInFlight = false;
+    }
+  }
+
+  private localFetch(url: string, options: RequestInit, timeoutMs?: number) {
+    if (!timeoutMs) return fetch(url, { ...options, targetAddressSpace: "local" } as RequestInit);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    return fetch(url, { ...options, signal: controller.signal, targetAddressSpace: "local" } as RequestInit)
+      .finally(() => clearTimeout(timer));
+  }
+
+  private async securePair(body: { code: string | null; deviceName: string }, timeoutMs?: number) {
     const key = await keyFromSecret(this.pairingCode || body.code || "");
-    const envelope = await encryptPayload(key, { deviceName: body.deviceName, timestamp: Date.now() }, "lume-pair-request-v1");
+    const relayPublicKey = await this.getRelayPublicKeyB64();
+    const envelope = await encryptPayload(
+      key,
+      { deviceName: body.deviceName, timestamp: Date.now(), relayPublicKey },
+      "lume-pair-request-v1",
+    );
     const response = await this.localFetch(`${this.apiBase}/api/v1/pair-secure`, {
       method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(envelope),
-    });
+    }, timeoutMs);
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error?.message || `Lume returned ${response.status}`);
     return decryptPayload<any>(key, payload as Envelope, "lume-pair-response-v1");
   }
 
-  private async secureApi(path: string, method: string, body: unknown) {
+  private async pairViaRelay(body: { code: string | null; deviceName: string }) {
+    return pairOverRelay({
+      relayUrl: this.relayUrl,
+      room: this.relayRoom,
+      seed: this.getOrCreateRelaySeed(),
+      code: this.pairingCode || body.code || "",
+      deviceName: body.deviceName,
+    });
+  }
+
+  private async secureApi(path: string, method: string, body: unknown, timeoutMs?: number) {
     if (!this.token || !this.deviceId) {
       await this.forget();
       throw new Error(this.tr("Pair this phone with Lume again.", "Pareie este celular com o Lume de novo."));
@@ -261,25 +457,77 @@ export class MobileClient {
     const envelope = await encryptPayload(key, { method, path, body, timestamp: Date.now(), requestNonce }, "lume-secure-request-v1");
     const response = await this.localFetch(`${this.apiBase}/api/v1/secure`, {
       method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId: this.deviceId, ...envelope }),
-    });
+    }, timeoutMs);
     const outer = await response.json().catch(() => ({}));
     if (!response.ok) {
       if (response.status === 401) await this.forget();
-      throw new Error(outer.error?.message || `Lume returned ${response.status}`);
+      const err = new Error(outer.error?.message || `Lume returned ${response.status}`) as Error & { status?: number };
+      err.status = response.status;
+      throw err;
     }
     const secure = await decryptPayload<{ status: number; body: any }>(key, outer as Envelope, `lume-secure-response-v1:${requestNonce}`);
     if (secure.status < 200 || secure.status >= 300) {
       if (secure.status === 401) await this.forget();
-      throw new Error(secure.body?.error?.message || `Lume returned ${secure.status}`);
+      const err = new Error(secure.body?.error?.message || `Lume returned ${secure.status}`) as Error & { status?: number };
+      err.status = secure.status;
+      throw err;
     }
+    this.transport = "lan";
     return secure.body;
+  }
+
+  private async relayApi(path: string, method: string, body: unknown) {
+    try {
+      const relay = await this.ensureWebRelay();
+      const result = await relay.request(path, method, body);
+      this.transport = "relay";
+      return result;
+    } catch (error) {
+      if (error instanceof RelayHttpError && error.status === 401) {
+        if (!error.fromRelay && error.code !== "relay_unauthorized") {
+          await this.forget();
+        } else {
+          this.closeWebRelay();
+        }
+      }
+      throw error;
+    }
   }
 
   async api(path: string, method = "GET", body: unknown = null): Promise<any> {
     const realtime = this.nativeCredentials ? realtimePlugin() : null;
     if (realtime && path !== "/api/v1/pair") return realtime.request({ method, path, body: body ?? {} });
+    if (path === "/api/v1/pair") {
+      const pairBody = body as { code: string | null; deviceName: string };
+      if (this.apiBase.startsWith("http://")) {
+        try {
+          return await this.securePair(pairBody, this.hasRelay ? 3_500 : undefined);
+        } catch (error) {
+          if (this.hasRelay && this.isNetworkFailure(error)) {
+            return await this.pairViaRelay(pairBody);
+          }
+          throw error;
+        }
+      }
+      if (this.hasRelay && !this.apiBase) {
+        return await this.pairViaRelay(pairBody);
+      }
+    }
+    if (this.webRelay?.connected) {
+      return this.relayApi(path, method, body);
+    }
     if (this.apiBase.startsWith("http://")) {
-      return path === "/api/v1/pair" ? this.securePair(body as { code: string | null; deviceName: string }) : this.secureApi(path, method, body);
+      try {
+        return await this.secureApi(path, method, body, this.hasRelay ? 4_000 : undefined);
+      } catch (error) {
+        if (this.hasRelay && this.isNetworkFailure(error)) {
+          return await this.relayApi(path, method, body);
+        }
+        throw error;
+      }
+    }
+    if (!this.apiBase && this.hasRelay) {
+      return this.relayApi(path, method, body);
     }
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
@@ -290,6 +538,13 @@ export class MobileClient {
       throw new Error(payload.error?.message || `Lume returned ${response.status}`);
     }
     return payload;
+  }
+
+  private isNetworkFailure(error: unknown) {
+    const status = (error as { status?: number })?.status;
+    if (typeof status === "number") return false;
+    const detail = String((error as Error)?.message || error);
+    return (error as Error)?.name === "AbortError" || /failed to fetch|networkerror|load failed|abort|timeout|timed out/i.test(detail);
   }
 
   async command(command: CommandInput, { refresh = true } = {}): Promise<HubCommandResponse> {
@@ -308,6 +563,7 @@ export class MobileClient {
   async start() {
     window.addEventListener("beforeinstallprompt", (event) => event.preventDefault());
     document.addEventListener("visibilitychange", () => this.onVisible());
+    window.addEventListener("online", () => { void this.maybeReturnToLan(); });
     this.registerServiceWorker();
     if (this.token && !this.deviceId) {
       write(keys.token, null);
@@ -335,12 +591,18 @@ export class MobileClient {
   }
 
   private async forget() {
+    this.closeWebRelay();
     const realtime = realtimePlugin();
     const cleared = realtime ? realtime.clearCredentials().catch(() => undefined) : Promise.resolve();
-    for (const key of [keys.token, keys.device, keys.desktop]) write(key, null);
+    for (const key of [keys.token, keys.device, keys.desktop, keys.relayUrl, keys.relayRoom, keys.relaySeed]) write(key, null);
     this.token = null;
     this.deviceId = null;
     this.desktopId = null;
+    this.relayUrl = "";
+    this.relayRoom = "";
+    this.transport = null;
+    this.lastRelaySyncAt = 0;
+    this.relaySyncInFlight = false;
     this.nativeCredentials = false;
     this.realtimeConnected = false;
     this.usageEventsSeeded = false;
@@ -365,11 +627,12 @@ export class MobileClient {
     try {
       const stored = await realtime.getStoredConnection();
       if (!stored.paired) return false;
-      this.apiBase = stored.gateway;
+      this.apiBase = stored.gateway || "";
       this.deviceId = stored.deviceId;
       this.desktopId = stored.desktopId || null;
+      this.setRelayConfig(stored.relayUrl, stored.relayRoom);
       this.nativeCredentials = true;
-      write(keys.gateway, this.apiBase);
+      write(keys.gateway, this.apiBase || null);
       write(keys.device, this.deviceId);
       if (this.desktopId) write(keys.desktop, this.desktopId);
       return true;
@@ -395,9 +658,10 @@ export class MobileClient {
       const [snapshot, device] = await Promise.all([this.api("/api/v1/snapshot"), this.api("/api/v1/me")]);
       this.device = device;
       this.applySnapshot(snapshot);
+      if (this.transport === "lan") void this.syncRelayRegistration();
       void this.loadDesktopAppearance();
       this.cached = false;
-      this.connection = { state: "online", label: this.tr("Connected", "Conectado") };
+      this.connection = { state: "online", label: this.connectedLabel() };
       this.hideBanner("connection");
     } catch (error) {
       this.connection = { state: "offline", label: this.tr("Offline", "Offline") };
@@ -470,8 +734,11 @@ export class MobileClient {
     const connected = state.status === "connected";
     const changed = this.realtimeConnected !== connected;
     this.realtimeConnected = connected;
+    if (state.transport === "lan" || state.transport === "relay") {
+      this.transport = state.transport;
+    }
     if (connected) {
-      this.connection = { state: "online", label: this.tr("Connected", "Conectado") };
+      this.connection = { state: "online", label: this.connectedLabel() };
       this.hideBanner("connection");
     } else if (state.status === "reconnecting") {
       this.connection = { state: "offline", label: this.tr("Reconnecting", "Reconectando") };
@@ -491,14 +758,14 @@ export class MobileClient {
       this.connection = { state: "offline", label: this.tr("Cached", "Em cache") };
       this.showBanner(this.tr("Showing the last state saved on this phone.", "Mostrando o último estado salvo neste celular."), "info", "connection");
     } else {
-      this.connection = { state: "online", label: this.tr("Connected", "Conectado") };
+      this.connection = { state: "online", label: this.connectedLabel() };
       this.hideBanner("connection");
     }
   }
 
   private async initializeRealtime() {
     const realtime = realtimePlugin();
-    if (!realtime || !this.deviceId || !this.apiBase || (!this.token && !this.nativeCredentials)) return false;
+    if (!realtime || !this.deviceId || (!this.apiBase && !this.hasRelay) || (!this.token && !this.nativeCredentials)) return false;
     if (!this.realtimeListeners) {
       await realtime.addListener("connectionChanged", this.applyRealtimeState);
       await realtime.addListener("sessionSnapshot", ({ snapshot, sequence, cached }) => this.applyRealtimeSnapshot(snapshot, sequence, cached));
@@ -513,8 +780,13 @@ export class MobileClient {
           this.realtimeConnected = false;
           write(keys.device, null);
           write(keys.desktop, null);
+          write(keys.relayUrl, null);
+          write(keys.relayRoom, null);
+          write(keys.relaySeed, null);
           this.deviceId = null;
           this.desktopId = null;
+          this.relayUrl = "";
+          this.relayRoom = "";
           this.showEntry();
         }
         if (code === "background_service_unavailable") {
@@ -527,13 +799,23 @@ export class MobileClient {
       this.realtimeListeners = true;
     }
     try {
+      const relaySeed = encodeBytes(this.getOrCreateRelaySeed());
       const state = this.token
-        ? await realtime.connect({ gateway: this.apiBase, desktopId: this.desktopId, deviceId: this.deviceId, token: this.token })
+        ? await realtime.connect({
+            gateway: this.apiBase,
+            desktopId: this.desktopId,
+            deviceId: this.deviceId,
+            token: this.token,
+            relayUrl: this.relayUrl || null,
+            relayRoom: this.relayRoom || null,
+            relaySeed,
+          })
         : await realtime.connect();
       this.nativeCredentials = Boolean(state.credentialsStored || this.nativeCredentials);
-      // Once Android holds the credentials in its keystore, the page forgets the token.
+      // Once Android holds the credentials in its keystore, the page forgets the token and relay seed.
       if (this.nativeCredentials && this.token) {
         write(keys.token, null);
+        write(keys.relaySeed, null);
         this.token = null;
         this.transportKey = undefined;
       }
@@ -567,14 +849,22 @@ export class MobileClient {
   }
 
   private applyPairingTarget(target: PairingTarget) {
-    this.apiBase = target.gateway;
+    this.apiBase = target.gateway || "";
+    if (target.relayUrl && target.relayRoom) {
+      this.setRelayConfig(target.relayUrl, target.relayRoom);
+    } else {
+      this.relayUrl = "";
+      this.relayRoom = "";
+      write(keys.relayUrl, null);
+      write(keys.relayRoom, null);
+    }
     if (target.token && target.deviceId) {
       this.token = target.token;
       this.deviceId = target.deviceId;
       this.desktopId = target.desktopId || null;
       this.pairingCode = null;
       this.transportKey = undefined;
-      write(keys.gateway, this.apiBase);
+      write(keys.gateway, this.apiBase || null);
       write(keys.token, this.token);
       write(keys.device, this.deviceId);
       if (this.desktopId) write(keys.desktop, this.desktopId);
@@ -585,7 +875,7 @@ export class MobileClient {
     this.pairingCode = target.code;
     this.desktopId = target.desktopId || null;
     this.installPromptDismissed = sessionStorage.getItem(`lume-install-prompt-dismissed:${this.pairingCode}`) === "1";
-    write(keys.gateway, this.apiBase);
+    write(keys.gateway, this.apiBase || null);
     this.pairMessage = "";
     this.showEntry();
     this.prepareNativeLaunch(target);
@@ -647,8 +937,11 @@ export class MobileClient {
       this.token = credentials.token;
       this.deviceId = credentials.device.id;
       this.desktopId = credentials.desktopId || this.desktopId;
+      if (credentials.relay?.relayUrl && credentials.relay?.room) {
+        this.setRelayConfig(credentials.relay.relayUrl, credentials.relay.room);
+      }
       this.pairingCode = null;
-      write(keys.gateway, this.apiBase);
+      write(keys.gateway, this.apiBase || null);
       write(keys.token, this.token);
       write(keys.device, this.deviceId);
       if (this.desktopId) write(keys.desktop, this.desktopId);
@@ -1043,6 +1336,7 @@ export class MobileClient {
   private onVisible() {
     if (document.hidden) return;
     if (this.pairingCode && !this.paired) this.scheduleAutomaticPairing();
+    if (this.webRelay?.connected) void this.maybeReturnToLan();
     if (nativePlatform() !== "android") return;
     const realtime = realtimePlugin();
     if (realtime?.getStatus) void realtime.getStatus().then((status) => this.applyMonitoringStatus(status)).catch(() => undefined);

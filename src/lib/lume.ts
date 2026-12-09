@@ -90,6 +90,7 @@ export const defaultPreferences: Preferences = {
   popupNotificationsEnabled: true,
   autostart: true,
   mobileGatewayEnabled: false,
+  mobileRelayEnabled: false,
   monitorId: undefined,
   ompIdleTimeoutMinutes: 30,
   overlayX: undefined,
@@ -227,6 +228,14 @@ export async function enableMobileGateway(): Promise<MobileGatewayStatus> {
 
 export async function disableMobileGateway(): Promise<MobileGatewayStatus> {
   return invoke<MobileGatewayStatus>("disable_mobile_gateway");
+}
+
+export async function enableMobileRelay(): Promise<MobileGatewayStatus> {
+  return invoke<MobileGatewayStatus>("enable_mobile_relay");
+}
+
+export async function disableMobileRelay(): Promise<MobileGatewayStatus> {
+  return invoke<MobileGatewayStatus>("disable_mobile_relay");
 }
 
 export async function beginMobilePairing(): Promise<MobilePairingOffer> {

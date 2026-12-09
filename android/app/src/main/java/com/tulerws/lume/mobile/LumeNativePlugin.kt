@@ -1,5 +1,8 @@
 package com.tulerws.lume.mobile
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -35,16 +38,28 @@ class LumeNativePlugin : Plugin() {
         val desktopId: String?,
         val deviceId: String,
         val token: String,
-    )
+        val relayUrl: String? = null,
+        val relayRoom: String? = null,
+        val relaySeed: String? = null,
+    ) {
+        val hasGateway: Boolean
+            get() = gateway.startsWith("http")
+
+        val hasRelay: Boolean
+            get() = !relayUrl.isNullOrBlank() && !relayRoom.isNullOrBlank()
+    }
 
     private val lock = Any()
     private val random = SecureRandom()
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private val storageScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+    private val relayClient = client.newBuilder()
+        .pingInterval(0, TimeUnit.MILLISECONDS)
         .build()
 
     @Volatile
@@ -52,6 +67,12 @@ class LumeNativePlugin : Plugin() {
 
     @Volatile
     private var socket: WebSocket? = null
+
+    @Volatile
+    private var relayConnection: LumeRelayConnection? = null
+
+    @Volatile
+    private var activeTransport: String = "lan"
 
     @Volatile
     private var connectionState = "disconnected"
@@ -69,6 +90,7 @@ class LumeNativePlugin : Plugin() {
     private var receivedSequence = 0L
     private var discoveryInProgress = false
     private var lastDiscoveryAt = 0L
+    private var relaySyncDoneForGeneration = -1L
     private lateinit var credentialStore: LumeCredentialStore
     private lateinit var snapshotCache: LumeSnapshotCache
     private lateinit var discovery: LumeDiscovery
@@ -84,33 +106,47 @@ class LumeNativePlugin : Plugin() {
 
     @PluginMethod
     fun connect(call: PluginCall) {
-        val gateway = call.getString("gateway")?.trim()?.trimEnd('/')
+        val gateway = call.getString("gateway")?.trim()?.trimEnd('/') ?: ""
         val desktopId = call.getString("desktopId")?.trim()?.takeIf(String::isNotEmpty)
         val deviceId = call.getString("deviceId")?.trim()
         val token = call.getString("token")?.trim()
-        val suppliedValues = listOf(gateway, deviceId, token).count { !it.isNullOrEmpty() }
-        if (suppliedValues in 1..2) {
+        val relayUrl = call.getString("relayUrl")?.trim()?.trimEnd('/')?.takeIf(String::isNotEmpty)
+        val relayRoom = call.getString("relayRoom")?.trim()?.takeIf(String::isNotEmpty)
+        val relaySeed = call.getString("relaySeed")?.trim()?.takeIf(String::isNotEmpty)
+        val hasIdentity = !deviceId.isNullOrEmpty() && !token.isNullOrEmpty()
+        val partialIdentity = (!deviceId.isNullOrEmpty()) xor (!token.isNullOrEmpty())
+        if (partialIdentity) {
             call.reject(
-                "Gateway, deviceId and token must be supplied together.",
+                "DeviceId and token must be supplied together.",
                 "INVALID_CONNECTION",
             )
             return
         }
         storageScope.launch {
             try {
-                val config = if (suppliedValues == 3) {
-                    val supplied = ConnectionConfig(
-                        gateway = gateway!!,
+                val config = if (hasIdentity) {
+                    val existing = credentialStore.read()
+                    val baseStored = LumeStoredCredentials(
+                        gateway = gateway,
                         desktopId = desktopId,
                         deviceId = deviceId!!,
                         token = token!!,
+                        relayUrl = relayUrl,
+                        relayRoom = relayRoom,
+                        relaySeed = relaySeed ?: existing?.relaySeed,
                     )
-                    validateConfig(supplied)
-                    credentialStore.save(supplied.toStored())
+                    val (withSeed, _) = LumeRelayProtocol.ensureSeed(baseStored)
+                    val supplied = withSeed.toConnectionConfig()
+                    credentialStore.save(withSeed)
                     supplied
                 } else {
-                    credentialStore.read()?.toConnectionConfig()
+                    val stored = credentialStore.read()
                         ?: throw IllegalStateException("This phone is not paired with Lume.")
+                    val (withSeed, _) = LumeRelayProtocol.ensureSeed(stored)
+                    if (withSeed != stored) {
+                        runCatching { credentialStore.save(withSeed) }
+                    }
+                    withSeed.toConnectionConfig()
                 }
                 restoreCachedSnapshot(config)
                 if (appInForeground) {
@@ -149,10 +185,12 @@ class LumeNativePlugin : Plugin() {
             lastDiscoveryAt = 0
             socket?.cancel()
             socket = null
+            relayConnection?.close()
+            relayConnection = null
             connectionState = "connecting"
         }
         emitConnectionState()
-        openSocket(config, generation)
+        openConnection(config, generation, preferRelay = !config.hasGateway)
         val result = statusPayload()
         result.put("credentialsStored", true)
         resolveOnMain(call, result)
@@ -166,6 +204,8 @@ class LumeNativePlugin : Plugin() {
             reconnectFuture = null
             socket?.cancel()
             socket = null
+            relayConnection?.close()
+            relayConnection = null
             streamNonce = null
             receivedSequence = 0
             reconnectAttempt = 0
@@ -233,6 +273,12 @@ class LumeNativePlugin : Plugin() {
                         result.put("desktopId", credentials.desktopId)
                     }
                     result.put("deviceId", credentials.deviceId)
+                    if (credentials.relayUrl != null) {
+                        result.put("relayUrl", credentials.relayUrl)
+                    }
+                    if (credentials.relayRoom != null) {
+                        result.put("relayRoom", credentials.relayRoom)
+                    }
                 }
                 resolveOnMain(call, result)
             } catch (error: Exception) {
@@ -314,6 +360,15 @@ class LumeNativePlugin : Plugin() {
         path: String,
         requestBody: JSONObject,
     ) {
+        val activeRelay = relayConnection
+        if ((activeRelay != null && activeRelay.isAuthenticated) || !config.hasGateway) {
+            if (activeRelay == null || !activeRelay.isAuthenticated) {
+                rejectOnMain(pluginCall, "Relay is not connected yet.", "REQUEST_FAILED")
+                return
+            }
+            sendSecureRequestOverRelay(activeRelay, pluginCall, method, path, requestBody)
+            return
+        }
         val requestNonce = randomValue(16)
         val payload = JSONObject()
             .put("method", method)
@@ -338,7 +393,12 @@ class LumeNativePlugin : Plugin() {
             .build()
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: java.io.IOException) {
-                rejectOnMain(pluginCall, e.message ?: "The request could not be sent.", "REQUEST_FAILED", e)
+                val fallbackRelay = relayConnection
+                if (fallbackRelay != null && fallbackRelay.isAuthenticated) {
+                    sendSecureRequestOverRelay(fallbackRelay, pluginCall, method, path, requestBody)
+                } else {
+                    rejectOnMain(pluginCall, e.message ?: "The request could not be sent.", "REQUEST_FAILED", e)
+                }
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -378,12 +438,74 @@ class LumeNativePlugin : Plugin() {
         })
     }
 
+    private fun sendSecureRequestOverRelay(
+        relay: LumeRelayConnection,
+        pluginCall: PluginCall,
+        method: String,
+        path: String,
+        requestBody: JSONObject,
+    ) {
+        relay.sendSecureRequest(
+            method = method,
+            path = path,
+            body = requestBody,
+            onSuccess = { responseBody ->
+                resolveOnMain(pluginCall, JSObject(responseBody.toString()))
+            },
+            onFailure = { status, message, code ->
+                if (status == 401 && code != "relay_unauthorized") invalidateCredentials()
+                rejectOnMain(pluginCall, message, "REQUEST_FAILED")
+            },
+        )
+    }
+
     override fun handleOnResume() {
         super.handleOnResume()
         appInForeground = true
         LumeRealtimeService.stop(context)
-        desiredConfig?.let(::resumeForegroundConnection)
+        desiredConfig?.let { config ->
+            resumeForegroundConnection(config)
+            maybeReturnToLan(config)
+        }
     }
+
+    private fun maybeReturnToLan(config: ConnectionConfig) {
+        if (!config.hasGateway || !isLocalNetworkAvailable()) return
+        val generation = synchronized(lock) {
+            if (activeTransport != "relay" || relayConnection?.isAuthenticated != true) return
+            connectionGeneration
+        }
+        storageScope.launch {
+            val reachable = runCatching { probeGateway(config) }.getOrDefault(false)
+            if (!reachable) return@launch
+            val nextGeneration: Long
+            val current: ConnectionConfig
+            synchronized(lock) {
+                if (!isCurrentLocked(config, generation) || activeTransport != "relay") return@launch
+                current = desiredConfig ?: config
+                connectionGeneration += 1
+                nextGeneration = connectionGeneration
+                reconnectAttempt = 0
+                reconnectFuture?.cancel(false)
+                reconnectFuture = null
+                relayConnection?.close()
+                relayConnection = null
+                streamNonce = null
+                receivedSequence = 0
+                activeTransport = "lan"
+            }
+            openSocket(current, nextGeneration)
+        }
+    }
+
+    private fun isLocalNetworkAvailable(): Boolean = runCatching {
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return true
+        val active = cm.activeNetwork ?: return true
+        val caps = cm.getNetworkCapabilities(active) ?: return true
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }.getOrDefault(true)
 
     override fun handleOnPause() {
         appInForeground = false
@@ -449,6 +571,8 @@ class LumeNativePlugin : Plugin() {
             reconnectFuture = null
             socket?.close(1000, "Lume Mobile moved to background")
             socket = null
+            relayConnection?.close()
+            relayConnection = null
             streamNonce = null
             receivedSequence = 0
             reconnectAttempt = 0
@@ -485,14 +609,37 @@ class LumeNativePlugin : Plugin() {
             lastDiscoveryAt = 0
             socket?.cancel()
             socket = null
+            relayConnection?.close()
+            relayConnection = null
             connectionState = "connecting"
         }
         emitConnectionState()
-        openSocket(config, generation)
+        openConnection(config, generation, preferRelay = !config.hasGateway)
+    }
+
+    private fun openConnection(
+        config: ConnectionConfig,
+        generation: Long,
+        preferRelay: Boolean = false,
+    ) {
+        if (!isCurrent(config, generation)) return
+        val shouldUseRelay = config.hasRelay && (preferRelay || !config.hasGateway || !isLocalNetworkAvailable())
+        if (shouldUseRelay) {
+            openRelayConnection(config, generation)
+        } else if (config.hasGateway) {
+            openSocket(config, generation)
+        } else {
+            scheduleReconnect(config, generation, "No gateway or Relay configured.", fromRelay = preferRelay)
+        }
     }
 
     private fun openSocket(config: ConnectionConfig, generation: Long) {
         if (!isCurrent(config, generation)) return
+        synchronized(lock) {
+            relayConnection?.close()
+            relayConnection = null
+            activeTransport = "lan"
+        }
         setConnectionState("connecting")
         try {
             val request = Request.Builder()
@@ -501,7 +648,143 @@ class LumeNativePlugin : Plugin() {
                 .build()
             socket = client.newWebSocket(request, socketListener(config, generation))
         } catch (error: Exception) {
-            scheduleReconnect(config, generation, error.message)
+            scheduleReconnect(config, generation, error.message, fromRelay = false)
+        }
+    }
+
+    private fun openRelayConnection(config: ConnectionConfig, generation: Long) {
+        if (!isCurrent(config, generation)) return
+        if (!config.hasRelay) {
+            scheduleReconnect(config, generation, "Relay is not configured.", fromRelay = true)
+            return
+        }
+        val (storedWithSeed, seed) = LumeRelayProtocol.ensureSeed(config.toStored())
+        synchronized(lock) {
+            socket?.cancel()
+            socket = null
+            relayConnection?.close()
+            relayConnection = null
+            activeTransport = "relay"
+        }
+        setConnectionState("connecting")
+        val conn = LumeRelayConnection(
+            client = relayClient,
+            credentials = storedWithSeed,
+            seed = seed,
+            scheduler = scheduler,
+            listener = object : LumeRelayListener {
+                override fun onAuthenticated() {
+                    if (!isCurrent(config, generation)) return
+                    synchronized(lock) {
+                        reconnectAttempt = 0
+                        reconnectFuture?.cancel(false)
+                        reconnectFuture = null
+                        discoveryInProgress = false
+                        activeTransport = "relay"
+                    }
+                    setConnectionState("connected")
+                }
+
+                override fun onSnapshot(snapshot: JSONObject, sequence: Long) {
+                    if (!isCurrent(config, generation)) return
+                    latestSnapshot = snapshot
+                    notifier.observe(snapshot)
+                    persistSnapshot(config.deviceId, snapshot)
+                    emit(
+                        "sessionSnapshot",
+                        JSONObject()
+                            .put("sequence", sequence)
+                            .put("cached", false)
+                            .put("snapshot", snapshot),
+                    )
+                }
+
+                override fun onUpdate(snapshot: JSONObject, events: org.json.JSONArray?) {
+                    if (!isCurrent(config, generation)) return
+                    latestSnapshot = snapshot
+                    notifier.observeEvents(events)
+                    notifier.observe(snapshot)
+                    persistSnapshot(config.deviceId, snapshot)
+                    emit(
+                        "sessionDelta",
+                        JSONObject()
+                            .put("events", events)
+                            .put("cached", false)
+                            .put("snapshot", snapshot),
+                    )
+                }
+
+                override fun onStreamError(
+                    code: String,
+                    message: String,
+                    unauthorized: Boolean,
+                    fromRelay: Boolean,
+                ) {
+                    if (!isCurrent(config, generation)) return
+                    if (unauthorized && !fromRelay) {
+                        invalidateCredentials(config, generation)
+                    } else {
+                        emit(
+                            "streamError",
+                            JSONObject()
+                                .put("code", code)
+                                .put("message", message)
+                                .put("retryable", true),
+                        )
+                    }
+                }
+
+                override fun onDisconnected(reason: String?) {
+                    if (!isCurrent(config, generation)) return
+                    synchronized(lock) {
+                        if (relayConnection != null && !relayConnection!!.isAuthenticated) {
+                            relayConnection = null
+                        }
+                    }
+                    scheduleReconnect(config, generation, reason, fromRelay = true)
+                }
+
+                override fun onNodePresence(online: Boolean) {
+                    if (!isCurrent(config, generation)) return
+                    if (!online) {
+                        emitConnectionState("Desktop offline on Relay.")
+                    }
+                }
+            },
+        )
+        synchronized(lock) {
+            if (!isCurrentLocked(config, generation)) {
+                conn.close()
+                return
+            }
+            relayConnection = conn
+        }
+        try {
+            conn.connect()
+        } catch (error: Exception) {
+            conn.close()
+            scheduleReconnect(config, generation, error.message, fromRelay = true)
+        }
+    }
+
+    private fun syncRelayKeyOverLan(config: ConnectionConfig, generation: Long) {
+        synchronized(lock) {
+            if (relaySyncDoneForGeneration == generation) return
+            relaySyncDoneForGeneration = generation
+        }
+        storageScope.launch {
+            val updated = runCatching {
+                LumeRelayProtocol.registerKeyOverLan(client, config.toStored())
+            }.getOrNull() ?: return@launch
+            val updatedConfig = runCatching { updated.toConnectionConfig() }.getOrNull() ?: return@launch
+            if (updatedConfig != config) {
+                runCatching { credentialStore.save(updated) }
+                synchronized(lock) {
+                    if (isCurrentLocked(config, generation)) {
+                        desiredConfig = updatedConfig
+                    }
+                }
+            }
         }
     }
 
@@ -509,6 +792,8 @@ class LumeNativePlugin : Plugin() {
         config: ConnectionConfig,
         generation: Long,
     ) = object : WebSocketListener() {
+        private val cachedTransportKey = transportKey(config.token)
+
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (!isCurrent(config, generation)) {
                 webSocket.cancel()
@@ -526,7 +811,7 @@ class LumeNativePlugin : Plugin() {
                 .put("requestNonce", requestNonce)
                 .put("streamNonce", activeStreamNonce)
             val encrypted = encrypt(
-                transportKey(config.token),
+                cachedTransportKey,
                 payload.toString(),
                 "lume-stream-auth-v1",
             )
@@ -542,7 +827,7 @@ class LumeNativePlugin : Plugin() {
         override fun onMessage(webSocket: WebSocket, text: String) {
             if (!isCurrent(config, generation)) return
             try {
-                handleStreamMessage(config, text)
+                handleStreamMessage(config, generation, cachedTransportKey, text)
             } catch (error: Exception) {
                 emit(
                     "streamError",
@@ -562,19 +847,24 @@ class LumeNativePlugin : Plugin() {
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            scheduleReconnect(config, generation, reason.ifBlank { null })
+            scheduleReconnect(config, generation, reason.ifBlank { null }, fromRelay = false)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (response?.code == 401 || response?.code == 403) {
                 invalidateCredentials(config, generation)
             } else {
-                scheduleReconnect(config, generation, t.message)
+                scheduleReconnect(config, generation, t.message, fromRelay = false)
             }
         }
     }
 
-    private fun handleStreamMessage(config: ConnectionConfig, text: String) {
+    private fun handleStreamMessage(
+        config: ConnectionConfig,
+        generation: Long,
+        key: ByteArray,
+        text: String,
+    ) {
         val outer = JSONObject(text)
         if (outer.optString("type") != "secure_message") return
         val sequence = outer.getLong("sequence")
@@ -584,7 +874,7 @@ class LumeNativePlugin : Plugin() {
             activeNonce = streamNonce ?: return
         }
         val decoded = decrypt(
-            transportKey(config.token),
+            key,
             LumeEncryptedEnvelope(
                 outer.getString("nonce"),
                 outer.getString("ciphertext"),
@@ -603,8 +893,10 @@ class LumeNativePlugin : Plugin() {
                     reconnectFuture?.cancel(false)
                     reconnectFuture = null
                     discoveryInProgress = false
+                    activeTransport = "lan"
                 }
                 setConnectionState("connected")
+                syncRelayKeyOverLan(config, generation)
             }
 
             "snapshot" -> {
@@ -644,23 +936,36 @@ class LumeNativePlugin : Plugin() {
         config: ConnectionConfig,
         generation: Long,
         reason: String?,
+        fromRelay: Boolean = false,
     ) {
         val delay: Long
         val attempt: Int
         val shouldDiscover: Boolean
+        val immediateRelayFallback: Boolean
         synchronized(lock) {
             if (!isCurrentLocked(config, generation)) return
             if (reconnectFuture?.isDone == false) return
             socket = null
+            if (fromRelay) {
+                relayConnection = null
+            }
             reconnectAttempt += 1
             attempt = reconnectAttempt
             connectionState = "reconnecting"
+            val currentConfig = desiredConfig ?: config
+            val localNetwork = isLocalNetworkAvailable()
+            immediateRelayFallback = !fromRelay && currentConfig.hasRelay && attempt == 1
             val now = System.currentTimeMillis()
-            shouldDiscover = attempt >= 2 &&
-                config.desktopId != null &&
+            shouldDiscover = !immediateRelayFallback &&
+                localNetwork &&
+                attempt >= 2 &&
+                currentConfig.desktopId != null &&
                 !discoveryInProgress &&
                 now - lastDiscoveryAt >= DISCOVERY_INTERVAL_MS
-            if (shouldDiscover) {
+            if (immediateRelayFallback) {
+                reconnectFuture = null
+                delay = 0
+            } else if (shouldDiscover) {
                 discoveryInProgress = true
                 lastDiscoveryAt = now
                 reconnectFuture = null
@@ -668,19 +973,26 @@ class LumeNativePlugin : Plugin() {
             } else {
                 val multiplier = 1L shl min(attempt - 1, 5)
                 delay = min(15_000L, 500L * multiplier)
+                val useRelayNext = currentConfig.hasRelay &&
+                    (!currentConfig.hasGateway || !localNetwork || !fromRelay)
                 reconnectFuture = scheduler.schedule(
-                    { openSocket(config, generation) },
+                    { openConnection(currentConfig, generation, preferRelay = useRelayNext) },
                     delay,
                     TimeUnit.MILLISECONDS,
                 )
             }
+        }
+        if (immediateRelayFallback) {
+            emitConnectionState("Connecting via Relay…", attempt, null)
+            openConnection(desiredConfig ?: config, generation, preferRelay = true)
+            return
         }
         emitConnectionState(
             if (shouldDiscover) "Looking for this Lume desktop on the local network." else reason,
             attempt,
             delay.takeUnless { shouldDiscover },
         )
-        if (shouldDiscover) discoverGateway(config, generation)
+        if (shouldDiscover) discoverGateway(desiredConfig ?: config, generation)
     }
 
     private fun discoverGateway(config: ConnectionConfig, generation: Long) {
@@ -745,6 +1057,8 @@ class LumeNativePlugin : Plugin() {
             reconnectFuture = null
             socket?.close(1000, "Lume Mobile disconnected")
             socket = null
+            relayConnection?.close()
+            relayConnection = null
             streamNonce = null
             receivedSequence = 0
             reconnectAttempt = 0
@@ -808,6 +1122,7 @@ class LumeNativePlugin : Plugin() {
         val result = JSObject()
         result.put("available", true)
         result.put("status", connectionState)
+        result.put("transport", activeTransport)
         result.put("reconnectAttempt", reconnectAttempt)
         result.put(
             "notificationsEnabled",
@@ -828,6 +1143,7 @@ class LumeNativePlugin : Plugin() {
         val payload = JSONObject()
             .put("available", true)
             .put("status", connectionState)
+            .put("transport", activeTransport)
             .put("reconnectAttempt", attempt)
         if (!reason.isNullOrBlank()) payload.put("reason", reason)
         if (retryInMs != null) payload.put("retryInMs", retryInMs)
@@ -857,16 +1173,37 @@ class LumeNativePlugin : Plugin() {
     private fun isCurrent(config: ConnectionConfig, generation: Long): Boolean =
         synchronized(lock) { isCurrentLocked(config, generation) }
 
-    private fun isCurrentLocked(config: ConnectionConfig, generation: Long): Boolean =
-        desiredConfig == config && connectionGeneration == generation
+    private fun isCurrentLocked(config: ConnectionConfig, generation: Long): Boolean {
+        val current = desiredConfig ?: return false
+        return connectionGeneration == generation &&
+            current.deviceId == config.deviceId &&
+            current.gateway == config.gateway
+    }
 
     private fun validateConfig(config: ConnectionConfig) {
-        val uri = runCatching { URI(config.gateway) }
-            .getOrElse { throw IllegalArgumentException("The gateway address is invalid.") }
+        if (!config.hasGateway && !config.hasRelay) {
+            throw IllegalArgumentException("The stored Lume connection has neither a local gateway nor a Relay.")
+        }
+        if (config.hasGateway) {
+            val uri = runCatching { URI(config.gateway) }
+                .getOrElse { throw IllegalArgumentException("The gateway address is invalid.") }
+            if (
+                uri.scheme?.lowercase() !in setOf("http", "https") ||
+                uri.host.isNullOrBlank() ||
+                (uri.scheme.equals("http", ignoreCase = true) && !isLocalNetworkHost(uri.host))
+            ) {
+                throw IllegalArgumentException("The stored Lume gateway is invalid.")
+            }
+        }
+        if (config.hasRelay) {
+            if (
+                !LumeRelayProtocol.isAllowedRelayUrl(config.relayUrl) ||
+                config.relayRoom!!.length !in 8..128
+            ) {
+                throw IllegalArgumentException("The stored Lume Relay configuration is invalid.")
+            }
+        }
         if (
-            uri.scheme?.lowercase() !in setOf("http", "https") ||
-            uri.host.isNullOrBlank() ||
-            (uri.scheme.equals("http", ignoreCase = true) && !isLocalNetworkHost(uri.host)) ||
             (config.desktopId != null && config.desktopId.length !in 8..128) ||
             config.deviceId.isBlank() ||
             config.deviceId.length > 128 ||
@@ -899,6 +1236,9 @@ class LumeNativePlugin : Plugin() {
         desktopId = desktopId,
         deviceId = deviceId,
         token = token,
+        relayUrl = relayUrl,
+        relayRoom = relayRoom,
+        relaySeed = relaySeed,
     )
 
     private fun LumeStoredCredentials.toConnectionConfig() = ConnectionConfig(
@@ -906,6 +1246,9 @@ class LumeNativePlugin : Plugin() {
         desktopId = desktopId,
         deviceId = deviceId,
         token = token,
+        relayUrl = relayUrl,
+        relayRoom = relayRoom,
+        relaySeed = relaySeed,
     ).also(::validateConfig)
 
     private fun isAllowedApiPath(path: String): Boolean {

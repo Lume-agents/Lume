@@ -312,6 +312,7 @@ export interface Preferences {
   popupNotificationsEnabled: boolean;
   autostart: boolean;
   mobileGatewayEnabled: boolean;
+  mobileRelayEnabled: boolean;
   monitorId?: string;
   ompIdleTimeoutMinutes: number;
   overlayX?: number;
@@ -641,7 +642,13 @@ export interface MobileGatewayStatus {
   running: boolean;
   address: string;
   networkReachable: boolean;
+  discoveryAvailable?: boolean;
   transport: string;
+  relayEnabled?: boolean;
+  relayConnected?: boolean;
+  relayUrl?: string | null;
+  relayRoom?: string | null;
+  relayError?: string | null;
 }
 
 export interface MobilePairingOffer {
@@ -649,6 +656,8 @@ export interface MobilePairingOffer {
   code: string;
   expiresAt: number;
   payload: string;
+  relayUrl?: string | null;
+  relayRoom?: string | null;
 }
 
 export interface PairedDevice {

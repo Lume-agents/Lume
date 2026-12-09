@@ -24,14 +24,18 @@
     <div class="hero">
       <LumeMascot status="idle" awake size={64} />
       <h1>{client.tr("Connect to Lume", "Conectar ao Lume")}</h1>
-      <p>{client.tr("This one-time code links only this device. Allow local network access when your phone asks.", "Este código de uso único conecta só este aparelho. Permita o acesso à rede local quando o celular pedir.")}</p>
+      <p>{client.hasRelay
+        ? client.tr("This one-time code links only this device. Works on local Wi-Fi or mobile data via encrypted Relay.", "Este código de uso único conecta só este aparelho. Funciona no Wi-Fi local ou nos dados móveis via Relay criptografado.")
+        : client.tr("This one-time code links only this device. Allow local network access when your phone asks.", "Este código de uso único conecta só este aparelho. Permita o acesso à rede local quando o celular pedir.")}</p>
     </div>
     <form class="card" onsubmit={(event) => { event.preventDefault(); void client.pair(); }}>
       <label><span>{client.tr("Device name", "Nome do aparelho")}</span><input bind:value={client.deviceName} maxlength="80" autocomplete="name" required /></label>
       <button class="primary" type="submit" disabled={client.pairing}>{client.pairing ? client.tr("Connecting…", "Conectando…") : client.tr("Connect securely", "Conectar com segurança")}</button>
       {#if client.pairMessage}<p class="message" aria-live="polite">{client.pairMessage}</p>{/if}
     </form>
-    <p class="privacy"><LumeIcon name="shield" size={14} />{client.tr("Encrypted locally. No certificate or Lume cloud account required.", "Criptografado localmente. Sem certificado nem conta na nuvem do Lume.")}</p>
+    <p class="privacy"><LumeIcon name="shield" size={14} />{client.hasRelay
+      ? client.tr("End-to-end encrypted. No Lume cloud account required.", "Criptografado de ponta a ponta. Sem conta na nuvem do Lume.")
+      : client.tr("Encrypted locally. No certificate or Lume cloud account required.", "Criptografado localmente. Sem certificado nem conta na nuvem do Lume.")}</p>
   {:else}
     <div class="hero">
       <LumeMascot status={client.phase === "failed" ? "failed" : "idle"} size={64} />

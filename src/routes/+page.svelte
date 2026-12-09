@@ -118,6 +118,7 @@
     answerQuestion,
     diagnoseIntegration,
     disableMobileGateway,
+    disableMobileRelay,
     decidePermission,
     defaultPreferences,
     loadDisplayBackend,
@@ -163,6 +164,7 @@
     takePendingShortcutAction,
     terminateSession,
     enableMobileGateway,
+    enableMobileRelay,
     setPairedDeviceScopes,
     revealPluginDirectory,
     type DisplayBackend,
@@ -845,6 +847,7 @@
     let stopPreferencesListening: (() => void) | undefined;
     let stopCompanionUpdateListening: (() => void) | undefined;
     let stopMobileDeviceListening: (() => void) | undefined;
+    let stopMobileRelayListening: (() => void) | undefined;
     let stopWorkspaceFailureListening: (() => void) | undefined;
     let stopShortcutStatusListening: (() => void) | undefined;
     let stopUpdates: (() => void) | undefined;
@@ -951,6 +954,24 @@
             ], true);
           },
         );
+        stopMobileRelayListening = await listen<{
+          enabled: boolean;
+          connected: boolean;
+          relayUrl?: string | null;
+          room?: string | null;
+          error?: string | null;
+        }>("lume://mobile-relay-status", ({ payload }) => {
+          if (mobileStatus) {
+            mobileStatus = {
+              ...mobileStatus,
+              relayEnabled: payload.enabled,
+              relayConnected: payload.connected,
+              relayUrl: payload.relayUrl ?? null,
+              relayRoom: payload.room ?? null,
+              relayError: payload.error ?? null,
+            };
+          }
+        });
         try {
           applyPairedDevices(await loadPairedDevices(), false);
         } catch {
@@ -1003,6 +1024,7 @@
       stopPreferencesListening?.();
       stopCompanionUpdateListening?.();
       stopMobileDeviceListening?.();
+      stopMobileRelayListening?.();
       stopWorkspaceFailureListening?.();
       stopShortcutStatusListening?.();
       colorScheme.removeEventListener("change", syncSystemTheme);
@@ -2248,6 +2270,47 @@
         ? await disableMobileGateway()
         : await enableMobileGateway();
       if (mobileStatus.networkReachable) {
+        pairingOffer = await beginMobilePairing();
+        pairingQr = await QRCode.toDataURL(pairingOffer.payload, {
+          width: 208,
+          margin: 4,
+          errorCorrectionLevel: "M",
+          color: { dark: "#14241d", light: "#ffffff" },
+        });
+      }
+      mobileMessageIsError = false;
+    } catch (error) {
+      mobileMessageIsError = true;
+      mobileMessage = String(error).replace(/^Error:\s*/, "");
+    } finally {
+      mobileBusy = false;
+    }
+  }
+
+  function mobileRelayStatusText(status: MobileGatewayStatus | null) {
+    if (!status?.relayEnabled) {
+      return tr("Use mobile data (4G/5G) · Off by default", "Usar pelos dados móveis (4G/5G) · Desligado por padrão");
+    }
+    if (status.relayConnected) {
+      return tr("Connected to Relay · End-to-end encrypted", "Conectado ao Relay · Criptografado de ponta a ponta");
+    }
+    if (status.relayError) {
+      return tr(`Reconnecting to Relay (${status.relayError})`, `Reconectando ao Relay (${status.relayError})`);
+    }
+    return tr("Connecting to Relay…", "Conectando ao Relay…");
+  }
+
+  async function toggleMobileRelay() {
+    if (!isTauri || mobileBusy) return;
+    mobileBusy = true;
+    mobileMessage = null;
+    pairingOffer = null;
+    pairingQr = null;
+    try {
+      mobileStatus = mobileStatus?.relayEnabled
+        ? await disableMobileRelay()
+        : await enableMobileRelay();
+      if (mobileStatus.relayEnabled) {
         pairingOffer = await beginMobilePairing();
         pairingQr = await QRCode.toDataURL(pairingOffer.payload, {
           width: 208,
@@ -4255,17 +4318,34 @@
                   <span></span>
                 </label>
               </div>
+              <div class="mobile-access-header">
+                <div>
+                  <strong>{tr("Access outside local network (Relay)", "Acesso fora da rede local (Relay)")}</strong>
+                  <small>{mobileRelayStatusText(mobileStatus)}</small>
+                </div>
+                <label class="switch">
+                  <input
+                    type="checkbox"
+                    checked={mobileStatus?.relayEnabled ?? false}
+                    disabled={!isTauri || mobileBusy}
+                    onchange={() => void toggleMobileRelay()}
+                  />
+                  <span></span>
+                </label>
+              </div>
               {#if !isTauri}
                 <p class="mobile-message">{tr("Open the floating Lume desktop app to enable mobile access.", "Abra o aplicativo desktop flutuante do Lume para ativar o acesso mobile.")}</p>
               {/if}
               {#if mobileBusy}
                 <p class="mobile-message">{tr("Starting the secure gateway…", "Iniciando o gateway seguro…")}</p>
               {/if}
-              {#if mobileStatus?.networkReachable}
-                <div class="mobile-address">
-                  <span><strong>{tr("Encrypted local", "Local criptografado")}</strong><code>{mobileStatus.address}</code></span>
-                  <button type="button" onclick={() => void copyMobileValue(mobileStatus?.address ?? "")}>{tr("Copy", "Copiar")}</button>
-                </div>
+              {#if mobileStatus?.networkReachable || mobileStatus?.relayEnabled}
+                {#if mobileStatus?.networkReachable}
+                  <div class="mobile-address">
+                    <span><strong>{tr("Encrypted local", "Local criptografado")}</strong><code>{mobileStatus.address}</code></span>
+                    <button type="button" onclick={() => void copyMobileValue(mobileStatus?.address ?? "")}>{tr("Copy", "Copiar")}</button>
+                  </div>
+                {/if}
                 <div class="mobile-pair-action">
                   <span>
                     <strong>{tr("Scan once to connect", "Leia uma vez para conectar")}</strong>
@@ -4278,7 +4358,7 @@
                     <span>
                       <strong>{tr("One-time code", "Código de uso único")}</strong>
                       <code>{pairingOffer.code}</code>
-                      <small>{tr("Expires", "Expira")} {new Date(pairingOffer.expiresAt).toLocaleTimeString()} · {tr("Same Wi-Fi required", "Requer a mesma rede Wi-Fi")}</small>
+                      <small>{tr("Expires", "Expira")} {new Date(pairingOffer.expiresAt).toLocaleTimeString()} · {mobileStatus?.relayEnabled ? tr("Works on Wi-Fi or mobile data (Relay)", "Funciona no Wi-Fi ou dados móveis (Relay)") : tr("Same Wi-Fi required", "Requer a mesma rede Wi-Fi")}</small>
                     </span>
                   </div>
                 {/if}

@@ -56,5 +56,5 @@ internal object LumeTransportCrypto {
     fun encode(value: ByteArray): String =
         Base64.getUrlEncoder().withoutPadding().encodeToString(value)
 
-    private fun decode(value: String): ByteArray = Base64.getUrlDecoder().decode(value)
+    fun decode(value: String): ByteArray = Base64.getUrlDecoder().decode(value)
 }

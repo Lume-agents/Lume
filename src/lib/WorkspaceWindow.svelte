@@ -77,7 +77,9 @@
     defaultPreferences,
     diagnoseIntegration,
     disableMobileGateway,
+    disableMobileRelay,
     enableMobileGateway,
+    enableMobileRelay,
     installExternalPlugin,
     loadExternalPlugins,
     loadHubSnapshot,
@@ -2647,6 +2649,36 @@
     }
   }
 
+  function mobileRelayStatusText(status: MobileGatewayStatus | null) {
+    if (!status?.relayEnabled) {
+      return tr("Use mobile data (4G/5G) · Off by default", "Usar pelos dados móveis (4G/5G) · Desligado por padrão");
+    }
+    if (status.relayConnected) {
+      return tr("Connected to Relay · End-to-end encrypted", "Conectado ao Relay · Criptografado de ponta a ponta");
+    }
+    if (status.relayError) {
+      return tr(`Reconnecting to Relay (${status.relayError})`, `Reconectando ao Relay (${status.relayError})`);
+    }
+    return tr("Connecting to Relay…", "Conectando ao Relay…");
+  }
+
+  async function toggleMobileRelay() {
+    if (mobileBusy) return;
+    mobileBusy = true;
+    pairingOffer = null;
+    pairingQr = null;
+    try {
+      mobileStatus = mobileStatus?.relayEnabled ? await disableMobileRelay() : await enableMobileRelay();
+      if (mobileStatus.relayEnabled) {
+        await createMobilePairing();
+      }
+    } catch (reason) {
+      settingsError = String(reason).replace(/^Error:\s*/, "");
+    } finally {
+      mobileBusy = false;
+    }
+  }
+
   async function createMobilePairing() {
     try {
       pairingOffer = await beginMobilePairing();
@@ -2736,7 +2768,26 @@
     void desktopWorkflowBackend.onRunChanged(acceptWorkflowRun)
       .then((unlisten) => { if (disposed) unlisten(); else stop = unlisten; })
       .catch(() => undefined);
-    return () => { disposed = true; stop?.(); };
+    let stopRelay: (() => void) | undefined;
+    void listen<{
+      enabled: boolean;
+      connected: boolean;
+      relayUrl?: string | null;
+      room?: string | null;
+      error?: string | null;
+    }>("lume://mobile-relay-status", ({ payload }) => {
+      if (disposed || !mobileStatus) return;
+      mobileStatus = {
+        ...mobileStatus,
+        relayEnabled: payload.enabled,
+        relayConnected: payload.connected,
+        relayUrl: payload.relayUrl ?? null,
+        relayRoom: payload.room ?? null,
+        relayError: payload.error ?? null,
+      };
+    }).then((unlisten) => { if (disposed) unlisten(); else stopRelay = unlisten; })
+      .catch(() => undefined);
+    return () => { disposed = true; stop?.(); stopRelay?.(); };
   });
 
   onMount(() => {
@@ -3769,9 +3820,13 @@
               <span><strong>{tr("Local network access", "Acesso na rede local")}</strong><small>{mobileStatus?.address || tr("Paired devices only", "Apenas dispositivos pareados")}</small></span>
               <input class="workspace-switch" type="checkbox" checked={mobileStatus?.networkReachable ?? false} disabled={mobileBusy} onchange={() => void toggleMobileAccess()} />
             </label>
-            {#if mobileStatus?.networkReachable}
+            <label class="workspace-setting-row">
+              <span><strong>{tr("Access outside local network (Relay)", "Acesso fora da rede local (Relay)")}</strong><small>{mobileRelayStatusText(mobileStatus)}</small></span>
+              <input class="workspace-switch" type="checkbox" checked={mobileStatus?.relayEnabled ?? false} disabled={mobileBusy} onchange={() => void toggleMobileRelay()} />
+            </label>
+            {#if mobileStatus?.networkReachable || mobileStatus?.relayEnabled}
               <div class="mobile-pairing-action"><button type="button" onclick={() => void createMobilePairing()}>{pairingOffer ? tr("New QR code", "Novo QR Code") : tr("Pair device", "Parear dispositivo")}</button></div>
-              {#if pairingQr && pairingOffer}<div class="pairing-qr"><QrCode src={pairingQr} alt={tr("Pairing QR code", "QR Code de pareamento")} label={pairingOffer.code} /><span><strong>{pairingOffer.code}</strong><small>{tr("Same local network", "Mesma rede local")}</small></span></div>{/if}
+              {#if pairingQr && pairingOffer}<div class="pairing-qr"><QrCode src={pairingQr} alt={tr("Pairing QR code", "QR Code de pareamento")} label={pairingOffer.code} /><span><strong>{pairingOffer.code}</strong><small>{mobileStatus?.relayEnabled ? tr("Wi-Fi or mobile data (Relay)", "Wi-Fi ou dados móveis (Relay)") : tr("Same local network", "Mesma rede local")}</small></span></div>{/if}
             {/if}
             {#each pairedDevices as device (device.id)}
               <div class="device-card">

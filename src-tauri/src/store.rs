@@ -131,7 +131,8 @@ impl Store {
                     token_hash TEXT NOT NULL UNIQUE,
                     created_at INTEGER NOT NULL,
                     last_seen_at INTEGER,
-                    scopes TEXT NOT NULL
+                    scopes TEXT NOT NULL,
+                    relay_public_key TEXT
                  );
                  CREATE TABLE IF NOT EXISTS session_plans (
                     native_session_id TEXT PRIMARY KEY,
@@ -246,6 +247,11 @@ impl Store {
                 ("tags", "TEXT NOT NULL DEFAULT '[]'"),
                 ("source_activity_id", "TEXT"),
             ],
+        )?;
+        add_missing_columns(
+            &connection,
+            "mobile_devices",
+            &[("relay_public_key", "TEXT")],
         )?;
         connection
             .execute_batch(
@@ -1696,6 +1702,48 @@ impl Store {
             )
             .map(|changed| changed > 0)
             .map_err(|error| error.to_string())
+    }
+
+    pub fn set_mobile_device_relay_key(
+        &self,
+        id: &str,
+        relay_public_key: &str,
+    ) -> Result<bool, String> {
+        self.connection
+            .execute(
+                "UPDATE mobile_devices SET relay_public_key = ?1 WHERE id = ?2",
+                params![relay_public_key, id],
+            )
+            .map(|changed| changed > 0)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn mobile_device_relay_key(&self, id: &str) -> Result<Option<String>, String> {
+        let result = self.connection.query_row(
+            "SELECT relay_public_key FROM mobile_devices WHERE id = ?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        );
+        match result {
+            Ok(key) => Ok(key.filter(|value| !value.trim().is_empty())),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    pub fn mobile_device_relay_keys(&self) -> Result<Vec<(String, String)>, String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, relay_public_key FROM mobile_devices
+                 WHERE relay_public_key IS NOT NULL AND TRIM(relay_public_key) != ''",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|error| error.to_string())?;
+        rows.map(|row| row.map_err(|error| error.to_string()))
+            .collect()
     }
 
     pub fn load_preferences(&self) -> Result<Preferences, String> {

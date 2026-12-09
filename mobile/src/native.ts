@@ -2,12 +2,31 @@
 
 type Listener = { remove: () => Promise<void> };
 
-export type RealtimeState = { status?: "connected" | "reconnecting" | "disconnected" | string; credentialsStored?: boolean };
+export type RealtimeState = {
+  status?: "connected" | "reconnecting" | "disconnected" | string;
+  transport?: "lan" | "relay" | string;
+  credentialsStored?: boolean;
+};
 export type MonitoringStatus = { notificationsEnabled?: boolean; backgroundEnabled?: boolean };
 
 export interface LumeNativePlugin {
-  getStoredConnection(): Promise<{ paired: boolean; gateway: string; deviceId: string; desktopId?: string }>;
-  connect(options?: { gateway: string; desktopId: string | null; deviceId: string; token: string }): Promise<RealtimeState>;
+  getStoredConnection(): Promise<{
+    paired: boolean;
+    gateway: string;
+    deviceId: string;
+    desktopId?: string;
+    relayUrl?: string | null;
+    relayRoom?: string | null;
+  }>;
+  connect(options?: {
+    gateway: string;
+    desktopId: string | null;
+    deviceId: string;
+    token: string;
+    relayUrl?: string | null;
+    relayRoom?: string | null;
+    relaySeed?: string | null;
+  }): Promise<RealtimeState>;
   request(options: { method: string; path: string; body: unknown }): Promise<any>;
   sendCommand(options: { command: unknown }): Promise<any>;
   clearCredentials(): Promise<void>;

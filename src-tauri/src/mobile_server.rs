@@ -37,7 +37,8 @@ use crate::{
     codex_bridge::CodexBridge,
     control,
     domain::{MobileScope, PairedDevice},
-    mobile_gateway::MobileGateway,
+    mobile_gateway::{relay_public_key_fingerprint, MobileGateway},
+    mobile_relay::MobileRelayController,
     protocol::{
         self, HubSnapshot, HubStreamMessage, PROTOCOL_VERSION, STREAM_HEARTBEAT_INTERVAL_MS,
     },
@@ -59,7 +60,7 @@ const REALTIME_READ_TIMEOUT: Duration = Duration::from_millis(5);
 const MOBILE_ACTIVITY_LIMIT: usize = 120;
 const MOBILE_WORKFLOW_HISTORY_LIMIT: usize = 50;
 
-fn mobile_snapshot(state: &AppState) -> Result<HubSnapshot, String> {
+pub(crate) fn mobile_snapshot(state: &AppState) -> Result<HubSnapshot, String> {
     let sessions = state.bounded_sessions(MOBILE_ACTIVITY_LIMIT)?;
     let groups = state.preferences()?.workflow_groups;
     let history = state.workflow_history(MOBILE_WORKFLOW_HISTORY_LIMIT)?;
@@ -91,10 +92,16 @@ impl MobileStream for StreamOwned<ServerConnection, TcpStream> {
     }
 }
 
+#[derive(Clone)]
 pub struct MobileServer {
+    inner: Arc<MobileServerInner>,
+}
+
+struct MobileServerInner {
     running: Arc<AtomicBool>,
     network_running: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     discovery: Arc<Mutex<Option<MdnsAdvertisement>>>,
+    relay: MobileRelayController,
     status: Arc<Mutex<MobileServerStatus>>,
     state: Option<AppState>,
     gateway: Option<MobileGateway>,
@@ -104,19 +111,27 @@ pub struct MobileServer {
 impl Default for MobileServer {
     fn default() -> Self {
         Self {
-            running: Arc::new(AtomicBool::new(false)),
-            network_running: Arc::new(Mutex::new(None)),
-            discovery: Arc::new(Mutex::new(None)),
-            status: Arc::new(Mutex::new(MobileServerStatus {
-                running: false,
-                address: String::new(),
-                network_reachable: false,
-                discovery_available: false,
-                transport: "unavailable".into(),
-            })),
-            state: None,
-            gateway: None,
-            app: None,
+            inner: Arc::new(MobileServerInner {
+                running: Arc::new(AtomicBool::new(false)),
+                network_running: Arc::new(Mutex::new(None)),
+                discovery: Arc::new(Mutex::new(None)),
+                relay: MobileRelayController::default(),
+                status: Arc::new(Mutex::new(MobileServerStatus {
+                    running: false,
+                    address: String::new(),
+                    network_reachable: false,
+                    discovery_available: false,
+                    transport: "unavailable".into(),
+                    relay_enabled: false,
+                    relay_connected: false,
+                    relay_url: None,
+                    relay_room: None,
+                    relay_error: None,
+                })),
+                state: None,
+                gateway: None,
+                app: None,
+            }),
         }
     }
 }
@@ -129,6 +144,11 @@ pub struct MobileServerStatus {
     pub network_reachable: bool,
     pub discovery_available: bool,
     pub transport: String,
+    pub relay_enabled: bool,
+    pub relay_connected: bool,
+    pub relay_url: Option<String>,
+    pub relay_room: Option<String>,
+    pub relay_error: Option<String>,
 }
 
 struct MdnsAdvertisement {
@@ -170,36 +190,75 @@ impl MobileServer {
             &identity,
             "local",
         )?;
+        let relay = MobileRelayController::new(
+            state.clone(),
+            gateway.clone(),
+            Some(app.clone()),
+            data_dir,
+        );
         let status = MobileServerStatus {
             running: true,
             address,
             network_reachable: false,
             discovery_available: false,
             transport: "https".into(),
+            relay_enabled: false,
+            relay_connected: false,
+            relay_url: None,
+            relay_room: None,
+            relay_error: None,
         };
         Ok(Self {
-            running,
-            network_running: Arc::new(Mutex::new(None)),
-            discovery: Arc::new(Mutex::new(None)),
-            status: Arc::new(Mutex::new(status)),
-            state: Some(state),
-            gateway: Some(gateway),
-            app: Some(app),
+            inner: Arc::new(MobileServerInner {
+                running,
+                network_running: Arc::new(Mutex::new(None)),
+                discovery: Arc::new(Mutex::new(None)),
+                relay,
+                status: Arc::new(Mutex::new(status)),
+                state: Some(state),
+                gateway: Some(gateway),
+                app: Some(app),
+            }),
         })
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+        self.inner.running.load(Ordering::Relaxed)
     }
 
     pub fn status(&self) -> MobileServerStatus {
         let mut status = self
+            .inner
             .status
             .lock()
             .map(|status| status.clone())
             .unwrap_or_else(|_| MobileServer::default().status());
         status.running = self.is_running();
+        let relay = self.inner.relay.status();
+        status.relay_enabled = relay.enabled;
+        status.relay_connected = relay.connected;
+        status.relay_url = relay.relay_url;
+        status.relay_room = relay.room;
+        status.relay_error = relay.error;
         status
+    }
+
+    pub fn enable_relay(&self) -> Result<MobileServerStatus, String> {
+        self.inner.relay.enable()?;
+        Ok(self.status())
+    }
+
+    pub fn disable_relay(&self) -> MobileServerStatus {
+        self.inner.relay.disable();
+        self.status()
+    }
+
+    pub fn notify_pairing_opened(&self) {
+        self.inner.relay.notify_pairing_opened();
+    }
+
+    pub fn revoke_device_relay_key(&self, device_id: &str, public_key: Option<String>) {
+        self.inner.relay.revoke_device(device_id, public_key);
     }
 
     pub fn enable_network(&self) -> Result<MobileServerStatus, String> {
@@ -207,14 +266,17 @@ impl MobileServer {
             return Ok(self.status());
         }
         let state = self
+            .inner
             .state
             .clone()
             .ok_or_else(|| "O gateway mobile local não está disponível".to_string())?;
         let gateway = self
+            .inner
             .gateway
             .clone()
             .ok_or_else(|| "O pareamento mobile não está disponível".to_string())?;
         let app = self
+            .inner
             .app
             .clone()
             .ok_or_else(|| "O aplicativo não está disponível para comandos remotos".to_string())?;
@@ -227,21 +289,29 @@ impl MobileServer {
         gateway.set_pairing_base_url(address.clone());
         let discovery = start_mdns_advertisement(ip, &gateway.desktop_id()).ok();
         let discovery_available = discovery.is_some();
-        if let Ok(mut current) = self.discovery.lock() {
+        if let Ok(mut current) = self.inner.discovery.lock() {
             *current = discovery;
         }
         *self
+            .inner
             .network_running
             .lock()
             .map_err(|_| "Não foi possível ativar o gateway mobile".to_string())? = Some(running);
+        let relay = self.inner.relay.status();
         let status = MobileServerStatus {
             running: true,
             address,
             network_reachable: true,
             discovery_available,
             transport: "encrypted-local".into(),
+            relay_enabled: relay.enabled,
+            relay_connected: relay.connected,
+            relay_url: relay.relay_url,
+            relay_room: relay.room,
+            relay_error: relay.error,
         };
         *self
+            .inner
             .status
             .lock()
             .map_err(|_| "Não foi possível atualizar o gateway mobile".to_string())? =
@@ -251,6 +321,7 @@ impl MobileServer {
 
     pub fn disable_network(&self) -> Result<MobileServerStatus, String> {
         if let Some(running) = self
+            .inner
             .network_running
             .lock()
             .map_err(|_| "Não foi possível desativar o gateway mobile".to_string())?
@@ -258,20 +329,27 @@ impl MobileServer {
         {
             running.store(false, Ordering::Relaxed);
         }
-        if let Some(gateway) = &self.gateway {
+        if let Some(gateway) = &self.inner.gateway {
             gateway.set_pairing_base_url(format!("https://{TLS_ADDRESS}"));
         }
-        if let Ok(mut discovery) = self.discovery.lock() {
+        if let Ok(mut discovery) = self.inner.discovery.lock() {
             discovery.take();
         }
+        let relay = self.inner.relay.status();
         let status = MobileServerStatus {
             running: self.is_running(),
             address: format!("https://{TLS_ADDRESS}"),
             network_reachable: false,
             discovery_available: false,
             transport: "https".into(),
+            relay_enabled: relay.enabled,
+            relay_connected: relay.connected,
+            relay_url: relay.relay_url,
+            relay_room: relay.room,
+            relay_error: relay.error,
         };
         *self
+            .inner
             .status
             .lock()
             .map_err(|_| "Não foi possível atualizar o gateway mobile".to_string())? =
@@ -280,9 +358,10 @@ impl MobileServer {
     }
 }
 
-impl Drop for MobileServer {
+impl Drop for MobileServerInner {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
+        self.relay.disable();
         if let Ok(mut network) = self.network_running.lock() {
             if let Some(running) = network.take() {
                 running.store(false, Ordering::Relaxed);
@@ -597,16 +676,24 @@ struct PairRequest {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct EncryptedEnvelope {
-    nonce: String,
-    ciphertext: String,
+pub(crate) struct EncryptedEnvelope {
+    pub(crate) nonce: String,
+    pub(crate) ciphertext: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SecurePairPayload {
-    device_name: String,
-    timestamp: i64,
+pub(crate) struct SecurePairPayload {
+    pub(crate) device_name: String,
+    pub(crate) timestamp: i64,
+    #[serde(default)]
+    pub(crate) relay_public_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayRegisterRequest {
+    public_key: String,
 }
 
 #[derive(Deserialize)]
@@ -619,19 +706,19 @@ struct SecureTransportRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SecureRequestPayload {
-    method: String,
-    path: String,
-    body: serde_json::Value,
-    timestamp: i64,
-    request_nonce: String,
+pub(crate) struct SecureRequestPayload {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) body: serde_json::Value,
+    pub(crate) timestamp: i64,
+    pub(crate) request_nonce: String,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SecureResponsePayload {
-    status: u16,
-    body: serde_json::Value,
+pub(crate) struct SecureResponsePayload {
+    pub(crate) status: u16,
+    pub(crate) body: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -644,10 +731,10 @@ struct SecureStreamAuthRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SecureStreamAuthPayload {
-    timestamp: i64,
-    request_nonce: String,
-    stream_nonce: String,
+pub(crate) struct SecureStreamAuthPayload {
+    pub(crate) timestamp: i64,
+    pub(crate) request_nonce: String,
+    pub(crate) stream_nonce: String,
 }
 
 #[derive(Serialize)]
@@ -1100,7 +1187,7 @@ fn route_core(
             _ => None,
         };
         if let Some((content_type, body)) = asset {
-            return static_response(content_type, body, path == "/sw.js");
+            return static_response(content_type, body, path == "/sw.js", gateway);
         }
     }
     if request.method == "GET" && request.path == "/api/v1/health" {
@@ -1159,6 +1246,49 @@ fn route_core(
 
     if request.method == "GET" && request.path == "/api/v1/me" {
         return json_response(200, &device);
+    }
+
+    if request.method == "POST" && request.path == "/api/v1/relay/register" {
+        let register = match serde_json::from_slice::<RelayRegisterRequest>(&request.body) {
+            Ok(register) => register,
+            Err(error) => return json_error(400, "invalid_request", &error.to_string()),
+        };
+        let key = register.public_key.trim();
+        if let Err(message) = relay_public_key_fingerprint(key) {
+            return json_error(400, "invalid_relay_key", &message);
+        }
+        // The key is not proven to be this phone's (only its holder can use it at the Relay), so it must not be
+        // another paired device's: revoking one of them would cut the other off.
+        let taken = state
+            .mobile_device_relay_keys()
+            .map(|keys| keys.iter().any(|(id, other)| id != &device.id && other == key))
+            .unwrap_or(false);
+        if taken {
+            return json_error(
+                409,
+                "relay_key_in_use",
+                "Esta chave do Relay já pertence a outro dispositivo",
+            );
+        }
+        let previous_key = state.mobile_device_relay_key(&device.id).ok().flatten();
+        if let Err(message) = state.set_mobile_device_relay_key(&device.id, key) {
+            return json_error(500, "relay_key_save_failed", &message);
+        }
+        gateway.notify_relay_authorize(key);
+        if let Some(old_key) = previous_key.as_deref() {
+            if old_key != key {
+                gateway.notify_relay_revoke_key(old_key);
+            }
+        }
+        let relay = gateway.relay_config();
+        return json_response(
+            200,
+            &serde_json::json!({
+                "enabled": relay.is_some(),
+                "relayUrl": relay.as_ref().map(|item| &item.relay_url),
+                "room": relay.as_ref().map(|item| &item.room),
+            }),
+        );
     }
 
     if request.method == "POST" && request.path == "/api/v1/commands" {
@@ -1284,6 +1414,17 @@ fn secure_pairing_response(
         Ok(credentials) => credentials,
         Err(message) => return json_error(401, "pairing_failed", &message),
     };
+    if let Some(relay_key) = pairing
+        .relay_public_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if relay_public_key_fingerprint(relay_key).is_ok() {
+            let _ = state.set_mobile_device_relay_key(&credentials.device.id, relay_key);
+            gateway.notify_relay_authorize(relay_key);
+        }
+    }
     emit_paired_device(app, &credentials.device);
     match encrypt_json(&key, &credentials, b"lume-pair-response-v1") {
         Ok(envelope) => json_response(201, &envelope),
@@ -1291,7 +1432,7 @@ fn secure_pairing_response(
     }
 }
 
-fn emit_paired_device(app: Option<&AppHandle>, device: &PairedDevice) {
+pub(crate) fn emit_paired_device(app: Option<&AppHandle>, device: &PairedDevice) {
     if let Some(app) = app {
         let _ = app.emit("lume://mobile-device-paired", device);
     }
@@ -1321,6 +1462,20 @@ fn secure_transport_response(
             Ok(payload) => payload,
             Err(_) => return json_error(401, "invalid_envelope", "Solicitação inválida"),
         };
+    match execute_authenticated_secure_payload(device, &key, payload, state, gateway, app) {
+        Ok(envelope) => json_response(200, &envelope),
+        Err((status, code, message)) => json_error(status, code, &message),
+    }
+}
+
+pub(crate) fn execute_authenticated_secure_payload(
+    device: PairedDevice,
+    key: &[u8; 32],
+    payload: SecureRequestPayload,
+    state: &AppState,
+    gateway: &MobileGateway,
+    app: Option<&AppHandle>,
+) -> Result<EncryptedEnvelope, (u16, &'static str, String)> {
     if !matches!(payload.method.as_str(), "GET" | "POST")
         || !payload.path.starts_with("/api/v1/")
         || matches!(
@@ -1328,22 +1483,35 @@ fn secure_transport_response(
             Some("/api/v1/pair" | "/api/v1/pair-secure" | "/api/v1/secure")
         )
     {
-        return json_error(400, "invalid_request", "Rota segura inválida");
+        return Err((400, "invalid_request", "Rota segura inválida".into()));
     }
-    match gateway.accept_request_nonce(
-        &request.device_id,
-        &payload.request_nonce,
-        payload.timestamp,
-    ) {
+    match gateway.accept_request_nonce(&device.id, &payload.request_nonce, payload.timestamp) {
         Ok(true) => {}
-        Ok(false) => return json_error(401, "expired_request", "Solicitação expirada ou repetida"),
-        Err(message) => return json_error(500, "authentication_failed", &message),
+        Ok(false) => {
+            return Err((
+                401,
+                "expired_request",
+                "Solicitação expirada ou repetida".into(),
+            ))
+        }
+        Err(message) => return Err((500, "authentication_failed", message)),
     }
+    let max_inner_bytes = if payload.path == "/api/v1/commands" {
+        MAX_SECURE_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
     let inner_body = if payload.method == "POST" {
         match serde_json::to_vec(&payload.body) {
-            Ok(body) if body.len() <= MAX_BODY_BYTES => body,
-            Ok(_) => return json_error(413, "request_too_large", "Solicitação muito grande"),
-            Err(error) => return json_error(400, "invalid_request", &error.to_string()),
+            Ok(body) if body.len() <= max_inner_bytes => body,
+            Ok(_) => {
+                return Err((
+                    413,
+                    "request_too_large",
+                    "Solicitação muito grande".into(),
+                ))
+            }
+            Err(error) => return Err((400, "invalid_request", error.to_string())),
         }
     } else {
         Vec::new()
@@ -1362,27 +1530,25 @@ fn secure_transport_response(
     );
     let (status, response_body) = response_json_parts(&response);
     let response_aad = format!("lume-secure-response-v1:{}", payload.request_nonce);
-    match encrypt_json(
-        &key,
+    encrypt_json(
+        key,
         &SecureResponsePayload {
             status,
             body: response_body,
         },
         response_aad.as_bytes(),
-    ) {
-        Ok(envelope) => json_response(200, &envelope),
-        Err(message) => json_error(500, "encryption_failed", &message),
-    }
+    )
+    .map_err(|message| (500, "encryption_failed", message))
 }
 
-fn timestamp_is_recent(timestamp: i64) -> bool {
+pub(crate) fn timestamp_is_recent(timestamp: i64) -> bool {
     crate::state::now_millis()
         .checked_sub(timestamp)
         .and_then(i64::checked_abs)
         .is_some_and(|age| age <= 60 * 1_000)
 }
 
-fn decrypt_json<T: for<'de> Deserialize<'de>>(
+pub(crate) fn decrypt_json<T: for<'de> Deserialize<'de>>(
     key: &[u8; 32],
     envelope: &EncryptedEnvelope,
     aad: &[u8],
@@ -1409,7 +1575,7 @@ fn decrypt_json<T: for<'de> Deserialize<'de>>(
     serde_json::from_slice(plaintext).map_err(|error| error.to_string())
 }
 
-fn encrypt_json(
+pub(crate) fn encrypt_json(
     key: &[u8; 32],
     value: &impl Serialize,
     aad: &[u8],
@@ -1590,21 +1756,77 @@ fn raw_response(status: u16, content_type: &str, body: &[u8]) -> String {
     )
 }
 
+fn parse_relay_csp_origins(raw_url: &str) -> Option<(String, String)> {
+    let trimmed = raw_url.trim();
+    let (http_scheme, ws_scheme, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("https", "wss", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+        ("https", "wss", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http", "ws", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        ("http", "ws", rest)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, ';' | '\'' | '"' | ',' | '<' | '>'))
+    {
+        return None;
+    }
+    Some((
+        format!("{http_scheme}://{authority}"),
+        format!("{ws_scheme}://{authority}"),
+    ))
+}
+
+fn relay_connect_src(gateway: &MobileGateway) -> String {
+    let mut sources = vec!["'self'".to_string()];
+    let mut push_url = |url: &str| {
+        if let Some((http_origin, ws_origin)) = parse_relay_csp_origins(url) {
+            if !sources.contains(&http_origin) {
+                sources.push(http_origin);
+            }
+            if !sources.contains(&ws_origin) {
+                sources.push(ws_origin);
+            }
+        }
+    };
+    if let Some(relay) = gateway.relay_config() {
+        push_url(&relay.relay_url);
+    } else {
+        if let Ok(env_url) = std::env::var("LUME_RELAY_URL") {
+            push_url(&env_url);
+        }
+        push_url(crate::node_service::DEFAULT_RELAY);
+    }
+    sources.join(" ")
+}
+
 /// The mobile app is the Workspace's Svelte components: they set inline `style` attributes, and its fonts
 /// travel inside styles.css as data URLs. Scripts stay limited to the page's own files.
-fn static_response(content_type: &str, body: &str, service_worker: bool) -> String {
+fn static_response(
+    content_type: &str,
+    body: &str,
+    service_worker: bool,
+    gateway: &MobileGateway,
+) -> String {
     let worker_header = if service_worker {
         "Service-Worker-Allowed: /\r\n"
     } else {
         ""
     };
+    let connect_src = relay_connect_src(gateway);
     format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: {content_type}\r\n\
          Cache-Control: no-cache\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: no-referrer\r\n\
-         Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'\r\n\
+         Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src {connect_src}; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'\r\n\
          {worker_header}Content-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
         body.len()
@@ -2227,5 +2449,27 @@ mod tests {
         assert!(directory.join("mobile/lume-server-key.der").is_file());
 
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn dropping_cloned_mobile_server_keeps_server_and_relay_running() {
+        let server = MobileServer::default();
+        server.inner.running.store(true, Ordering::Relaxed);
+        let network = Arc::new(AtomicBool::new(true));
+        *server.inner.network_running.lock().expect("lock") = Some(network.clone());
+
+        {
+            let cloned = server.clone();
+            assert!(cloned.is_running());
+        }
+
+        // Dropping a clone (e.g., from spawn_blocking) must not tear down the shared server.
+        assert!(server.is_running());
+        assert!(network.load(Ordering::Relaxed));
+
+        let running_flag = server.inner.running.clone();
+        drop(server);
+        assert!(!running_flag.load(Ordering::Relaxed));
+        assert!(!network.load(Ordering::Relaxed));
     }
 }

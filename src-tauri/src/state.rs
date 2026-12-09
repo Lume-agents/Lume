@@ -3036,6 +3036,31 @@ impl AppState {
             .set_mobile_device_scopes(id, scopes)
     }
 
+    pub fn set_mobile_device_relay_key(
+        &self,
+        id: &str,
+        relay_public_key: &str,
+    ) -> Result<bool, String> {
+        self.store
+            .lock()
+            .map_err(|_| "Não foi possível salvar a chave do Relay".to_string())?
+            .set_mobile_device_relay_key(id, relay_public_key)
+    }
+
+    pub fn mobile_device_relay_key(&self, id: &str) -> Result<Option<String>, String> {
+        self.store
+            .lock()
+            .map_err(|_| "Não foi possível ler a chave do Relay".to_string())?
+            .mobile_device_relay_key(id)
+    }
+
+    pub fn mobile_device_relay_keys(&self) -> Result<Vec<(String, String)>, String> {
+        self.store
+            .lock()
+            .map_err(|_| "Não foi possível listar as chaves do Relay".to_string())?
+            .mobile_device_relay_keys()
+    }
+
     pub fn mark_process_terminated(&self, process_id: u32) -> Result<bool, String> {
         self.remove_terminated_sessions(|session| session.process_id == Some(process_id))
     }

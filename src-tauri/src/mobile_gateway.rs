@@ -22,15 +22,29 @@ const MOBILE_WEB_URL: &str = "https://lume-agents.github.io/Lume/";
 #[derive(Clone, Debug)]
 struct PairingSession {
     code_hash: [u8; 32],
+    relay_secret: String,
     expires_at: i64,
     failed_attempts: u8,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileRelayConfig {
+    pub relay_url: String,
+    pub room: String,
+}
+
+type RelayAuthorizeCallback = Arc<dyn Fn(String) + Send + Sync>;
+type RelayRevokeKeyCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct MobileGateway {
     pairing: Arc<Mutex<Option<PairingSession>>>,
     pairing_base_url: Arc<Mutex<Option<String>>>,
     desktop_id: Arc<Mutex<String>>,
+    relay_config: Arc<Mutex<Option<MobileRelayConfig>>>,
+    relay_authorize: Arc<Mutex<Option<RelayAuthorizeCallback>>>,
+    relay_revoke_key: Arc<Mutex<Option<RelayRevokeKeyCallback>>>,
     request_nonces: Arc<Mutex<HashMap<String, i64>>>,
 }
 
@@ -42,6 +56,10 @@ pub struct PairingOffer {
     pub code: String,
     pub expires_at: i64,
     pub payload: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_room: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -51,6 +69,8 @@ pub struct PairingCredentials {
     pub desktop_id: String,
     pub token: String,
     pub device: PairedDevice,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<MobileRelayConfig>,
 }
 
 impl MobileGateway {
@@ -73,11 +93,62 @@ impl MobileGateway {
             .unwrap_or_default()
     }
 
+    pub fn set_relay_config(&self, value: Option<MobileRelayConfig>) {
+        if let Ok(mut config) = self.relay_config.lock() {
+            *config = value;
+        }
+    }
+
+    pub fn relay_config(&self) -> Option<MobileRelayConfig> {
+        self.relay_config.lock().ok().and_then(|value| value.clone())
+    }
+
+    pub fn set_relay_authorize_hook(&self, hook: Option<RelayAuthorizeCallback>) {
+        if let Ok(mut slot) = self.relay_authorize.lock() {
+            *slot = hook;
+        }
+    }
+
+    pub fn notify_relay_authorize(&self, public_key: &str) {
+        if let Ok(slot) = self.relay_authorize.lock() {
+            if let Some(callback) = slot.as_ref() {
+                callback(public_key.to_string());
+            }
+        }
+    }
+
+    pub fn set_relay_revoke_key_hook(&self, hook: Option<RelayRevokeKeyCallback>) {
+        if let Ok(mut slot) = self.relay_revoke_key.lock() {
+            *slot = hook;
+        }
+    }
+
+    pub fn notify_relay_revoke_key(&self, public_key: &str) {
+        if let Ok(slot) = self.relay_revoke_key.lock() {
+            if let Some(callback) = slot.as_ref() {
+                callback(public_key.to_string());
+            }
+        }
+    }
+
+    pub fn active_relay_pairing_offer(&self) -> Option<(String, u64)> {
+        let mut pairing = self.pairing.lock().ok()?;
+        let active = pairing.as_ref()?;
+        let remaining_ms = active.expires_at.saturating_sub(now_millis());
+        if remaining_ms <= 0 {
+            *pairing = None;
+            return None;
+        }
+        let ttl_seconds = ((remaining_ms + 999) / 1000).clamp(1, 600) as u64;
+        Some((active.relay_secret.clone(), ttl_seconds))
+    }
+
     pub fn begin_pairing(&self) -> Result<PairingOffer, String> {
         let code = random_secret(18)?;
         let expires_at = now_millis() + PAIRING_TTL_MS;
         let session = PairingSession {
             code_hash: digest(&code),
+            relay_secret: relay_pairing_secret(&code),
             expires_at,
             failed_attempts: 0,
         };
@@ -89,23 +160,50 @@ impl MobileGateway {
             .pairing_base_url
             .lock()
             .ok()
-            .and_then(|value| value.clone())
-            .ok_or_else(|| "O gateway mobile seguro não está disponível".to_string())?;
+            .and_then(|value| value.clone());
+        let relay = self.relay_config();
         let desktop_id = self.desktop_id();
-        let mobile_web_url = if base_url.starts_with("http://") {
-            format!("{}/", base_url.trim_end_matches('/'))
+        let (payload, relay_url, relay_room) = if let Some(relay) = relay {
+            let mut params = Vec::new();
+            if let Some(base) = base_url
+                .as_deref()
+                .filter(|value| value.starts_with("http://"))
+            {
+                params.push(format!("gateway={}", encode_query_value(base)));
+            }
+            params.push(format!("relay={}", encode_query_value(&relay.relay_url)));
+            params.push(format!("room={}", encode_query_value(&relay.room)));
+            params.push(format!("code={code}"));
+            (
+                format!("{MOBILE_WEB_URL}#{}", params.join("&")),
+                Some(relay.relay_url),
+                Some(relay.room),
+            )
         } else {
-            MOBILE_WEB_URL.to_string()
+            let base_url =
+                base_url.ok_or_else(|| "O gateway mobile seguro não está disponível".to_string())?;
+            let mobile_web_url = if base_url.starts_with("http://") {
+                format!("{}/", base_url.trim_end_matches('/'))
+            } else {
+                MOBILE_WEB_URL.to_string()
+            };
+            (
+                format!(
+                    "{mobile_web_url}#gateway={}&code={code}",
+                    encode_query_value(&base_url),
+                ),
+                None,
+                None,
+            )
         };
         Ok(PairingOffer {
             protocol_version: PROTOCOL_VERSION,
-            payload: format!(
-                "{mobile_web_url}#gateway={}&code={code}",
-                encode_query_value(&base_url),
-            ),
+            payload,
             desktop_id,
             code,
             expires_at,
+            relay_url,
+            relay_room,
         })
     }
 
@@ -208,6 +306,7 @@ impl MobileGateway {
             desktop_id: self.desktop_id(),
             token,
             device,
+            relay: self.relay_config(),
         })
     }
 
@@ -284,6 +383,26 @@ impl MobileGateway {
         scopes.dedup();
         state.set_mobile_device_scopes(id, &scopes)
     }
+}
+
+pub fn relay_pairing_secret(code: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lume-mobile-relay-pair-v1:");
+    hasher.update(code.as_bytes());
+    URL_SAFE_NO_PAD.encode(hasher.finalize())
+}
+
+pub fn relay_public_key_fingerprint(public_key: &str) -> Result<String, String> {
+    let decoded = URL_SAFE_NO_PAD
+        .decode(public_key.trim())
+        .map_err(|_| "Chave pública do Relay inválida".to_string())?;
+    if decoded.len() != 32 {
+        return Err("Chave pública do Relay inválida".to_string());
+    }
+    Ok(Sha256::digest(&decoded)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn random_secret(bytes: usize) -> Result<String, String> {

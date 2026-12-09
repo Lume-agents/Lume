@@ -13,7 +13,16 @@ internal data class LumeStoredCredentials(
     val desktopId: String?,
     val deviceId: String,
     val token: String,
-)
+    val relayUrl: String? = null,
+    val relayRoom: String? = null,
+    val relaySeed: String? = null,
+) {
+    val hasGateway: Boolean
+        get() = gateway.startsWith("http")
+
+    val hasRelay: Boolean
+        get() = !relayUrl.isNullOrBlank() && !relayRoom.isNullOrBlank()
+}
 
 private val Context.lumeCredentialDataStore by preferencesDataStore(
     name = "lume_native_credentials",
@@ -32,7 +41,7 @@ internal class LumeCredentialStore(
         return runCatching {
             val value = JSONObject(cleartext)
             LumeStoredCredentials(
-                gateway = value.getString("gateway"),
+                gateway = value.optString("gateway", ""),
                 desktopId = if (value.isNull("desktopId")) {
                     null
                 } else {
@@ -40,8 +49,23 @@ internal class LumeCredentialStore(
                 },
                 deviceId = value.getString("deviceId"),
                 token = value.getString("token"),
+                relayUrl = if (value.isNull("relayUrl")) {
+                    null
+                } else {
+                    value.optString("relayUrl").takeIf(String::isNotBlank)
+                },
+                relayRoom = if (value.isNull("relayRoom")) {
+                    null
+                } else {
+                    value.optString("relayRoom").takeIf(String::isNotBlank)
+                },
+                relaySeed = if (value.isNull("relaySeed")) {
+                    null
+                } else {
+                    value.optString("relaySeed").takeIf(String::isNotBlank)
+                },
             ).takeIf {
-                it.gateway.startsWith("http") &&
+                (it.hasGateway || it.hasRelay) &&
                     it.deviceId.isNotBlank() &&
                     it.token.isNotBlank()
             }
@@ -54,6 +78,9 @@ internal class LumeCredentialStore(
             .put("desktopId", credentials.desktopId ?: JSONObject.NULL)
             .put("deviceId", credentials.deviceId)
             .put("token", credentials.token)
+            .put("relayUrl", credentials.relayUrl ?: JSONObject.NULL)
+            .put("relayRoom", credentials.relayRoom ?: JSONObject.NULL)
+            .put("relaySeed", credentials.relaySeed ?: JSONObject.NULL)
             .toString()
             .toByteArray(Charsets.UTF_8)
         val encoded = Base64.getEncoder().encodeToString(cipher.encrypt(cleartext))

@@ -96,7 +96,13 @@
     <h2>{client.tr("This device", "Este aparelho")}</h2>
     <div class="group">
       <div class="row">
-        <span><strong>{client.device?.name ?? client.tr("Paired phone", "Celular pareado")}</strong><small>{client.apiBase}</small></span>
+        <span>
+          <strong>{client.device?.name ?? client.tr("Paired phone", "Celular pareado")}</strong>
+          <small>{client.transport === "relay" ? client.tr("Connected via Relay (outside local network)", "Conectado via Relay (fora da rede local)") : client.apiBase || (client.hasRelay ? client.tr("Relay ready", "Relay pronto") : "")}</small>
+          {#if client.hasRelay && client.transport !== "relay"}
+            <small>{client.tr("Relay fallback ready for mobile data", "Fallback via Relay pronto para dados móveis")}</small>
+          {/if}
+        </span>
       </div>
       <div class="block">
         <span class="label">{client.tr("Allowed from this phone", "Permitido neste celular")}</span>

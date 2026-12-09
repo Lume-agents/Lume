@@ -2053,7 +2053,10 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
         answered = true;
       }
     } catch (error) {
-      sendError = String(error).replace(/^Error:\s*/, "");
+      const message = String(error).replace(/^Error:\s*/, "");
+      // The request is already gone (answered elsewhere, expired, or a new turn began): the card goes away on
+      // its own once the sessions are sent again, so there is nothing to report.
+      if (!/não possui uma permissão pendente|permissão não corresponde/.test(message)) sendError = message;
     } finally {
       if (answered && pendingPermission?.id === request.id) {
         // The card stays until the session drops the request; the buttons keep loading meanwhile so

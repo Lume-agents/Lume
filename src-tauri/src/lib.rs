@@ -1158,7 +1158,13 @@ async fn resolve_permission(
             app.state::<omp_rpc::OmpRpc>()
                 .answer_approval(&session_id, &permission_id, action)?;
         }
-        control::resolve_permission(&state, &session_id, &permission_id, action)
+        let result = control::resolve_permission(&state, &session_id, &permission_id, action);
+        // A request already answered elsewhere, expired or cleared by a new turn leaves the chat showing a card
+        // for nothing; sending the sessions again is what makes that card go away.
+        if result.as_ref().is_err_and(|error| control::is_stale_permission_error(error)) {
+            protocol::emit_sessions_changed(&app);
+        }
+        result
     })
     .await
     .map_err(|error| error.to_string())?

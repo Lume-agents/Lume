@@ -146,6 +146,11 @@ pub fn resolve_permission(
     state.resolve_permission(session_id, permission_id, action)
 }
 
+/// The errors that mean the permission is no longer pending, so whoever showed it is out of date.
+pub fn is_stale_permission_error(error: &str) -> bool {
+    error == "A sessão não possui uma permissão pendente" || error == "A permissão não corresponde à sessão"
+}
+
 pub fn resolve_question(
     state: &AppState,
     session_id: &str,
@@ -3482,6 +3487,50 @@ mod tests {
                 .mode,
             "full_access"
         );
+
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn answering_a_permission_that_is_gone_is_recognised_as_stale() {
+        let db_path = std::env::temp_dir().join(format!(
+            "lume-stale-permission-{}-{}.sqlite3",
+            std::process::id(),
+            crate::state::now_millis()
+        ));
+        let state = AppState::new(&db_path).expect("estado inicial");
+        state
+            .ingest(crate::domain::HookEvent {
+                event: crate::domain::HookEventKind::SessionStarted,
+                session_id: "claude:thread-stale".into(),
+                agent: AgentKind::ClaudeCode,
+                agent_label: Some("Claude Code".into()),
+                session_name: None,
+                project: Some("lume".into()),
+                source: Some(SessionSource::Desktop),
+                source_app: None,
+                control_origin: SessionControlOrigin::Lume,
+                status_label: None,
+                started_at: None,
+                process_id: None,
+                native_session_id: Some("thread-stale".into()),
+                working_directory: Some("/work/lume".into()),
+                permission_profile: Some(codex_permissions::scope("default").unwrap()),
+                permission: None,
+                question: None,
+                last_response: None,
+                activity: None,
+                activities: Vec::new(),
+                wait_for_decision: false,
+            })
+            .expect("sessão");
+
+        // The chat still shows a card for a request the session no longer has.
+        let error = state
+            .resolve_permission("claude:thread-stale", "gone", crate::domain::PermissionAction::AllowOnce)
+            .expect_err("nothing is pending");
+        assert!(is_stale_permission_error(&error), "{error}");
+        assert!(!is_stale_permission_error("Sessão não encontrada"));
 
         let _ = fs::remove_file(db_path);
     }

@@ -4267,8 +4267,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes plane-takeoff { 0% { opacity: 1; transform: translate(0, 0) rotate(0); } 20% { opacity: 1; transform: translate(-2px, 2px) rotate(-5deg); } 68% { opacity: 1; transform: translate(12px, -12px) rotate(3deg); } 100% { opacity: 0; transform: translate(26px, -26px) rotate(7deg); } }
   @keyframes status-pulse { 0%, 45% { box-shadow: 0 0 0 0 rgba(78, 152, 202, .28); } 80%, 100% { box-shadow: 0 0 0 4px rgba(78, 152, 202, 0); } }
-  .agent-typing .typing-label.compacting { background: linear-gradient(90deg, #8a7a4e 10%, #d3a24a 44%, #f2d9a0 53%, #d3a24a 62%, #8a7a4e 90%); background-size: 240% 100%; background-clip: text; animation: thinking-label-shimmer 2.4s linear infinite, compact-label-squeeze 2.4s ease-in-out infinite; transform-origin: left center; }
-  @keyframes compact-label-squeeze { 0%, 100% { letter-spacing: .08em; transform: scaleX(1); } 50% { letter-spacing: -.045em; transform: scaleX(.94); } }
+  .agent-typing .typing-label.compacting { background: linear-gradient(90deg, #8a7a4e 10%, #d3a24a 44%, #f2d9a0 53%, #d3a24a 62%, #8a7a4e 90%); background-size: 240% 100%; background-clip: text; animation: thinking-label-shimmer 2.4s linear infinite; }
   @keyframes thinking-label-shimmer { to { background-position: -240% 0; } }
   @keyframes takeover-fade { from { opacity: 0; } }
   @keyframes takeover-arrive { from { opacity: 0; transform: translateY(7px) scale(.975); } }

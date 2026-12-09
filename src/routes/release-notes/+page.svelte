@@ -202,9 +202,9 @@
 
   header {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     gap: 14px;
-    padding: 18px 18px 14px;
+    padding: 16px 18px 12px;
     border-bottom: 1px solid var(--notes-line);
     cursor: grab;
     user-select: none;
@@ -216,7 +216,7 @@
     flex: 1;
     min-width: 0;
     margin: 0;
-    font-size: 19px;
+    font-size: 18px;
     font-weight: 700;
     line-height: 1.35;
     text-wrap: balance;
@@ -225,7 +225,7 @@
   h2 span {
     display: block;
     margin-top: 4px;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 500;
     color: var(--notes-muted);
     font-variant-numeric: tabular-nums;
@@ -234,7 +234,7 @@
   .release-notes-body {
     flex: 1;
     min-height: 0;
-    padding: 18px;
+    padding: 8px 18px 18px;
     overflow-y: auto;
     overflow-wrap: anywhere;
     overscroll-behavior: contain;
@@ -242,10 +242,10 @@
     scrollbar-color: var(--notes-line) transparent;
   }
 
-  .release-notes-body :global(.orb-response) { font-size: 14px; }
-  .release-notes-body :global(.orb-response h1),
+  .release-notes-body :global(.orb-response) { font-size: 13px; }
+  .release-notes-body :global(.orb-response h1) { display: none; }
   .release-notes-body :global(.orb-response h2),
-  .release-notes-body :global(.orb-response h3) { font-size: 16px; }
+  .release-notes-body :global(.orb-response h3) { font-size: 14px; }
   .release-notes-body :global(.orb-response a) { color: var(--notes-text); }
   .release-notes-body > p, .link-error { margin: 0 0 14px; font-size: 13px; line-height: 1.6; color: var(--notes-muted); }
 

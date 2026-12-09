@@ -86,6 +86,113 @@ fn next_after_turn(
     }
 }
 type SessionConfigs = Arc<Mutex<HashMap<String, Value>>>;
+type LoadingSessions = Arc<Mutex<HashMap<String, LoadReplay>>>;
+type SessionLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+
+enum LoadReplay {
+    /// Conversation history is already stored in Lume; drop replayed notifications.
+    Suppress,
+    /// Importing a session not yet stored in Lume; buffer replay until `session/load` completes
+    /// so all historical activities publish once atomically on `SessionStarted`.
+    Buffer(ReplayBuffer),
+}
+
+#[derive(Default)]
+struct ReplayBuffer {
+    activities: Vec<SessionActivity>,
+    session_name: Option<String>,
+    turn_sequence: u64,
+    last_update_kind: Option<String>,
+}
+
+impl ReplayBuffer {
+    fn push(&mut self, mut activity: SessionActivity) {
+        if let Some(existing) = self
+            .activities
+            .iter_mut()
+            .find(|existing| existing.id == activity.id)
+        {
+            if activity.append_detail {
+                if let Some(delta) = activity.detail.take() {
+                    let detail = existing.detail.get_or_insert_with(String::new);
+                    detail.push_str(&delta);
+                    *detail = detail.chars().take(32 * 1024).collect();
+                }
+                existing.status = activity.status;
+                for file in activity.files {
+                    if !existing.files.contains(&file) {
+                        existing.files.push(file);
+                    }
+                }
+                return;
+            }
+            *existing = activity;
+            return;
+        }
+        self.activities.push(activity);
+    }
+
+    fn finalize(
+        mut self,
+        load_started_at: i64,
+    ) -> (Vec<SessionActivity>, Option<String>, Option<String>, u64) {
+        let count = self.activities.len() as i64;
+        // Historical timestamps end strictly before `session/load` began so the UI
+        // never treats replayed messages as freshly streamed live output.
+        let base_ts = load_started_at.saturating_sub(1_000 + count);
+        for (index, activity) in self.activities.iter_mut().enumerate() {
+            if activity.status == "running" {
+                activity.status = "completed".into();
+            }
+            activity.append_detail = false;
+            activity.created_at = base_ts.saturating_add(index as i64);
+        }
+        let last_response = self
+            .activities
+            .iter()
+            .rev()
+            .find(|activity| activity.kind == "message")
+            .and_then(|activity| activity.detail.clone());
+        (
+            self.activities,
+            last_response,
+            self.session_name,
+            self.turn_sequence,
+        )
+    }
+}
+
+struct LoadReplayGuard {
+    loading_sessions: LoadingSessions,
+    session_id: Option<String>,
+}
+
+impl LoadReplayGuard {
+    fn new(loading_sessions: LoadingSessions, session_id: String, mode: LoadReplay) -> Self {
+        if let Ok(mut map) = loading_sessions.lock() {
+            map.insert(session_id.clone(), mode);
+        }
+        Self {
+            loading_sessions,
+            session_id: Some(session_id),
+        }
+    }
+
+    fn take(&mut self) -> Option<LoadReplay> {
+        let id = self.session_id.take()?;
+        self.loading_sessions.lock().ok()?.remove(&id)
+    }
+}
+
+impl Drop for LoadReplayGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.session_id.take() {
+            if let Ok(mut map) = self.loading_sessions.lock() {
+                map.remove(&id);
+            }
+        }
+    }
+}
 
 pub struct PromptFile {
     pub path: String,
@@ -234,6 +341,8 @@ pub struct AcpBridge {
     inbound_permissions: InboundPermissions,
     turn_sequence: Arc<Mutex<HashMap<String, u64>>>,
     session_configs: SessionConfigs,
+    loading_sessions: LoadingSessions,
+    session_locks: SessionLocks,
     reader_generation: Arc<AtomicU64>,
     /// When starting the agent last failed, so a CLI without ACP is not retried on every call.
     unavailable_since: Arc<Mutex<Option<Instant>>>,
@@ -290,6 +399,8 @@ impl AcpBridge {
             inbound_permissions: Arc::new(Mutex::new(HashMap::new())),
             turn_sequence: Arc::new(Mutex::new(HashMap::new())),
             session_configs: Arc::new(Mutex::new(HashMap::new())),
+            loading_sessions: Arc::new(Mutex::new(HashMap::new())),
+            session_locks: Arc::new(Mutex::new(HashMap::new())),
             reader_generation: Arc::new(AtomicU64::new(0)),
             unavailable_since: Arc::new(Mutex::new(None)),
             queues: Arc::new(Mutex::new(HashMap::new())),
@@ -331,6 +442,9 @@ impl AcpBridge {
                 .lock()
                 .map_err(|_| "ACP stream lock failed")?
                 .clear();
+            if let Ok(mut loading) = self.loading_sessions.lock() {
+                loading.clear();
+            }
             if let Ok(mut permissions) = self.inbound_permissions.lock() {
                 for requests in permissions.values() {
                     for (_, answered) in requests {
@@ -381,6 +495,7 @@ impl AcpBridge {
             let inbound_permissions = self.inbound_permissions.clone();
             let turn_sequence = self.turn_sequence.clone();
             let session_configs = self.session_configs.clone();
+            let loading_sessions = self.loading_sessions.clone();
             let reader_generation = self.reader_generation.clone();
             let agent = self.agent;
             thread::Builder::new()
@@ -397,6 +512,7 @@ impl AcpBridge {
                         inbound_permissions,
                         turn_sequence,
                         session_configs,
+                        loading_sessions,
                         reader_generation,
                         generation,
                     )
@@ -481,6 +597,17 @@ impl AcpBridge {
         }
     }
 
+    fn session_lock(&self, session_id: &str) -> Result<Arc<Mutex<()>>, String> {
+        let mut locks = self
+            .session_locks
+            .lock()
+            .map_err(|_| "ACP session lock failed")?;
+        Ok(locks
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+
     pub fn launch(
         &self,
         working_directory: &str,
@@ -496,27 +623,71 @@ impl AcpBridge {
         }
         let cwd = cwd.to_string_lossy().to_string();
         self.ensure_started()?;
+        let session_mutex = resume_id.map(|id| self.session_lock(id)).transpose()?;
+        let _session_guard = session_mutex
+            .as_ref()
+            .map(|lock| lock.lock().map_err(|_| "ACP session lock failed"))
+            .transpose()?;
+        if let Some(id) = resume_id {
+            let already_loaded = self
+                .runtime
+                .lock()
+                .map_err(|_| "ACP state lock failed")?
+                .loaded
+                .contains(id);
+            if already_loaded
+                && self
+                    .state
+                    .connected_session(&self.agent.session_id(id))
+                    .is_ok()
+            {
+                return Ok(id.to_string());
+            }
+        }
+        let load_started_at = now_millis();
+        let mut replay_guard: Option<LoadReplayGuard> = None;
         let (method, params) = if let Some(id) = resume_id {
+            let session_id = self.agent.session_id(id);
+            let agent_kind = (self.agent.agent)();
             let has_history = self
                 .state
-                .connected_session(&self.agent.session_id(id))
-                .is_ok_and(|session| !session.activities.is_empty());
+                .has_conversation_history(&agent_kind, &session_id, id);
+            if has_history {
+                let stored_seq = self.state.max_acp_turn_sequence(
+                    &agent_kind,
+                    &session_id,
+                    id,
+                    self.agent.prefix,
+                );
+                if let Ok(mut turns) = self.turn_sequence.lock() {
+                    let entry = turns.entry(id.into()).or_default();
+                    *entry = (*entry).max(stored_seq);
+                }
+            }
             let runtime = self.runtime.lock().map_err(|_| "ACP state lock failed")?;
             // Replay only for imported chats. Reattaching a conversation already
             // stored in Lume must not duplicate all of its historical messages.
             let method = resume_method(runtime.can_load, runtime.can_resume, has_history)
                 .map_err(|error| format!("{}: {error}", self.agent.label))?;
+            drop(runtime);
             if method == "session/load" {
-                self.turn_sequence
-                    .lock()
-                    .map_err(|_| "ACP stream lock failed")?
-                    .insert(id.into(), 0);
+                let mode = if has_history {
+                    LoadReplay::Suppress
+                } else {
+                    LoadReplay::Buffer(ReplayBuffer::default())
+                };
+                replay_guard = Some(LoadReplayGuard::new(
+                    self.loading_sessions.clone(),
+                    id.to_string(),
+                    mode,
+                ));
             }
             (method, json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}))
         } else {
             ("session/new", json!({"cwd":cwd,"mcpServers":[]}))
         };
         let response = self.raw_request(method, params, REQUEST_TIMEOUT)?;
+        let replay = replay_guard.as_mut().and_then(LoadReplayGuard::take);
         let id = resume_id
             .map(str::to_string)
             .or_else(|| {
@@ -532,6 +703,7 @@ impl AcpBridge {
             .map_err(|_| "ACP state lock failed")?
             .loaded
             .insert(id.clone());
+        drop(_session_guard);
         let project = Path::new(&cwd)
             .file_name()
             .and_then(|name| name.to_str())
@@ -547,6 +719,17 @@ impl AcpBridge {
         } else {
             permission_profile(self.agent)
         });
+        if let Some(LoadReplay::Buffer(buffer)) = replay {
+            let (activities, last_response, session_name, replay_seq) =
+                buffer.finalize(load_started_at);
+            if let Ok(mut turns) = self.turn_sequence.lock() {
+                let entry = turns.entry(id.clone()).or_default();
+                *entry = (*entry).max(replay_seq);
+            }
+            event.session_name = session_name;
+            event.last_response = last_response;
+            event.activities = activities;
+        }
         if let Err(error) = event_server::publish_event(&self.state, &self.app, event) {
             let _ = self.close(&id);
             return Err(error);
@@ -1264,6 +1447,7 @@ fn read_messages(
     inbound_permissions: InboundPermissions,
     turn_sequence: Arc<Mutex<HashMap<String, u64>>>,
     session_configs: SessionConfigs,
+    loading_sessions: LoadingSessions,
     reader_generation: Arc<AtomicU64>,
     generation: u64,
 ) {
@@ -1317,6 +1501,7 @@ fn read_messages(
                 &turn_text,
                 &turn_sequence,
                 &session_configs,
+                &loading_sessions,
             );
         }
     }
@@ -1376,6 +1561,7 @@ fn handle_update(
     turn_text: &Arc<Mutex<HashMap<String, String>>>,
     turn_sequence: &Arc<Mutex<HashMap<String, u64>>>,
     session_configs: &SessionConfigs,
+    loading_sessions: &LoadingSessions,
 ) {
     let params = &message["params"];
     let Some(id) = params["sessionId"].as_str() else {
@@ -1401,6 +1587,17 @@ fn handle_update(
     if kind == "usage_update" {
         crate::antigravity_acp::record_context(id, update);
         return;
+    }
+    if let Ok(mut loading) = loading_sessions.lock() {
+        if let Some(replay) = loading.get_mut(id) {
+            match replay {
+                LoadReplay::Suppress => return,
+                LoadReplay::Buffer(buffer) => {
+                    buffer_replayed_update(agent, id, kind, update, buffer);
+                    return;
+                }
+            }
+        }
     }
     let previous_kind = last_update_kind(id, kind);
     if agent.is_antigravity() && matches!(kind, "tool_call" | "tool_call_update") {
@@ -1514,6 +1711,93 @@ fn handle_update(
     let mut event = base_event(agent, id, HookEventKind::Activity);
     event.activity = Some(activity);
     let _ = event_server::publish_event(state, app, event);
+}
+
+fn buffer_replayed_update(
+    agent: &AcpAgent,
+    id: &str,
+    kind: &str,
+    update: &Value,
+    buffer: &mut ReplayBuffer,
+) {
+    if kind == "session_info_update" {
+        if let Some(title) = update["title"]
+            .as_str()
+            .filter(|title| !title.trim().is_empty())
+        {
+            buffer.session_name = Some(title.chars().take(140).collect());
+        }
+        return;
+    }
+    let previous_kind = buffer.last_update_kind.replace(kind.to_string());
+    if agent.is_antigravity() && matches!(kind, "tool_call" | "tool_call_update") {
+        if let Some(tool) = crate::antigravity_acp::tool_update(id, update) {
+            if tool.question.is_some() {
+                let _ = crate::antigravity_acp::take_waiting_question(id);
+            }
+            for activity in [tool.activity, tool.artifact].into_iter().flatten() {
+                buffer.push(activity);
+            }
+            return;
+        }
+    }
+    let activity = match kind {
+        "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" => {
+            let Some(text) = update["content"]["text"].as_str() else {
+                return;
+            };
+            if text.is_empty() {
+                return;
+            }
+            if previous_kind.as_deref() != Some(kind) {
+                buffer.turn_sequence += 1;
+            }
+            SessionActivity {
+                id: format!(
+                    "{}-{kind}:{id}:{}:{}",
+                    agent.prefix,
+                    buffer.turn_sequence,
+                    update["messageId"].as_str().unwrap_or("current")
+                ),
+                kind: if kind == "user_message_chunk" {
+                    "prompt"
+                } else if kind == "agent_message_chunk" {
+                    "message"
+                } else {
+                    "analysis"
+                }
+                .into(),
+                title: if kind == "user_message_chunk" {
+                    "Você"
+                } else if kind == "agent_message_chunk" {
+                    agent.label
+                } else {
+                    "Pensando"
+                }
+                .into(),
+                detail: Some(text.chars().take(32 * 1024).collect()),
+                status: "completed".into(),
+                created_at: now_millis(),
+                files: Vec::new(),
+                attachments: Vec::new(),
+                append_detail: true,
+            }
+        }
+        "tool_call" | "tool_call_update" => tool_activity(agent, id, update),
+        "plan" => SessionActivity {
+            id: format!("{}-plan:{id}", agent.prefix),
+            kind: "plan".into(),
+            title: "Plano atualizado".into(),
+            detail: Some(plan_detail(update)),
+            status: "completed".into(),
+            created_at: now_millis(),
+            files: Vec::new(),
+            attachments: Vec::new(),
+            append_detail: false,
+        },
+        _ => return,
+    };
+    buffer.push(activity);
 }
 
 /// Records `kind` as the latest update of `session` and returns the previous one.
@@ -2195,5 +2479,123 @@ mod tests {
         let settings = model_settings_from_config(&config).unwrap();
         assert_eq!(settings.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(settings.models[0].supported_reasoning_efforts.len(), 2);
+    }
+
+    #[test]
+    fn replay_buffer_merges_chunks_completes_tools_and_uses_historical_timestamps() {
+        let mut buffer = ReplayBuffer::default();
+        buffer_replayed_update(
+            &ANTIGRAVITY,
+            "conv-1",
+            "session_info_update",
+            &json!({"sessionUpdate":"session_info_update","title":"Fix chat resume"}),
+            &mut buffer,
+        );
+        buffer_replayed_update(
+            &ANTIGRAVITY,
+            "conv-1",
+            "user_message_chunk",
+            &json!({"sessionUpdate":"user_message_chunk","content":{"text":"Check "}}),
+            &mut buffer,
+        );
+        buffer_replayed_update(
+            &ANTIGRAVITY,
+            "conv-1",
+            "user_message_chunk",
+            &json!({"sessionUpdate":"user_message_chunk","content":{"text":"state.rs"}}),
+            &mut buffer,
+        );
+        buffer_replayed_update(
+            &ANTIGRAVITY,
+            "conv-1",
+            "tool_call",
+            &json!({"sessionUpdate":"tool_call","toolCallId":"t1","kind":"read","title":"Read state.rs","locations":[{"path":"src/state.rs"}]}),
+            &mut buffer,
+        );
+        buffer_replayed_update(
+            &ANTIGRAVITY,
+            "conv-1",
+            "agent_message_chunk",
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"Done "}}),
+            &mut buffer,
+        );
+        buffer_replayed_update(
+            &ANTIGRAVITY,
+            "conv-1",
+            "agent_message_chunk",
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"checking."}}),
+            &mut buffer,
+        );
+
+        let load_started_at = 1_700_000_000_000i64;
+        let (activities, last_response, session_name, seq) = buffer.finalize(load_started_at);
+        assert_eq!(session_name.as_deref(), Some("Fix chat resume"));
+        assert_eq!(last_response.as_deref(), Some("Done checking."));
+        assert_eq!(seq, 2);
+        assert_eq!(activities.len(), 3);
+        assert_eq!(activities[0].kind, "prompt");
+        assert_eq!(activities[0].detail.as_deref(), Some("Check state.rs"));
+        assert_eq!(activities[1].kind, "tool");
+        assert_eq!(activities[1].status, "completed");
+        assert_eq!(activities[2].kind, "message");
+        assert_eq!(activities[2].detail.as_deref(), Some("Done checking."));
+        for pair in activities.windows(2) {
+            assert!(pair[0].created_at < pair[1].created_at);
+        }
+        assert!(activities.last().unwrap().created_at < load_started_at);
+        assert!(activities.iter().all(|item| !item.append_detail));
+    }
+
+    #[test]
+    fn stored_history_is_detected_after_restart_even_when_memory_activities_are_cleared() {
+        let db = std::env::temp_dir().join(format!(
+            "lume-acp-history-{}-{}.sqlite3",
+            std::process::id(),
+            now_millis()
+        ));
+        {
+            let state = AppState::new(&db).expect("initial state");
+            let mut start = base_event(&ANTIGRAVITY, "conv-restart", HookEventKind::SessionStarted);
+            start.working_directory = Some("/tmp".into());
+            start.activities.push(SessionActivity {
+                id: "agy-agent_message_chunk:conv-restart:7:current".into(),
+                kind: "message".into(),
+                title: "Antigravity".into(),
+                detail: Some("Saved reply".into()),
+                status: "completed".into(),
+                created_at: now_millis() - 10_000,
+                files: Vec::new(),
+                attachments: Vec::new(),
+                append_detail: false,
+            });
+            state.ingest(start).expect("ingest");
+        }
+        let restarted = AppState::new(&db).expect("restarted state");
+        let session_id = ANTIGRAVITY.session_id("conv-restart");
+        // In-memory activities are cleared on restart, so connected_session alone is empty.
+        assert!(restarted
+            .connected_session(&session_id)
+            .expect("restored session")
+            .activities
+            .is_empty());
+        // SQLite still holds the conversation, so launch must suppress/skip replay and keep sequence.
+        assert!(restarted.has_conversation_history(
+            &AgentKind::Antigravity,
+            &session_id,
+            "conv-restart"
+        ));
+        assert_eq!(
+            restarted.max_acp_turn_sequence(
+                &AgentKind::Antigravity,
+                &session_id,
+                "conv-restart",
+                ANTIGRAVITY.prefix
+            ),
+            7
+        );
+        drop(restarted);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(db.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(db.with_extension("sqlite3-shm"));
     }
 }

@@ -598,18 +598,23 @@ impl Store {
         Ok(recoveries)
     }
 
-    pub fn conversation_key(session: &AgentSession) -> Option<String> {
+    pub fn conversation_key_for_native_id(agent: &AgentKind, native_id: &str) -> Option<String> {
         // The omp session file is authoritative. Its transcript stays in memory in Lume,
         // including externally monitored and Lume-controlled sessions.
-        if session.agent == AgentKind::Omp {
+        if *agent == AgentKind::Omp {
             return None;
         }
-        let native_id = session.native_session_id.as_deref()?.trim();
+        let native_id = native_id.trim();
         if native_id.is_empty() {
             return None;
         }
-        let agent = serde_json::to_string(&session.agent).ok()?;
+        let agent = serde_json::to_string(agent).ok()?;
         Some(format!("{}:{native_id}", agent.trim_matches('"')))
+    }
+
+    pub fn conversation_key(session: &AgentSession) -> Option<String> {
+        let native_id = session.native_session_id.as_deref()?;
+        Self::conversation_key_for_native_id(&session.agent, native_id)
     }
 
     /// Operational events (commands, edits, skills, git, subagents): only the fact that they happened is archived.
@@ -705,6 +710,50 @@ impl Store {
                 && ["create_goal", "get_goal", "update_goal", "todo_write"]
                     .iter()
                     .any(|tool| activity.title.contains(tool)))
+    }
+
+    pub fn has_conversation_history(
+        &self,
+        agent: &AgentKind,
+        native_id: &str,
+    ) -> Result<bool, String> {
+        let Some(thread_key) = Self::conversation_key_for_native_id(agent, native_id) else {
+            return Ok(false);
+        };
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversation_activities WHERE thread_key = ?1)",
+                [thread_key],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn conversation_activity_ids_with_prefix(
+        &self,
+        agent: &AgentKind,
+        native_id: &str,
+        prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        let Some(thread_key) = Self::conversation_key_for_native_id(agent, native_id) else {
+            return Ok(Vec::new());
+        };
+        let pattern = format!("{prefix}-%");
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT activity_id FROM conversation_activities
+                 WHERE thread_key = ?1 AND activity_id LIKE ?2",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![thread_key, pattern], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        let mut ids = Vec::new();
+        for id in rows {
+            ids.push(id.map_err(|error| error.to_string())?);
+        }
+        Ok(ids)
     }
 
     pub fn conversation_activities(

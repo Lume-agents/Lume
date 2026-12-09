@@ -950,6 +950,62 @@ impl AppState {
             .ok_or_else(|| "Session not found".to_string())
     }
 
+    /// True when Lume already has this conversation's activities either in memory
+    /// or archived in SQLite (restored managed sessions clear their in-memory list on restart).
+    pub fn has_conversation_history(
+        &self,
+        agent: &AgentKind,
+        session_id: &str,
+        native_id: &str,
+    ) -> bool {
+        if self
+            .connected_session(session_id)
+            .is_ok_and(|session| !session.activities.is_empty())
+        {
+            return true;
+        }
+        self.store
+            .lock()
+            .ok()
+            .and_then(|store| store.has_conversation_history(agent, native_id).ok())
+            .unwrap_or(false)
+    }
+
+    /// Highest ACP turn sequence already stored for this conversation so live turns
+    /// after a restart never reuse an earlier message's activity id.
+    pub fn max_acp_turn_sequence(
+        &self,
+        agent: &AgentKind,
+        session_id: &str,
+        native_id: &str,
+        prefix: &str,
+    ) -> u64 {
+        let marker = format!(":{native_id}:");
+        let parse_seq = |activity_id: &str| -> Option<u64> {
+            let rest = activity_id.strip_prefix(prefix)?.strip_prefix('-')?;
+            let (_, after_id) = rest.split_once(&marker)?;
+            after_id.split(':').next()?.parse::<u64>().ok()
+        };
+        let mut max_seq = 0u64;
+        if let Ok(session) = self.connected_session(session_id) {
+            for activity in &session.activities {
+                if let Some(seq) = parse_seq(&activity.id) {
+                    max_seq = max_seq.max(seq);
+                }
+            }
+        }
+        if let Ok(store) = self.store.lock() {
+            if let Ok(ids) = store.conversation_activity_ids_with_prefix(agent, native_id, prefix) {
+                for id in ids {
+                    if let Some(seq) = parse_seq(&id) {
+                        max_seq = max_seq.max(seq);
+                    }
+                }
+            }
+        }
+        max_seq
+    }
+
     /// Resolve a control target without loading or cloning any chat history.
     pub fn connected_session_id_for_native_id(
         &self,

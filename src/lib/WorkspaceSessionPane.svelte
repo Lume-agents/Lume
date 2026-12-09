@@ -28,6 +28,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import BrandIcon from "$lib/BrandIcon.svelte";
   import LumeMascot from "$lib/LumeMascot.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
+  import RollingNumber from "$lib/RollingNumber.svelte";
   import ChatUsageButton from "$lib/ChatUsageButton.svelte";
   import { promptJumpNeedsOlder, resolvePromptJump, type PromptJumpRequest } from "$lib/tokenUsage";
   import { NOTES_CHANGED_EVENT, noteMentionResults, noteTitleFrom, projectLabel } from "$lib/notes";
@@ -3039,7 +3040,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
                     <LumeIcon name="file" size={14} />
                     <span>{tr(`${changedFiles.length} file${changedFiles.length === 1 ? "" : "s"} changed`, `${changedFiles.length} arquivo${changedFiles.length === 1 ? "" : "s"} alterado${changedFiles.length === 1 ? "" : "s"}`)}</span>
                     {#if !expandedFileSummaries.includes(entry.id) && (totalAdded > 0 || totalRemoved > 0)}
-                      <b class="added">+{totalAdded}</b><b class="removed">-{totalRemoved}</b>
+                      <b class="added"><RollingNumber value={totalAdded} prefix="+" /></b><b class="removed"><RollingNumber value={totalRemoved} prefix="-" /></b>
                     {/if}
                     <LumeIcon name="chevron-down" size={13} />
                   </button>
@@ -3049,7 +3050,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
                         <button class="changed-file" type="button" title={tr(`Review ${file.path}`, `Revisar ${file.path}`)} onclick={() => onOpenReview?.(file.path)}>
                           <FileTypeIcon path={file.path} />
                           <span>{displayFileChangePath(file.path, projectRoots)}</span>
-                          {#if file.added > 0 || file.removed > 0}<b class="added">+{file.added}</b><b class="removed">-{file.removed}</b>{/if}
+                          {#if file.added > 0 || file.removed > 0}<b class="added"><RollingNumber value={file.added} prefix="+" /></b><b class="removed"><RollingNumber value={file.removed} prefix="-" /></b>{/if}
                           <LumeIcon name="chevron-down" size={12} />
                         </button>
                       {/each}

@@ -17,6 +17,7 @@
   import ChangedImagePreview from "$lib/ChangedImagePreview.svelte";
   import { parseReviewDiff } from "$lib/reviewDiffs";
   import LumeIcon from "$lib/LumeIcon.svelte";
+  import RollingNumber from "$lib/RollingNumber.svelte";
   import { activityCategory, activityDisplayTitle, activityGroupSummary, activityPreview, activityRunFileDetail, activityRunFiles, activityRunTitle, groupConsecutiveTraceActivities, type ActivityCategory, type ActivityRun } from "$lib/activityPresentation";
 
   let { activities, language = "en", active = false, plain = false, workingDirectory, onOpenReview } = $props<{
@@ -135,9 +136,11 @@
     return typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : duration;
   }
 
-  // A row can be drawn anew when its run grows or the group reopens; only a row seen for the first time arrives.
+  // A row can be drawn anew when its run grows or the group reopens; only a row seen for the first time
+  // in an active trace plays its arrival animation. Completed traces render immediately without blank gaps.
   const firstSeen = new Map<string, number>();
   function settled(id: string) {
+    if (!isWorking) return true;
     const at = firstSeen.get(id);
     if (at === undefined) { firstSeen.set(id, Date.now()); return false; }
     return Date.now() - at > 500;
@@ -219,14 +222,14 @@
                         <span class="file-node-action">{run.category === "read" ? tr("Read", "Leu") : changeKind === "created" ? tr("Created", "Criou") : changeKind === "deleted" ? tr("Removed", "Removeu") : tr("Edited", "Editou")}</span>
                         <FileTypeIcon {path} />
                         <span class="file-node-name">{displayFileChangePath(shownPath)}</span>
-                        {#if card.added || card.removed}<span class="file-node-stats"><b class="added">+{card.added}</b><b class="removed">−{card.removed}</b></span>{/if}
+                        {#if card.added || card.removed}<span class="file-node-stats"><b class="added"><RollingNumber value={card.added} prefix="+" /></b><b class="removed"><RollingNumber value={card.removed} prefix="−" /></b></span>{/if}
                       </button>
                       {#if opens && selectedFileKey === fileKey}
                         <div class:above={fileCardAbove} class="file-card" style:--file-card-max-height={`${fileCardMaxHeight}px`} role="dialog" aria-label={path} in:fly={{ y: -4, duration: motionDuration(150), easing: cubicOut }} out:fade={{ duration: motionDuration(90) }}>
                           <header>
                             <FileTypeIcon {path} />
                             <strong title={path}>{shownPath}</strong>
-                            {#if card.added || card.removed}<span class="file-card-stats"><b class="added">+{card.added}</b><b class="removed">−{card.removed}</b></span>{/if}
+                            {#if card.added || card.removed}<span class="file-card-stats"><b class="added"><RollingNumber value={card.added} prefix="+" /></b><b class="removed"><RollingNumber value={card.removed} prefix="−" /></b></span>{/if}
                             <button class="file-card-close" type="button" aria-label={tr("Close", "Fechar")} onclick={() => (selectedFileKey = "")}><LumeIcon name="close" size={12} /></button>
                           </header>
                           {#if image}
@@ -437,7 +440,7 @@
   .grouped-activity-details { min-width: 0; margin: 0 0 8px 17px; display: grid; gap: 5px; }
   .file-tree { min-width: 0; padding: 0 0 7px 17px; display: grid; gap: 1px; }
   .file-tree-files { min-width: 0; display: grid; gap: 1px; }
-  .file-node { position: relative; min-width: 0; padding-left: 10px; color: var(--workspace-muted, #61736a); animation: file-node-arrive 280ms cubic-bezier(.16, 1, .3, 1) both; animation-delay: var(--file-delay); }
+  .file-node { position: relative; min-width: 0; padding-left: 10px; color: var(--workspace-muted, #61736a); animation: file-node-arrive 280ms cubic-bezier(.16, 1, .3, 1) both; animation-delay: calc(var(--step-delay, 0ms) + 90ms + var(--file-delay, 0ms)); }
   .file-node::before { position: absolute; top: 0; left: -17px; width: 20px; height: 50%; border-bottom: 1px solid color-mix(in srgb, var(--workspace-accent, #428066) 23%, transparent); border-left: 1px solid color-mix(in srgb, var(--workspace-accent, #428066) 23%, transparent); border-bottom-left-radius: 6px; content: ""; }
   .has-timeline .file-node:not(:last-child)::after, .has-timeline .file-tree-row:not(:last-child) .file-node:last-child::after { position: absolute; top: calc(50% - 6px); bottom: -1px; left: -17px; width: 1px; background: var(--activity-rail-color); content: ""; pointer-events: none; }
   .has-timeline .file-tree-row:not(:last-child) .file-node:last-child::after { bottom: -7px; }
@@ -507,7 +510,7 @@
   @keyframes file-node-arrive { from { opacity: 0; transform: translateY(3px); } }
   /* The content arrives after the rail has come down to it, so the row's own line is never faded with it. */
   .activity-row > summary, .activity-row > .event-trigger, .activity-row > .reasoning-summary, .activity-row > .reasoning-text { animation: step-arrive 260ms cubic-bezier(.16, 1, .3, 1) both; animation-delay: calc(var(--step-delay) + 90ms); }
-  .activity-row.settled > summary, .activity-row.settled > .event-trigger, .activity-row.settled > .reasoning-summary, .activity-row.settled > .reasoning-text { animation: none; }
+  .activity-row.settled > summary, .activity-row.settled > .event-trigger, .activity-row.settled > .reasoning-summary, .activity-row.settled > .reasoning-text, .activity-row.settled .file-node { animation: none; }
   .activity-copy strong { transition: color 320ms ease; }
   /* Where the engine animates a details element, opening and closing a row glide. */
   .activity-cluster { interpolate-size: allow-keywords; }

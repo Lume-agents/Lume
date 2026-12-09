@@ -1901,9 +1901,17 @@ mod tests {
         let stored_key = state.mobile_device_relay_key(&device_id).expect("stored key");
         gateway.revoke(&state, &device_id).expect("revoke");
         controller.revoke_device(&device_id, stored_key);
-        match wait_for_wire(&mut phone_link, Duration::from_secs(3)) {
-            RelayMobileWire::StreamError { code, .. } => assert_eq!(code, "unauthorized"),
-            _ => panic!("expected StreamError after revoke"),
+        // Events other tests publish reach the stream too, so updates may come first.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match wait_for_wire(&mut phone_link, Duration::from_secs(3)) {
+                RelayMobileWire::StreamError { code, .. } => {
+                    assert_eq!(code, "unauthorized");
+                    break;
+                }
+                RelayMobileWire::StreamMessage { .. } if Instant::now() < deadline => continue,
+                _ => panic!("expected StreamError after revoke"),
+            }
         }
 
         phone_link.close();

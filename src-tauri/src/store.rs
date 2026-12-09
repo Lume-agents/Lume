@@ -196,6 +196,12 @@ impl Store {
                     payload TEXT NOT NULL,
                     PRIMARY KEY(agent, native_session_id)
                  );
+                 CREATE TABLE IF NOT EXISTS managed_permission_modes (
+                    agent TEXT NOT NULL,
+                    native_session_id TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    PRIMARY KEY(agent, native_session_id)
+                 );
                  CREATE TABLE IF NOT EXISTS codex_cli_display_links (
                     process_key TEXT PRIMARY KEY,
                     process_id INTEGER NOT NULL UNIQUE,
@@ -282,6 +288,46 @@ impl Store {
         let payload = serde_json::to_string(settings).map_err(|error| error.to_string())?;
         self.connection.execute("INSERT INTO managed_model_settings(agent, native_session_id, payload) VALUES (?1, ?2, ?3)
             ON CONFLICT(agent, native_session_id) DO UPDATE SET payload = excluded.payload", params![agent, native_id, payload]).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn load_managed_permission_modes(&self) -> Result<Vec<(AgentKind, String, String)>, String> {
+        let mut query = self
+            .connection
+            .prepare("SELECT agent, native_session_id, mode FROM managed_permission_modes")
+            .map_err(|error| error.to_string())?;
+        let rows = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|(agent, id, mode)| {
+                let mode = mode.trim().to_string();
+                (!mode.is_empty()).then_some((serde_json::from_str(&agent).ok()?, id, mode))
+            })
+            .collect())
+    }
+
+    pub fn save_managed_permission_mode(
+        &self,
+        agent: &AgentKind,
+        native_id: &str,
+        mode: &str,
+    ) -> Result<(), String> {
+        let agent = serde_json::to_string(agent).map_err(|error| error.to_string())?;
+        self.connection
+            .execute(
+                "INSERT INTO managed_permission_modes(agent, native_session_id, mode) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(agent, native_session_id) DO UPDATE SET mode = excluded.mode",
+                params![agent, native_id, mode],
+            )
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 

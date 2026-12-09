@@ -491,7 +491,19 @@ impl OmpRpc {
             .agent_label
             .strip_prefix("Oh My Pi · ")
             .map(str::to_string);
-        let (mode, _) = approval_mode(&session.permission_profile.mode);
+        let access_mode = match self
+            .state
+            .permission_mode_override(session_id)
+            .ok()
+            .flatten()
+            .as_deref()
+        {
+            Some("full_access") => crate::domain::AccessMode::FullAccess,
+            Some("workspace_write") => crate::domain::AccessMode::WorkspaceWrite,
+            Some("custom") => crate::domain::AccessMode::Custom,
+            _ => session.permission_profile.mode.clone(),
+        };
+        let (mode, _) = approval_mode(&access_mode);
         self.start_locked(
             session_id,
             cwd,

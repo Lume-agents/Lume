@@ -124,6 +124,29 @@ impl AppState {
         let mut sessions = store.load_sessions()?;
         let persisted_model_settings = store.load_managed_model_settings()?.into_iter()
             .map(|(agent, id, settings)| ((agent, id), settings)).collect();
+        let persisted_permission_modes: HashMap<(AgentKind, String), String> = store
+            .load_managed_permission_modes()?
+            .into_iter()
+            .map(|(agent, id, mode)| ((agent, id), mode))
+            .collect();
+        for session in &mut sessions {
+            if session.control_origin == SessionControlOrigin::Lume {
+                if let Some(mode) = session
+                    .native_session_id
+                    .as_ref()
+                    .and_then(|native_id| {
+                        persisted_permission_modes.get(&(session.agent.clone(), native_id.clone()))
+                    })
+                    .or_else(|| {
+                        persisted_permission_modes.get(&(session.agent.clone(), session.id.clone()))
+                    })
+                {
+                    if let Some(scope) = permission_scope_for_override(&session.agent, mode) {
+                        copy_permission_scope(&mut session.permission_profile, &scope);
+                    }
+                }
+            }
+        }
         for recovery in store.take_takeover_recoveries()? {
             let mut recovered = recovery.session;
             let recovered_id = recovered.id.clone();
@@ -188,7 +211,7 @@ impl AppState {
             archived_conversations: Arc::new(Mutex::new(HashMap::new())),
             session_model_overrides: Arc::new(Mutex::new(persisted_model_settings)),
             session_fast_mode_overrides: Arc::new(Mutex::new(HashMap::new())),
-            permission_mode_overrides: Arc::new(Mutex::new(HashMap::new())),
+            permission_mode_overrides: Arc::new(Mutex::new(persisted_permission_modes)),
             active_codex_turns: Arc::new(Mutex::new(HashMap::new())),
             hub_command_responses: Arc::new(Mutex::new(HashMap::new())),
             remote_sessions: Arc::new(Mutex::new(Vec::new())),
@@ -1661,8 +1684,24 @@ impl AppState {
                     self.store.lock().map_err(|_| "Could not persist the Codex model settings".to_string())?
                         .save_managed_model_settings(&AgentKind::Codex, &native_session_id, &value)?;
                 }
-                settings.remove(&(AgentKind::Codex, old_key));
-                settings.insert((AgentKind::Codex, native_session_id), value);
+                settings.remove(&(AgentKind::Codex, old_key.clone()));
+                settings.insert((AgentKind::Codex, native_session_id.clone()), value);
+            }
+            let mut modes = self
+                .permission_mode_overrides
+                .lock()
+                .map_err(|_| "Could not reconnect the Codex permission mode".to_string())?;
+            let inherited_mode = modes
+                .remove(&(AgentKind::Codex, old_key))
+                .or_else(|| modes.remove(&(AgentKind::Codex, session_id.to_string())));
+            if let Some(mode) = inherited_mode {
+                if managed {
+                    self.store
+                        .lock()
+                        .map_err(|_| "Could not persist the Codex permission mode".to_string())?
+                        .save_managed_permission_mode(&AgentKind::Codex, &native_session_id, &mode)?;
+                }
+                modes.insert((AgentKind::Codex, native_session_id), mode);
             }
         }
         if managed {
@@ -1809,6 +1848,31 @@ impl AppState {
             target.updated_at = now_millis();
             (target.clone(), old_ids)
         };
+        {
+            let mut modes = self
+                .permission_mode_overrides
+                .lock()
+                .map_err(|_| "Could not reconnect the session permission mode".to_string())?;
+            let mut inherited = modes
+                .get(&(agent.clone(), native_session_id.to_string()))
+                .cloned();
+            for old_id in &old_ids {
+                if let Some(mode) = modes.remove(&(agent.clone(), old_id.clone())) {
+                    if inherited.is_none() {
+                        inherited = Some(mode);
+                    }
+                }
+            }
+            if let Some(mode) = inherited {
+                if snapshot.control_origin == SessionControlOrigin::Lume {
+                    self.store
+                        .lock()
+                        .map_err(|_| "Could not persist the session permission mode".to_string())?
+                        .save_managed_permission_mode(agent, native_session_id, &mode)?;
+                }
+                modes.insert((agent.clone(), native_session_id.to_string()), mode);
+            }
+        }
         if control.is_some() {
             if let Ok(mut missing) = self.missing_process_scans.lock() {
                 for id in &old_ids {
@@ -2045,14 +2109,16 @@ impl AppState {
 
     pub fn permission_mode_override(&self, session_id: &str) -> Result<Option<String>, String> {
         let session = self.connected_session(session_id)?;
-        let key = (
-            session.agent,
-            session.native_session_id.unwrap_or(session.id),
-        );
-        self.permission_mode_overrides
+        let modes = self
+            .permission_mode_overrides
             .lock()
-            .map_err(|_| "Could not read the session permission mode".to_string())
-            .map(|modes| modes.get(&key).cloned())
+            .map_err(|_| "Could not read the session permission mode".to_string())?;
+        if let Some(native_id) = session.native_session_id.as_ref() {
+            if let Some(mode) = modes.get(&(session.agent.clone(), native_id.clone())) {
+                return Ok(Some(mode.clone()));
+            }
+        }
+        Ok(modes.get(&(session.agent, session.id)).cloned())
     }
 
     /// For the Codex bridge, which only knows the thread id.
@@ -2069,14 +2135,21 @@ impl AppState {
 
     pub fn set_permission_mode_override(&self, session_id: &str, mode: &str) -> Result<(), String> {
         let session = self.connected_session(session_id)?;
-        let key = (
-            session.agent,
-            session.native_session_id.unwrap_or(session.id),
-        );
+        let native_key = session
+            .native_session_id
+            .clone()
+            .unwrap_or_else(|| session.id.clone());
+        let key = (session.agent.clone(), native_key.clone());
         self.permission_mode_overrides
             .lock()
             .map_err(|_| "Could not save the session permission mode".to_string())?
             .insert(key, mode.to_string());
+        if session.control_origin == SessionControlOrigin::Lume {
+            self.store
+                .lock()
+                .map_err(|_| "Could not persist the session permission mode".to_string())?
+                .save_managed_permission_mode(&session.agent, &native_key, mode)?;
+        }
         Ok(())
     }
 
@@ -2087,17 +2160,31 @@ impl AppState {
         scope: PermissionProfile,
     ) -> Result<(), String> {
         let target = self.connected_session(session_id)?;
-        let mut sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| "Não foi possível atualizar as permissões".to_string())?;
-        for session in sessions.iter_mut().filter(|session| {
-            session.id == session_id
-                || (session.agent == target.agent
-                    && target.native_session_id.is_some()
-                    && session.native_session_id == target.native_session_id)
-        }) {
-            copy_permission_scope(&mut session.permission_profile, &scope);
+        let snapshots = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| "Não foi possível atualizar as permissões".to_string())?;
+            let mut snapshots = Vec::new();
+            for session in sessions.iter_mut().filter(|session| {
+                session.id == session_id
+                    || (session.agent == target.agent
+                        && target.native_session_id.is_some()
+                        && session.native_session_id == target.native_session_id)
+            }) {
+                copy_permission_scope(&mut session.permission_profile, &scope);
+                snapshots.push(session.clone());
+            }
+            snapshots
+        };
+        if !snapshots.is_empty() {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "Não foi possível salvar as permissões da sessão".to_string())?;
+            for snapshot in &snapshots {
+                store.save_session(snapshot)?;
+            }
         }
         Ok(())
     }
@@ -3220,6 +3307,28 @@ impl AppState {
             .expect("a sessão acabou de ser inserida");
 
         apply_metadata(session, &event);
+        if session.control_origin == SessionControlOrigin::Lume {
+            let override_mode = self
+                .permission_mode_overrides
+                .lock()
+                .ok()
+                .and_then(|modes| {
+                    session
+                        .native_session_id
+                        .as_ref()
+                        .and_then(|native_id| {
+                            modes.get(&(session.agent.clone(), native_id.clone()))
+                        })
+                        .or_else(|| modes.get(&(session.agent.clone(), session.id.clone())))
+                        .cloned()
+                });
+            if let Some(scope) = override_mode
+                .as_deref()
+                .and_then(|mode| permission_scope_for_override(&session.agent, mode))
+            {
+                copy_permission_scope(&mut session.permission_profile, &scope);
+            }
+        }
         for activity in &event.activities {
             observe_environment_command(session, activity);
             remember_activity(session, activity.clone());
@@ -6301,6 +6410,27 @@ fn copy_permission_scope(target: &mut PermissionProfile, source: &PermissionProf
     target.label = source.label.clone();
     target.approval_policy = source.approval_policy.clone();
     target.approvals_reviewer = source.approvals_reviewer.clone();
+}
+
+fn permission_scope_for_override(agent: &AgentKind, mode: &str) -> Option<PermissionProfile> {
+    match agent {
+        AgentKind::ClaudeCode => crate::claude_control::is_permission_mode(mode)
+            .then(|| crate::adapters::claude_direct_profile(Some(mode))),
+        AgentKind::Codex => crate::codex_permissions::scope(mode),
+        AgentKind::Antigravity => crate::antigravity_stream::is_permission_mode(mode)
+            .then(|| crate::antigravity_acp::permission_profile(mode)),
+        AgentKind::Omp => match mode {
+            "full_access" => Some(crate::control::omp_permission_profile(
+                AccessMode::FullAccess,
+            )),
+            "workspace_write" => Some(crate::control::omp_permission_profile(
+                AccessMode::WorkspaceWrite,
+            )),
+            "custom" => Some(crate::control::omp_permission_profile(AccessMode::Custom)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn apply_permission_profile(target: &mut PermissionProfile, source: &PermissionProfile) {

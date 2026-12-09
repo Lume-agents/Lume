@@ -1462,7 +1462,10 @@ pub fn set_session_permission_mode(
 ) -> Result<PermissionSettings, String> {
     let session = state.connected_session(session_id)?;
     let (offered, scope) = match session.agent {
-        AgentKind::ClaudeCode => (claude_control::is_permission_mode(mode), None),
+        AgentKind::ClaudeCode => (
+            claude_control::is_permission_mode(mode),
+            Some(crate::adapters::claude_direct_profile(Some(mode))),
+        ),
         AgentKind::Codex => (
             codex_permissions::is_mode(mode),
             codex_permissions::scope(mode),
@@ -3329,5 +3332,157 @@ mod tests {
             effort_for_fast_model(None, None, &opus).as_deref(),
             Some("high")
         );
+    }
+
+    #[test]
+    fn persisted_permission_modes_survive_restart_and_rollout_reingestion() {
+        let db_path = std::env::temp_dir().join(format!(
+            "lume-permission-persistence-{}-{}.sqlite3",
+            std::process::id(),
+            crate::state::now_millis()
+        ));
+        let make_event = |session_id: &str, agent: AgentKind, native_id: &str| {
+            crate::domain::HookEvent {
+                event: crate::domain::HookEventKind::SessionStarted,
+                session_id: session_id.into(),
+                agent,
+                agent_label: Some("Agent".into()),
+                session_name: None,
+                project: Some("lume".into()),
+                source: Some(SessionSource::Desktop),
+                source_app: None,
+                control_origin: SessionControlOrigin::Lume,
+                status_label: None,
+                started_at: None,
+                process_id: None,
+                native_session_id: Some(native_id.into()),
+                working_directory: Some("/work/lume".into()),
+                permission_profile: Some(codex_permissions::scope("default").unwrap()),
+                permission: None,
+                question: None,
+                last_response: None,
+                activity: None,
+                activities: Vec::new(),
+                wait_for_decision: false,
+            }
+        };
+
+        {
+            let state = AppState::new(&db_path).expect("estado inicial");
+            state
+                .ingest(make_event(
+                    "claude:thread-claude",
+                    AgentKind::ClaudeCode,
+                    "thread-claude",
+                ))
+                .expect("claude");
+            state
+                .ingest(make_event(
+                    "codex-app-server:thread-codex",
+                    AgentKind::Codex,
+                    "thread-codex",
+                ))
+                .expect("codex");
+            state
+                .ingest(make_event(
+                    "antigravity-acp:thread-agy",
+                    AgentKind::Antigravity,
+                    "thread-agy",
+                ))
+                .expect("antigravity");
+            state
+                .ingest(make_event("omp-rpc:thread-omp", AgentKind::Omp, "thread-omp"))
+                .expect("omp");
+
+            state
+                .set_permission_mode_override("claude:thread-claude", "acceptEdits")
+                .expect("modo claude");
+            state
+                .set_permission_scope(
+                    "claude:thread-claude",
+                    crate::adapters::claude_direct_profile(Some("acceptEdits")),
+                )
+                .expect("escopo claude");
+
+            state
+                .set_permission_mode_override("codex-app-server:thread-codex", "full_access")
+                .expect("modo codex");
+            state
+                .set_permission_scope(
+                    "codex-app-server:thread-codex",
+                    codex_permissions::scope("full_access").unwrap(),
+                )
+                .expect("escopo codex");
+
+            state
+                .set_permission_mode_override("antigravity-acp:thread-agy", "allow_all")
+                .expect("modo antigravity");
+            state
+                .set_permission_scope(
+                    "antigravity-acp:thread-agy",
+                    crate::antigravity_acp::permission_profile("allow_all"),
+                )
+                .expect("escopo antigravity");
+
+            state
+                .set_permission_mode_override("omp-rpc:thread-omp", "full_access")
+                .expect("modo omp");
+            state
+                .set_permission_scope(
+                    "omp-rpc:thread-omp",
+                    omp_permission_profile(crate::domain::AccessMode::FullAccess),
+                )
+                .expect("escopo omp");
+        }
+
+        let reloaded = AppState::new(&db_path).expect("estado recarregado");
+        assert_eq!(
+            session_permission_settings(&reloaded, "claude:thread-claude")
+                .expect("permissões claude")
+                .mode,
+            "acceptEdits"
+        );
+        assert_eq!(
+            session_permission_settings(&reloaded, "codex-app-server:thread-codex")
+                .expect("permissões codex")
+                .mode,
+            "full_access"
+        );
+        assert_eq!(
+            session_permission_settings(&reloaded, "antigravity-acp:thread-agy")
+                .expect("permissões antigravity")
+                .mode,
+            "allow_all"
+        );
+        assert_eq!(
+            session_permission_settings(&reloaded, "omp-rpc:thread-omp")
+                .expect("permissões omp")
+                .mode,
+            "full_access"
+        );
+
+        // Simulate startup rollout bootstrap reporting an older workspace-write turn_context.
+        reloaded
+            .ingest(make_event(
+                "codex-app-server:thread-codex",
+                AgentKind::Codex,
+                "thread-codex",
+            ))
+            .expect("reingestão do rollout");
+        let codex_session = reloaded
+            .connected_session("codex-app-server:thread-codex")
+            .expect("sessão codex");
+        assert_eq!(
+            codex_session.permission_profile.mode,
+            crate::domain::AccessMode::FullAccess
+        );
+        assert_eq!(
+            session_permission_settings(&reloaded, "codex-app-server:thread-codex")
+                .expect("permissões codex após rollout")
+                .mode,
+            "full_access"
+        );
+
+        let _ = fs::remove_file(db_path);
     }
 }

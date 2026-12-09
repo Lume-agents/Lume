@@ -3745,6 +3745,26 @@ fn launch_session_impl(
     bridge: &codex_bridge::CodexBridge,
     mut request: LaunchRequest,
 ) -> Result<(), String> {
+    if let Some(prompt) = &mut request.initial_prompt {
+        if prompt.trim().is_empty() {
+            request.initial_prompt = None;
+        }
+    }
+    if request.resume && request.permission_mode.is_none() {
+        if let Some(native_id) = request.resume_id.as_deref() {
+            if request.agent == IntegrationKind::Codex {
+                if let Some(scope) = state
+                    .permission_mode_override_for_native_id(domain::AgentKind::Codex, native_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|mode| codex_permissions::scope(&mode))
+                {
+                    request.permission_mode = Some(scope.mode);
+                    request.approval_policy = Some(scope.approval_policy);
+                }
+            }
+        }
+    }
     if request.agent == IntegrationKind::Claude {
         integrations::ensure_claude_connected()?;
     }
@@ -3756,18 +3776,35 @@ fn launch_session_impl(
             state::now_millis(),
             NEXT_OMP_LAUNCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        let (mode, warning) = request
+        let resume_id = request
+            .resume
+            .then_some(request.resume_id.as_deref())
+            .flatten();
+        let stored_access_mode = resume_id
+            .and_then(|id| {
+                state
+                    .permission_mode_override_for_native_id(domain::AgentKind::Omp, id)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|mode| match mode.as_str() {
+                "full_access" => Some(domain::AccessMode::FullAccess),
+                "workspace_write" => Some(domain::AccessMode::WorkspaceWrite),
+                "custom" => Some(domain::AccessMode::Custom),
+                _ => None,
+            });
+        let effective_permission_mode = request
             .permission_mode
+            .clone()
+            .or(stored_access_mode);
+        let (mode, warning) = effective_permission_mode
             .as_ref()
             .map(omp_rpc::approval_mode)
             .map_or((None, false), |(mode, warning)| (Some(mode), warning));
         let started = managed.start(
             &placeholder,
             &request.working_directory,
-            request
-                .resume
-                .then_some(request.resume_id.as_deref())
-                .flatten(),
+            resume_id,
             request.profile.as_deref(),
             mode,
         );
@@ -3785,9 +3822,7 @@ fn launch_session_impl(
         };
         let failed = failure.is_some();
         let permission_profile = control::omp_permission_profile(
-            request
-                .permission_mode
-                .clone()
+            effective_permission_mode
                 .unwrap_or_else(|| omp_rpc::configured_access_mode(&request.working_directory)),
         );
         let warning_activity = warning.then(|| SessionActivity {
@@ -3971,15 +4006,22 @@ fn launch_session_impl(
             return Ok(());
         }
         let bridge = app.state::<antigravity_stream::AntigravityStream>();
+        let stored_permission = resume_id
+            .and_then(|id| {
+                state
+                    .permission_mode_override_for_native_id(domain::AgentKind::Antigravity, id)
+                    .ok()
+                    .flatten()
+            })
+            .filter(|mode| antigravity_stream::is_permission_mode(mode));
         let id = bridge.launch(
             &request.working_directory,
-            request
-                .resume
-                .then_some(request.resume_id.as_deref())
-                .flatten(),
+            resume_id,
             request.model.as_deref(),
             request.reasoning_effort.as_deref(),
-            antigravity_stream::PERMISSION_DEFAULT,
+            stored_permission
+                .as_deref()
+                .unwrap_or(antigravity_stream::PERMISSION_DEFAULT),
         )?;
         if let Some(prompt) = request
             .initial_prompt
@@ -4093,13 +4135,15 @@ fn launch_lume_claude_session(
         .filter(|prompt| !prompt.trim().is_empty())
     {
         state.record_prompt_activity(&session_id, &prompt, Vec::new())?;
+        let permission_mode = state
+            .permission_mode_override_for_native_id(domain::AgentKind::ClaudeCode, &native_id)?;
         // The project profile's own flags apply until a mode is picked in the chat.
         launcher::launch_claude_prompt(
             request,
             app.clone(),
             state.clone(),
             session_id.clone(),
-            None,
+            permission_mode,
         )?;
     }
     Ok(())

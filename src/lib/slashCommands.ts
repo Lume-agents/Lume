@@ -102,21 +102,25 @@ export function agentSlashCommands(commands: AgentSlashCommand[], agent: AgentKi
   return [...owned, ...reported];
 }
 
-export function slashCommandQuery(prompt: string): { prefix: string; query: string } | null {
+export function slashCommandQuery(
+  prompt: string,
+  commandTrigger = "/",
+): { prefix: string; query: string } | null {
   const value = prompt.trimStart();
   const prefix = value[0];
-  if ((prefix !== "/" && prefix !== "$") || /\s/.test(value)) return null;
+  if (!prefix || (prefix !== commandTrigger && prefix !== "$") || /\s/.test(value)) return null;
   return { prefix, query: value.slice(1).toLowerCase() };
 }
 
-/** `/` browses every command; `$` narrows to Codex skills. */
+/** The configured command trigger (default `/`) browses every command; `$` narrows to Codex skills. */
 export function filterSlashCommands(
   commands: SlashCommand[],
   query: { prefix: string; query: string } | null,
+  commandTrigger = "/",
 ): SlashCommand[] {
   if (query === null) return [];
   return commands.filter((command) =>
-    (query.prefix === "/" || command.prefix === query.prefix)
+    (query.prefix === commandTrigger || command.prefix === query.prefix)
     && (
       !query.query
       || command.name.toLowerCase().includes(query.query)
@@ -125,18 +129,35 @@ export function filterSlashCommands(
   );
 }
 
-export function slashCommandText(command: SlashCommand): string {
-  const text = `${command.prefix}${command.name}`;
+export function displayCommandPrefix(command: SlashCommand, commandTrigger = "/"): string {
+  return command.prefix === "/" ? commandTrigger : command.prefix;
+}
+
+export function slashCommandText(command: SlashCommand, commandTrigger = "/"): string {
+  const prefix = displayCommandPrefix(command, commandTrigger);
+  const text = `${prefix}${command.name}`;
   return command.prefix === "$" || command.argumentHint ? `${text} ` : text;
 }
 
-export function findSlashCommand(commands: SlashCommand[], prompt: string): SlashCommand | undefined {
+export function findSlashCommand(
+  commands: SlashCommand[],
+  prompt: string,
+  commandTrigger = "/",
+): SlashCommand | undefined {
   const value = prompt.trim().toLowerCase();
-  const exact = commands.find((command) => `${command.prefix}${command.name}`.toLowerCase() === value);
+  const exact = commands.find((command) => `${displayCommandPrefix(command, commandTrigger)}${command.name}`.toLowerCase() === value);
   if (exact) return exact;
-  return clearAliases.some((alias) => value === `/${alias}`)
+  return clearAliases.some((alias) => value === `${commandTrigger.toLowerCase()}${alias}`)
     ? commands.find((command) => command.action === "clear")
     : undefined;
+}
+
+/** Translates a custom command trigger back to `/` before forwarding an agent slash command to the CLI. */
+export function normalizeCommandForCli(prompt: string, commandTrigger = "/"): string {
+  if (commandTrigger === "/" || !prompt.startsWith(commandTrigger)) return prompt;
+  const rest = prompt.slice(commandTrigger.length);
+  if (!rest || /^\s/.test(rest)) return prompt;
+  return `/${rest}`;
 }
 
 const requests = new Map<string, Promise<AgentSlashCommand[]>>();

@@ -864,6 +864,25 @@ impl Default for Backdrop {
     }
 }
 
+/// Single-character composer triggers for mentioning chats, files and slash commands.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ComposerTriggers {
+    pub chats: String,
+    pub files: String,
+    pub commands: String,
+}
+
+impl Default for ComposerTriggers {
+    fn default() -> Self {
+        Self {
+            chats: "@".into(),
+            files: "#".into(),
+            commands: "/".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Preferences {
@@ -914,6 +933,8 @@ pub struct Preferences {
     pub workflow_enabled: bool,
     pub workflow_groups: Vec<WorkflowGroupDefinition>,
     pub workflow_settings: WorkflowSettings,
+    pub composer_triggers: ComposerTriggers,
+    pub confirm_chat_handoffs: bool,
     pub global_shortcut: String,
     pub open_shortcut: String,
     pub new_session_shortcut: String,
@@ -964,6 +985,8 @@ impl Default for Preferences {
             workflow_enabled: false,
             workflow_groups: Vec::new(),
             workflow_settings: WorkflowSettings::default(),
+            composer_triggers: ComposerTriggers::default(),
+            confirm_chat_handoffs: false,
             global_shortcut: "Ctrl+Shift+Space".into(),
             open_shortcut: "Ctrl+Alt+Shift+L".into(),
             new_session_shortcut: "Ctrl+Alt+Shift+N".into(),

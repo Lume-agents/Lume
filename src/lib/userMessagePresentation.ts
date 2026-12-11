@@ -65,6 +65,33 @@ export function parseWorkflowPrompt(text: string): WorkflowPromptSummary | null 
   return { kind: "start", role: role?.[1], objective };
 }
 
+export type ChatHandoffPromptSummary = {
+  fromName: string;
+  fromSessionId?: string;
+  toName?: string;
+  instruction: string;
+  context?: string;
+};
+
+/** Parses `# Lume chat handoff` prompts sent between chats so the target chat renders a clean handoff card. */
+export function parseChatHandoffPrompt(text: string): ChatHandoffPromptSummary | null {
+  const value = text.trimStart();
+  if (!value.startsWith("# Lume chat handoff")) return null;
+  const fromMatch = /^From:\s*\*\*(.+?)\*\*(?:\s*\(`([^`\n]+)`\))?/m.exec(value);
+  const toMatch = /^To:\s*\*\*(.+?)\*\*/m.exec(value);
+  const instruction = section(value, "Instruction");
+  if (!fromMatch || !instruction) return null;
+  const contextHeader = value.indexOf("\n## Context from ");
+  const context = contextHeader >= 0 ? value.slice(contextHeader).trim() : undefined;
+  return {
+    fromName: fromMatch[1].trim(),
+    fromSessionId: fromMatch[2]?.trim(),
+    toName: toMatch?.[1]?.trim(),
+    instruction,
+    context,
+  };
+}
+
 export type AgentReportSummary = {
   /** Id of the subagent that sent the report. */
   from: string;

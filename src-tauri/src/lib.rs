@@ -7,6 +7,7 @@ mod agent_plugins;
 mod antigravity_acp;
 mod antigravity_stream;
 mod browser_server;
+mod chat_mentions;
 mod claude_control;
 mod claude_permissions;
 mod claude_session;
@@ -2162,6 +2163,101 @@ fn prepare_attached_notes(
 }
 
 #[tauri::command]
+async fn prepare_chat_mentions(
+    state: State<'_, AppState>,
+    runtime: State<'_, chat_mentions::ChatHandoffRuntime>,
+    source_session_id: String,
+    mentions: Vec<chat_mentions::ChatMentionInput>,
+    budget: usize,
+) -> Result<chat_mentions::PreparedChatMentions, String> {
+    let state = state.inner().clone();
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.prepare_mentions(&state, &source_session_id, &mentions, budget)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn send_chat_handoff(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bridge: State<'_, codex_bridge::CodexBridge>,
+    browser: State<'_, browser_server::BrowserControl>,
+    runtime: State<'_, chat_mentions::ChatHandoffRuntime>,
+    source_session_id: String,
+    target_session_id: String,
+    instruction: String,
+    include_context: Option<bool>,
+) -> Result<chat_mentions::ChatHandoffRecord, String> {
+    let state = state.inner().clone();
+    let bridge = bridge.inner().clone();
+    let browser = browser.inner().clone();
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.send_direct(
+            &app,
+            &state,
+            &bridge,
+            &browser,
+            &source_session_id,
+            &target_session_id,
+            &instruction,
+            include_context.unwrap_or(true),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn confirm_chat_handoff(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bridge: State<'_, codex_bridge::CodexBridge>,
+    browser: State<'_, browser_server::BrowserControl>,
+    runtime: State<'_, chat_mentions::ChatHandoffRuntime>,
+    handoff_id: String,
+    instruction: Option<String>,
+) -> Result<chat_mentions::ChatHandoffRecord, String> {
+    let state = state.inner().clone();
+    let bridge = bridge.inner().clone();
+    let browser = browser.inner().clone();
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.confirm_record(
+            &app,
+            &state,
+            &bridge,
+            &browser,
+            &handoff_id,
+            instruction.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn dismiss_chat_handoff(
+    app: AppHandle,
+    runtime: State<'_, chat_mentions::ChatHandoffRuntime>,
+    handoff_id: String,
+) -> Result<chat_mentions::ChatHandoffRecord, String> {
+    runtime.dismiss_record(&app, &handoff_id)
+}
+
+#[tauri::command]
+fn list_chat_handoffs(
+    runtime: State<'_, chat_mentions::ChatHandoffRuntime>,
+    session_id: Option<String>,
+) -> Vec<chat_mentions::ChatHandoffRecord> {
+    runtime.list_records(session_id.as_deref())
+}
+
+#[tauri::command]
 fn delete_session_note(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.delete_session_note(&id)
 }
@@ -2926,6 +3022,32 @@ fn workflow_has_cycle(group: &domain::WorkflowGroupDefinition) -> bool {
         .any(|step| visit(&step.id, &edges, &mut visiting, &mut visited))
 }
 
+fn is_valid_composer_trigger(value: &str) -> bool {
+    let mut chars = value.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => ch.is_ascii_graphic() && !ch.is_ascii_alphanumeric(),
+        _ => false,
+    }
+}
+
+pub(crate) fn validate_composer_triggers(triggers: &domain::ComposerTriggers) -> Result<(), String> {
+    let values = [
+        triggers.chats.as_str(),
+        triggers.files.as_str(),
+        triggers.commands.as_str(),
+    ];
+    let mut seen = HashSet::new();
+    for value in values {
+        if !is_valid_composer_trigger(value) {
+            return Err("Composer triggers must be a single symbol such as @, #, or /".into());
+        }
+        if !seen.insert(value) {
+            return Err("Each composer trigger must use a different symbol".into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_workflow_groups(preferences: &Preferences) -> Result<(), String> {
     let settings = &preferences.workflow_settings;
     if !(1..=100).contains(&settings.max_transitions) {
@@ -3139,6 +3261,7 @@ fn set_preferences_sync(
         .clamp(35, 100);
     preferences.workspace_dark_background_opacity =
         preferences.workspace_dark_background_opacity.clamp(35, 100);
+    validate_composer_triggers(&preferences.composer_triggers)?;
     validate_workflow_groups(&preferences)?;
     let previous = state.preferences()?;
     let overlay_configuration_changed = previous.monitor_id != preferences.monitor_id
@@ -4567,6 +4690,8 @@ pub fn run() {
             if let Err(error) = workflow_runtime.restore(&state) {
                 eprintln!("Could not restore workflow runs: {error}");
             }
+            let chat_handoff_codex_bridge = workflow_codex_bridge.clone();
+            let chat_handoff_browser_control = browser_control.clone();
             workflow_runtime.start_monitor(
                 state.clone(),
                 app.handle().clone(),
@@ -4574,6 +4699,14 @@ pub fn run() {
                 browser_control,
             );
             app.manage(workflow_runtime);
+            let chat_handoff_runtime = chat_mentions::ChatHandoffRuntime::default();
+            chat_handoff_runtime.start_monitor(
+                state.clone(),
+                app.handle().clone(),
+                chat_handoff_codex_bridge,
+                chat_handoff_browser_control,
+            );
+            app.manage(chat_handoff_runtime);
             trace.mark("workflow runtime");
             discovery::start(state.clone(), app.handle().clone())?;
             codex_daemon_observer::start(state.clone(), app.handle().clone())?;
@@ -4759,6 +4892,11 @@ pub fn run() {
             list_notes,
             open_notes_folder,
             prepare_attached_notes,
+            prepare_chat_mentions,
+            send_chat_handoff,
+            confirm_chat_handoff,
+            dismiss_chat_handoff,
+            list_chat_handoffs,
             save_session_note,
             delete_session_note,
             get_preferences,
@@ -4948,6 +5086,29 @@ mod tests {
         preferences.open_shortcut = preferences.global_shortcut.clone();
 
         assert!(parsed_shortcut_bindings(&preferences).is_err());
+    }
+
+    #[test]
+    fn composer_triggers_require_distinct_single_symbols() {
+        assert!(validate_composer_triggers(&domain::ComposerTriggers::default()).is_ok());
+        assert!(validate_composer_triggers(&domain::ComposerTriggers {
+            chats: "#".into(),
+            files: "@".into(),
+            commands: "!".into(),
+        })
+        .is_ok());
+        assert!(validate_composer_triggers(&domain::ComposerTriggers {
+            chats: "@".into(),
+            files: "@".into(),
+            commands: "/".into(),
+        })
+        .is_err());
+        assert!(validate_composer_triggers(&domain::ComposerTriggers {
+            chats: "a".into(),
+            files: "#".into(),
+            commands: "/".into(),
+        })
+        .is_err());
     }
 
     #[test]

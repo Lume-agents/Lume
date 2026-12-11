@@ -1,12 +1,12 @@
 <script lang="ts">
   import RemoteComputerBadge from "$lib/RemoteComputerBadge.svelte";
   import { onMount, tick, untrack } from "svelte";
-  import { fly, slide } from "svelte/transition";
+  import { fade, fly, slide } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import { sessionContextUsage } from "$lib/contextUsage";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import type { InteractiveQuestion, PendingQuestion, PermissionAction, QuestionAnswer, SessionActivity, SessionResult } from "$lib/domain";
+  import type { ComposerTriggers, InteractiveQuestion, PendingQuestion, PermissionAction, QuestionAnswer, SessionActivity, SessionResult } from "$lib/domain";
   import type { PromptAttachmentInput } from "$lib/domain";
   import type { ExternalWriterConflict, HubSession } from "$lib/hubProtocol";
   import type { Language } from "$lib/i18n";
@@ -39,9 +39,20 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import { parsePromptIntent, promptIntentHint, promptIntentLabel, promptIntents, promptWithIntent, type PromptIntent } from "$lib/promptIntent";
   import QuestionAnswerCard from "$lib/QuestionAnswerCard.svelte";
   import { isQuestionAnswerId } from "$lib/questionAnswers";
-  import { agentSlashCommands, filterSlashCommands, findSlashCommand, loadAgentSlashCommands, slashCommandQuery, slashCommandText, type AgentSlashCommand, type SlashCommand } from "$lib/slashCommands";
+  import { agentSlashCommands, displayCommandPrefix, filterSlashCommands, findSlashCommand, loadAgentSlashCommands, normalizeCommandForCli, slashCommandQuery, slashCommandText, type AgentSlashCommand, type SlashCommand } from "$lib/slashCommands";
   import { caretOnEdgeLine, dedupePromptEntries, emptyPromptHistory, historyEntries, stepPromptHistory } from "$lib/promptHistory";
-  import { applyMention, mentionAtCaret, noteMentionQuery, parentMention, removeMention, type MentionQuery } from "$lib/promptMentions";
+  import { chatMentionHandle, mentionAtCaret, normalizeFileTriggerForCli, noteMentionQuery, parentMention, type MentionQuery } from "$lib/promptMentions";
+  import { defaultComposerTriggers, normalizeComposerTriggers } from "$lib/composerTriggers";
+  import RichPromptEditor from "$lib/RichPromptEditor.svelte";
+  import ComposerFeatureTip from "$lib/ComposerFeatureTip.svelte";
+  import { markComposerTipSeen, readSeenComposerTips, type ComposerFeatureTipKind } from "$lib/composerFeatureTips";
+  import {
+    extractFilePaths,
+    extractMentionedChats,
+    type InlineChatChip,
+    type InlinePromptChip,
+    type KnownMessageChat,
+  } from "$lib/richPromptModel";
   import type { SessionNote } from "$lib/domain";
   import { attachedNoteMimeType } from "$lib/chatAttachments";
   import { linkAtIndex, splitLinks } from "$lib/links";
@@ -67,7 +78,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import { parentWaitingForSubagents, subagentsForSession } from "$lib/workspaceAgents";
   import { BoundedRenderCache } from "$lib/boundedRenderCache";
   import { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses, isCompactCommand } from "$lib/sessionConversation";
-  import { cleanPromptTransport } from "$lib/chatAttachments";
+  import { cleanPromptTransport, stripLumeHandoffTags } from "$lib/chatAttachments";
   import {
     clipboardHasFile,
     clipboardHasImage,
@@ -115,7 +126,14 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     saveSessionNote,
     listNotes,
     prepareAttachedNotes,
+    prepareChatMentions,
+    sendChatHandoff,
+    confirmChatHandoff,
+    dismissChatHandoff,
+    listChatHandoffs,
+    onChatHandoffsChanged,
     takeControlSession,
+    type ChatHandoffRecord,
     type PermissionSettings,
     type CodexModelOption,
     type CodexThreadModelSettings,
@@ -148,6 +166,13 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     onWorkflowAction,
     onOpenWorkflow,
     promptJump = null,
+    availableSessions = [],
+    composerTriggers = defaultComposerTriggers,
+    draggingSessionId = null,
+    onComposerDragOver,
+    onDropSessionMention,
+    onOpenSession,
+    onSaveHandoffWorkflow,
   } = $props<{
     session: HubSession;
     externalWriterConflict?: ExternalWriterConflict | null;
@@ -175,7 +200,19 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     onOpenWorkflow?: (workflowId: string) => void;
     /** Scrolls to a prompt when its session id is this chat's; a new nonce asks again. */
     promptJump?: PromptJumpRequest | null;
+    /** Other sessions in the workspace that can be mentioned with `@` or dragged into the composer. */
+    availableSessions?: HubSession[];
+    /** Configurable triggers for chats (`@`), files (`#`), and commands (`/`). */
+    composerTriggers?: ComposerTriggers;
+    /** Currently dragged sidebar session id, when dragging a chat across the workspace. */
+    draggingSessionId?: string | null;
+    onComposerDragOver?: (active: boolean) => void;
+    onDropSessionMention?: () => void;
+    onOpenSession?: (sessionId: string) => void;
+    onSaveHandoffWorkflow?: (sourceSessionId: string, targetSessionId: string) => void | Promise<void>;
   }>();
+
+  const triggers = $derived(normalizeComposerTriggers(composerTriggers));
 
   const subagents = $derived(subagentsForSession(session));
   const hasEnvironments = $derived($sessionEnvironments.environments.some((environment) => environment.sessionId === session.id));
@@ -204,7 +241,9 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   const markdownCache = new BoundedRenderCache(64, 5 * 1024 * 1024);
   const paneOpenedAt = Date.now();
   let prompt = $state("");
-  let promptInput = $state<HTMLTextAreaElement | null>(null);
+  let promptInput = $state<RichPromptEditor | null>(null);
+  let seenFeatureTips = $state<Set<ComposerFeatureTipKind>>(readSeenComposerTips());
+  let floatingFeatureTip = $state<ComposerFeatureTipKind | null>(null);
   let slashCommandIndex = $state(0);
   let slashMenuDismissed = $state(false);
   let slashCommandMenu = $state<HTMLDivElement | null>(null);
@@ -230,27 +269,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   let promptHistoryHasMore = $state(false);
   let activeMention = $state<MentionQuery | null>(null);
 
-  // Web links typed in the box are underlined by a mirror layer behind the text; Ctrl/Cmd+click opens one.
-  let promptMirror = $state<HTMLDivElement | null>(null);
-  let promptScrollTop = $state(0);
-  const promptSegments = $derived(splitLinks(prompt));
-  const promptHasLinks = $derived(promptSegments.some((segment) => segment.href));
-  $effect(() => {
-    const input = promptInput;
-    const mirror = promptMirror;
-    if (!input || !mirror) return;
-    const copyMetrics = () => {
-      const style = getComputedStyle(input);
-      for (const property of ["fontFamily", "fontSize", "fontWeight", "fontStyle", "letterSpacing", "lineHeight", "wordSpacing", "textIndent", "tabSize", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft"] as const) {
-        mirror.style[property] = style[property];
-      }
-      mirror.style.width = `${input.clientWidth}px`;
-    };
-    copyMetrics();
-    const observer = new ResizeObserver(copyMetrics);
-    observer.observe(input);
-    return () => observer.disconnect();
-  });
+  const promptHasLinks = $derived(splitLinks(prompt).some((segment) => Boolean(segment.href)));
   let mentionResults = $state<PathMention[]>([]);
   let mentionIndex = $state(0);
   let mentionMenu = $state<HTMLDivElement | null>(null);
@@ -277,6 +296,118 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   // Notes sent with the next prompt (redacted, after it), and the ones an `@note:` search found.
   let attachedNotes = $state<SessionNote[]>([]);
   let noteResults = $state<SessionNote[]>([]);
+  let mentionedChats = $state<InlineChatChip[]>([]);
+  let selectedFileMentions = $state<string[]>([]);
+  let composerDropActive = $state(false);
+  let chatHandoffs = $state<ChatHandoffRecord[]>([]);
+  let handoffActionBusy = $state<string | null>(null);
+  let editingHandoffId = $state<string | null>(null);
+  let editingHandoffDraft = $state("");
+
+  const sessionPool = $derived<HubSession[]>(availableSessions);
+
+  const knownInlineChats = $derived<Omit<InlineChatChip, "id">[]>(
+    sessionPool
+      .filter((candidate) => candidate.id !== session.id)
+      .map((candidate) => {
+        const name = candidate.sessionName?.trim() || candidate.project || candidate.agentLabel;
+        return {
+          kind: "chat",
+          sessionId: candidate.id,
+          name,
+          seed: candidate.nativeSessionId || candidate.sessionName || candidate.id,
+          handle: chatMentionHandle(name),
+          agent: candidate.agent,
+          mode: "auto",
+        };
+      }),
+  );
+
+  const knownMessageChats = $derived<KnownMessageChat[]>(
+    sessionPool.map((candidate) => {
+      const name = candidate.sessionName?.trim() || candidate.project || candidate.agentLabel;
+      return {
+        sessionId: candidate.id,
+        name,
+        handle: chatMentionHandle(name),
+        seed: candidate.nativeSessionId || candidate.sessionName || candidate.id,
+      };
+    }),
+  );
+
+  function dismissFeatureTip(kind: ComposerFeatureTipKind) {
+    seenFeatureTips = markComposerTipSeen(kind);
+    if (floatingFeatureTip === kind) floatingFeatureTip = null;
+  }
+
+  function handleInlineChipsChange(chips: InlinePromptChip[]) {
+    mentionedChats = extractMentionedChats(chips);
+    selectedFileMentions = extractFilePaths(chips);
+  }
+
+  const chatMentionResults = $derived.by(() => {
+    if (!activeMention || activeMention.kind !== "chat" || noteMentionQuery(activeMention) !== null) return [];
+    const needle = activeMention.query.trim().toLowerCase();
+    return sessionPool
+      .filter((candidate) => candidate.id !== session.id)
+      .map((candidate) => {
+        const name = candidate.sessionName?.trim() || candidate.project || candidate.agentLabel;
+        const handle = chatMentionHandle(name);
+        const seed = candidate.nativeSessionId || candidate.sessionName || candidate.id;
+        const haystack = `${name} ${handle} ${candidate.project} ${candidate.agentLabel}`.toLowerCase();
+        const score = !needle
+          ? 2
+          : handle.toLowerCase().startsWith(needle) || name.toLowerCase().startsWith(needle)
+            ? 3
+            : haystack.includes(needle)
+              ? 1
+              : 0;
+        return { candidate, name, handle, seed, score };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((left, right) => right.score - left.score || right.candidate.updatedAt - left.candidate.updatedAt)
+      .slice(0, 12);
+  });
+
+  const directMentionTargets = $derived(mentionedChats.filter((chat) => chat.mode === "direct"));
+  const outgoingChatHandoffs = $derived(
+    chatHandoffs.filter((handoff) => handoff.sourceSessionId === session.id && handoff.status !== "dismissed"),
+  );
+
+  $effect(() => {
+    const currentId = session.id;
+    let disposed = false;
+    void listChatHandoffs(currentId)
+      .then((records) => {
+        if (!disposed && session.id === currentId) chatHandoffs = records;
+      })
+      .catch(() => undefined);
+    let stop: (() => void) | undefined;
+    void onChatHandoffsChanged((record) => {
+      if (disposed) return;
+      if (record.sourceSessionId !== currentId && record.targetSessionId !== currentId) return;
+      const existing = chatHandoffs.some((item) => item.id === record.id);
+      chatHandoffs = existing
+        ? chatHandoffs.map((item) => (item.id === record.id ? record : item))
+        : [...chatHandoffs, record];
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  });
+
+  $effect(() => {
+    if (!draggingSessionId && composerDropActive) {
+      composerDropActive = false;
+      onComposerDragOver?.(false);
+    }
+  });
   let paneElement = $state<HTMLElement | null>(null);
   let conversationElement = $state<HTMLDivElement | null>(null);
   let conversationContentElement = $state<HTMLDivElement | null>(null);
@@ -845,6 +976,11 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     sourceEntryId = null;
     actionNotice = "";
     forkingEntryId = null;
+    mentionedChats = [];
+    selectedFileMentions = [];
+    composerDropActive = false;
+    editingHandoffId = null;
+    editingHandoffDraft = "";
     void tick().then(() => {
       if (session.id === currentSessionId) pinToTail();
     });
@@ -1290,10 +1426,49 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   async function sendPrompt() {
     const value = prompt.trim();
     const attachments = promptAttachments;
-    if (attachments.length === 0 && /^[/$]/.test(value) && await runSlashCommand(value)) return;
+    const directTargets = mentionedChats.filter((chat) => chat.mode === "direct");
+    const mentionSnapshot = [...mentionedChats];
+    const fileMentionSnapshot = [...selectedFileMentions];
+    const commandPrefix = triggers.commands;
+    if (
+      attachments.length === 0
+      && directTargets.length === 0
+      && (value.startsWith(commandPrefix) || value.startsWith("$"))
+      && await runSlashCommand(value)
+    ) return;
     if ((!value && attachments.length === 0) || !canSend || sending || takingControl) return;
-    // `/todo …`, `/goal …`, `/planning …` or the composer's chip: the agent sets that up before working.
-    const requested = parsePromptIntent(value);
+
+    // Direct mode: send directly to the chosen @chat(s) with this chat's context without running a turn here.
+    if (directTargets.length > 0 && value) {
+      resetPromptHistory();
+      closeMention();
+      sending = true;
+      sendError = "";
+      try {
+        const cleanInstruction = normalizeFileTriggerForCli(value, triggers.files, fileMentionSnapshot);
+        for (const target of directTargets) {
+          await sendChatHandoff(session.id, target.sessionId, cleanInstruction, true);
+        }
+        prompt = "";
+        promptAttachments = [];
+        attachedNotes = [];
+        mentionedChats = [];
+        selectedFileMentions = [];
+        promptIntent = null;
+        actionNotice = directTargets.length === 1
+          ? tr(`Sent handoff to ${directTargets[0].name}`, `Handoff enviado para ${directTargets[0].name}`)
+          : tr(`Sent handoff to ${directTargets.length} chats`, `Handoff enviado para ${directTargets.length} chats`);
+        return true;
+      } catch (error) {
+        sendError = String(error).replace(/^Error:\s*/, "");
+        return false;
+      } finally {
+        sending = false;
+      }
+    }
+
+    // `/todo …`, `/goal …`, `/planning …` (or custom command trigger) or the composer's chip: the agent sets that up before working.
+    const requested = parsePromptIntent(value, commandPrefix);
     const intent = requested?.intent ?? promptIntent;
     const shown = requested ? requested.body : value;
     if (requested && !shown && attachments.length === 0) {
@@ -1301,7 +1476,11 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       prompt = "";
       return;
     }
-    const outgoingText = intent && shown ? promptWithIntent(shown, intent, session.agent) : shown;
+    const cliReadyShown = normalizeCommandForCli(
+      normalizeFileTriggerForCli(shown, triggers.files, fileMentionSnapshot),
+      commandPrefix,
+    );
+    const outgoingText = intent && cliReadyShown ? promptWithIntent(cliReadyShown, intent, session.agent) : cliReadyShown;
     resetPromptHistory();
     closeMention();
     if (!session.capabilities.canPrompt && session.capabilities.canTakeControl) {
@@ -1315,16 +1494,16 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     const delivery = promptIsRunning ? "queue" : "new_turn";
     const transitionFromFresh = freshChat;
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const sourceRect = composerElement?.querySelector("textarea")?.getBoundingClientRect() ?? null;
+    const sourceRect = promptInput?.getBoundingClientRect() ?? composerElement?.querySelector(".rich-prompt-editor")?.getBoundingClientRect() ?? null;
     sending = true;
     sendError = "";
     if (transitionFromFresh) composerTransition = reducedMotion ? "in" : "out";
     let outgoing: OutgoingPrompt | null = null;
     // The chat hides a `/compact` turn, so its bubble would never meet the prompt it waits for.
-    if (delivery === "new_turn" && !isCompactCommand(value)) {
+    if (delivery === "new_turn" && !isCompactCommand(cliReadyShown)) {
       outgoing = {
         id: ++outgoingSequence,
-        text: shown,
+        text: cliReadyShown,
         createdAt: Date.now(),
         knownPromptIds: entries.filter((entry) => entry.activity.kind === "prompt").map((entry) => entry.activity.id),
         flightComplete: false,
@@ -1364,15 +1543,33 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     }
     try {
       const notes = attachedNotes;
+      const activeMentions = mentionSnapshot.filter((chat) => chat.mode !== "direct");
       let transported = outgoingText;
       if (notes.length) {
         // The prompt limit is 16 KB; the notes take what the typed text leaves.
-        const prepared = await prepareAttachedNotes(notes.map((note) => note.id), 16 * 1024 - new TextEncoder().encode(outgoingText).length - 64);
-        transported = outgoingText + prepared.transport;
+        const prepared = await prepareAttachedNotes(notes.map((note) => note.id), 16 * 1024 - new TextEncoder().encode(transported).length - 64);
+        transported = transported + prepared.transport;
         if (prepared.skipped) actionNotice = tr(`${prepared.skipped} note(s) did not fit and were not sent`, `${prepared.skipped} nota(s) não couberam e não foram enviadas`);
+      }
+      if (activeMentions.length) {
+        const remainingBudget = 16 * 1024 - new TextEncoder().encode(transported).length - 64;
+        const preparedMentions = await prepareChatMentions(
+          session.id,
+          activeMentions.map((chat) => ({ sessionId: chat.sessionId, mode: chat.mode })),
+          remainingBudget,
+        );
+        transported = transported + preparedMentions.transport;
+        if (preparedMentions.skipped) {
+          actionNotice = tr(
+            `${preparedMentions.skipped} mentioned chat(s) did not fit in the context budget`,
+            `${preparedMentions.skipped} chat(s) mencionado(s) não couberam no limite de contexto`,
+          );
+        }
       }
       await submitPrompt(session.id, transported, attachments, delivery);
       attachedNotes = [];
+      mentionedChats = [];
+      selectedFileMentions = [];
       promptIntent = null;
       if (outgoing && session.source !== "web") updateOutgoingPrompt(outgoing.id, { accepted: true });
       else {
@@ -1816,7 +2013,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   $effect(() => {
     const sessionId = session.id;
     // A session on another computer offers no commands from here.
-    if (session.remote || slashCommandQuery(prompt) === null) return;
+    if (session.remote || slashCommandQuery(prompt, triggers.commands) === null) return;
     const retrying = agentCommandsFailedAt > 0 && Date.now() - agentCommandsFailedAt >= 3000;
     if (sessionId === agentCommandsSessionId && !retrying) return;
     agentCommandsSessionId = sessionId;
@@ -1860,21 +2057,21 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   }
 
   const filteredSlashCommands = $derived(
-    slashMenuDismissed ? [] : filterSlashCommands(availableSlashCommands(), slashCommandQuery(prompt)),
+    slashMenuDismissed ? [] : filterSlashCommands(availableSlashCommands(), slashCommandQuery(prompt, triggers.commands), triggers.commands),
   );
   const slashMenuVisible = $derived(
     !slashMenuDismissed
-    && slashCommandQuery(prompt) !== null
+    && slashCommandQuery(prompt, triggers.commands) !== null
     && (agentCommandsLoading || filteredSlashCommands.length > 0),
   );
 
   async function selectSlashCommand(command: SlashCommand) {
-    prompt = slashCommandText(command);
+    prompt = slashCommandText(command, triggers.commands);
     slashCommandIndex = 0;
     slashMenuDismissed = true;
     await tick();
     promptInput?.focus();
-    promptInput?.setSelectionRange(prompt.length, prompt.length);
+    promptInput?.setCaretOffset(prompt.length);
   }
 
   async function revealSelectedSlashCommand() {
@@ -1889,7 +2086,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   }
 
   async function runSlashCommand(value: string) {
-    const action = findSlashCommand(availableSlashCommands(), value)?.action;
+    const action = findSlashCommand(availableSlashCommands(), value, triggers.commands)?.action;
     if (!action) return false;
     if (codexCliOwnsSettings && ["model", "plan", "default"].includes(action)) {
       await requestSettingsTakeover();
@@ -2163,7 +2360,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     closeMention();
     slashMenuDismissed = true;
     await tick();
-    promptInput?.setSelectionRange(prompt.length, prompt.length);
+    promptInput?.setCaretOffset(prompt.length);
   }
 
   function closeMention() {
@@ -2191,37 +2388,156 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     }
   }
 
+  function mentionTokenEnd(text: string, caret: number): number {
+    const rest = text.slice(caret);
+    const trailing = /^[^\s]*/.exec(rest)?.[0] ?? "";
+    return caret + trailing.length;
+  }
+
   async function selectNote(note: SessionNote) {
     if (!activeMention || !promptInput) return;
-    const applied = removeMention(prompt, promptInput.selectionStart ?? prompt.length, activeMention);
-    prompt = applied.text;
+    const caret = promptInput.getCaretOffset();
+    const tokenEnd = mentionTokenEnd(prompt, caret);
+    promptInput.replaceRange(activeMention.start, tokenEnd, "");
     if (attachedNotes.length < 4) attachedNotes = [...attachedNotes, note];
     closeMention();
     await tick();
     promptInput?.focus();
-    promptInput?.setSelectionRange(applied.caret, applied.caret);
   }
 
-  /** Starts an `@note:` search at the caret, from the composer's menu. */
+  /** Starts a note search (`#note:` or configured file trigger) at the caret, from the composer's menu. */
   async function startNoteMention() {
     plusMenuOpen = false;
-    const caret = promptInput?.selectionStart ?? prompt.length;
+    const caret = promptInput?.getCaretOffset() ?? prompt.length;
     const spacer = caret > 0 && !/\s$/.test(prompt.slice(0, caret)) ? " " : "";
-    prompt = `${prompt.slice(0, caret)}${spacer}@note:${prompt.slice(caret)}`;
+    const token = `${triggers.files}note:`;
+    promptInput?.replaceRange(caret, caret, `${spacer}${token}`);
     await tick();
-    const next = caret + spacer.length + 6;
     promptInput?.focus();
-    promptInput?.setSelectionRange(next, next);
     void refreshMention();
   }
 
-  async function refreshMention() {
-    const mention = promptInput ? mentionAtCaret(prompt, promptInput.selectionStart ?? prompt.length) : null;
+  function insertInlineChatChip(target: HubSession, range?: { start: number; end: number }) {
+    if (target.id === session.id || !promptInput) return;
+    const name = target.sessionName?.trim() || target.project || target.agentLabel;
+    const handle = chatMentionHandle(name);
+    const seed = target.nativeSessionId || target.sessionName || target.id;
+    const chipData: Omit<InlineChatChip, "id"> = {
+      kind: "chat",
+      sessionId: target.id,
+      name,
+      seed,
+      handle,
+      agent: target.agent,
+      mode: "auto",
+    };
+    if (range) {
+      promptInput.insertChipAtRange(range.start, range.end, chipData);
+    } else {
+      promptInput.insertChipAtCaret(chipData);
+    }
+    if (!seenFeatureTips.has("chats")) {
+      floatingFeatureTip = "chats";
+    }
+  }
+
+  async function selectChatMention(entry: { candidate: HubSession; name: string; handle: string; seed: string }) {
+    if (!activeMention || !promptInput) return;
+    const caret = promptInput.getCaretOffset();
+    const tokenEnd = mentionTokenEnd(prompt, caret);
+    insertInlineChatChip(entry.candidate, { start: activeMention.start, end: tokenEnd });
+    closeMention();
+    await tick();
+    promptInput?.focus();
+  }
+
+  function draggedSessionIdFromEvent(event: DragEvent): string | null {
+    const id = draggingSessionId
+      ?? (event.dataTransfer?.types.includes("text/x-lume-session")
+        ? event.dataTransfer.getData("text/x-lume-session")
+        : null);
+    if (!id || id === session.id) return null;
+    return sessionPool.some((candidate) => candidate.id === id) ? id : null;
+  }
+
+  function handleComposerDragOver(event: DragEvent) {
+    const sourceId = draggedSessionIdFromEvent(event);
+    if (!sourceId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    if (!composerDropActive) {
+      composerDropActive = true;
+      onComposerDragOver?.(true);
+    }
+  }
+
+  function handleComposerDragLeave(event: DragEvent) {
+    if (!composerDropActive) return;
+    const next = event.relatedTarget;
+    if (next instanceof Node && composerElement?.contains(next)) return;
+    composerDropActive = false;
+    onComposerDragOver?.(false);
+  }
+
+  function handleComposerDrop(event: DragEvent) {
+    const sourceId = draggedSessionIdFromEvent(event);
+    if (!sourceId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const target = sessionPool.find((candidate) => candidate.id === sourceId);
+    if (target) insertInlineChatChip(target);
+    composerDropActive = false;
+    onComposerDragOver?.(false);
+    onDropSessionMention?.();
+  }
+
+  async function handleConfirmHandoff(handoff: ChatHandoffRecord, edited?: string) {
+    if (handoffActionBusy) return;
+    handoffActionBusy = handoff.id;
+    sendError = "";
+    try {
+      await confirmChatHandoff(handoff.id, edited);
+      if (editingHandoffId === handoff.id) {
+        editingHandoffId = null;
+        editingHandoffDraft = "";
+      }
+      actionNotice = tr(`Sent to ${handoff.targetName}`, `Enviado para ${handoff.targetName}`);
+    } catch (error) {
+      sendError = String(error).replace(/^Error:\s*/, "");
+    } finally {
+      handoffActionBusy = null;
+    }
+  }
+
+  async function handleDismissHandoff(handoff: ChatHandoffRecord) {
+    if (handoffActionBusy) return;
+    handoffActionBusy = handoff.id;
+    try {
+      await dismissChatHandoff(handoff.id);
+      if (editingHandoffId === handoff.id) {
+        editingHandoffId = null;
+        editingHandoffDraft = "";
+      }
+    } catch (error) {
+      sendError = String(error).replace(/^Error:\s*/, "");
+    } finally {
+      handoffActionBusy = null;
+    }
+  }
+
+  async function refreshMention(caretOverride?: number) {
+    const caret = caretOverride ?? promptInput?.getCaretOffset() ?? prompt.length;
+    const mention = promptInput ? mentionAtCaret(prompt, caret, triggers) : null;
     if (!mention) {
       if (activeMention) closeMention();
       return;
     }
-    if (activeMention?.start === mention.start && activeMention.query === mention.query) return;
+    if (
+      activeMention?.kind === mention.kind
+      && activeMention.start === mention.start
+      && activeMention.query === mention.query
+    ) return;
     activeMention = mention;
     const request = ++mentionRequest;
     const noteQuery = noteMentionQuery(mention);
@@ -2230,6 +2546,11 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       return;
     }
     noteResults = [];
+    if (mention.kind === "chat") {
+      mentionResults = [];
+      mentionIndex = 0;
+      return;
+    }
     try {
       const results = await searchSessionPaths(session.id, mention.query);
       if (request !== mentionRequest) return;
@@ -2242,14 +2563,25 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
 
   async function selectMention(result: PathMention) {
     if (!activeMention || !promptInput) return;
-    const applied = applyMention(prompt, promptInput.selectionStart ?? prompt.length, activeMention, result.path, result.isDirectory);
-    prompt = applied.text;
+    const caret = promptInput.getCaretOffset();
+    const tokenEnd = mentionTokenEnd(prompt, caret);
+    if (result.isDirectory) {
+      // A folder stays editable so the user can drill deeper into its contents, or press Space to pin it as a folder chip.
+      promptInput.replaceRange(activeMention.start, tokenEnd, `${activeMention.trigger}${result.path}`);
+      closeMention();
+      await tick();
+      promptInput?.focus();
+      void refreshMention();
+      return;
+    }
+    promptInput.insertChipAtRange(activeMention.start, tokenEnd, {
+      kind: "file",
+      path: result.path,
+      isDirectory: false,
+    });
     closeMention();
     await tick();
     promptInput?.focus();
-    promptInput?.setSelectionRange(applied.caret, applied.caret);
-    // A folder keeps the menu open on its contents, like the CLI.
-    if (result.isDirectory) void refreshMention();
   }
 
   async function revealSelectedMention() {
@@ -2259,43 +2591,71 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
 
   function handlePromptClick(event: MouseEvent) {
     const input = promptInput;
-    if (input && (event.ctrlKey || event.metaKey) && input.selectionStart === input.selectionEnd) {
-      const href = linkAtIndex(prompt, input.selectionStart);
-      if (href) {
-        event.preventDefault();
-        void openUrl(href).catch(() => window.open(href, "_blank", "noopener,noreferrer"));
-        return;
+    if (input && (event.ctrlKey || event.metaKey)) {
+      const sel = input.getSelectionOffsets();
+      if (sel.start === sel.end) {
+        const href = linkAtIndex(prompt, sel.start);
+        if (href) {
+          event.preventDefault();
+          void openUrl(href).catch(() => window.open(href, "_blank", "noopener,noreferrer"));
+          return;
+        }
       }
     }
     void refreshMention();
   }
 
-  /** In an `@` mention the left arrow goes up a folder, the way the right arrow's Enter went into one. */
+  /** In a `#` folder mention the left arrow goes up a folder, the way Enter went into one. */
   async function leaveMentionFolder() {
     const input = promptInput;
     if (!input || !activeMention) return false;
-    const up = parentMention(prompt, input.selectionStart ?? prompt.length, activeMention);
+    const caret = input.getCaretOffset();
+    const up = parentMention(prompt, caret, activeMention);
     if (!up) return false;
-    prompt = up.text;
+    const prefixLen = activeMention.trigger.length;
+    const tokenEnd = activeMention.start + prefixLen + activeMention.query.length;
+    const parentPath = up.text.slice(activeMention.start + prefixLen, up.caret);
+    input.replaceRange(activeMention.start + prefixLen, tokenEnd, parentPath);
     closeMention();
     await tick();
     input.focus();
-    input.setSelectionRange(up.caret, up.caret);
     void refreshMention();
     return true;
   }
 
   function handleComposerKeydown(event: KeyboardEvent) {
+    const sel = promptInput?.getSelectionOffsets() ?? { start: prompt.length, end: prompt.length };
+    const collapsed = sel.start === sel.end;
+
     if (
       activeMention && event.key === "ArrowLeft"
       && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && !event.isComposing
-      && promptInput?.selectionStart === promptInput?.selectionEnd
-      && parentMention(prompt, promptInput?.selectionStart ?? prompt.length, activeMention)
+      && collapsed
+      && parentMention(prompt, sel.start, activeMention)
     ) {
       event.preventDefault();
       void leaveMentionFolder();
       return;
     }
+
+    // Pressing Space right after `#folder/` turns the folder reference into a highlighted inline folder chip.
+    if (
+      activeMention && activeMention.kind === "file"
+      && activeMention.query.endsWith("/") && activeMention.query.length > 1
+      && event.key === " " && !event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing
+      && collapsed && promptInput
+    ) {
+      event.preventDefault();
+      const tokenEnd = mentionTokenEnd(prompt, sel.start);
+      promptInput.insertChipAtRange(activeMention.start, tokenEnd, {
+        kind: "file",
+        path: activeMention.query,
+        isDirectory: true,
+      });
+      closeMention();
+      return;
+    }
+
     if (activeMention && noteResults.length) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
@@ -2311,6 +2671,26 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
         void selectNote(noteResults[Math.min(mentionIndex, noteResults.length - 1)]);
+        return;
+      }
+    }
+    if (activeMention && chatMentionResults.length) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const direction = event.key === "ArrowDown" ? 1 : -1;
+        mentionIndex = (mentionIndex + direction + chatMentionResults.length) % chatMentionResults.length;
+        void revealSelectedMention();
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeMention();
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        void selectChatMention(chatMentionResults[Math.min(mentionIndex, chatMentionResults.length - 1)]);
         return;
       }
     }
@@ -2357,10 +2737,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     }
     if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && !event.isComposing) {
       const direction = event.key === "ArrowUp" ? 1 : -1;
-      const target = event.currentTarget as HTMLTextAreaElement;
-      const collapsed = target.selectionStart === target.selectionEnd;
       const browsing = promptHistory.index >= 0;
-      if (collapsed && (direction === 1 || browsing) && caretOnEdgeLine(prompt, target.selectionStart, direction)) {
+      if (collapsed && (direction === 1 || browsing) && caretOnEdgeLine(prompt, sel.start, direction)) {
         event.preventDefault();
         void browsePromptHistory(direction);
         return;
@@ -2371,11 +2749,11 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     void sendPrompt();
   }
 
-  function handlePromptInput() {
+  function handlePromptInput(_text?: string, caret?: number) {
     slashCommandIndex = 0;
     slashMenuDismissed = false;
     if (promptHistory.index >= 0) promptHistory = { ...promptHistory, index: -1, draft: "" };
-    void refreshMention();
+    void refreshMention(caret);
   }
 
   async function previewLocalImage(path: string) {
@@ -2891,7 +3269,17 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
         <button type="button" title={tr("Close", "Fechar")} aria-label={tr("Close", "Fechar")} onclick={closeGitHubReference}><LumeIcon name="close" size={13} /></button>
       </header>
       {#if ghRefLoading && !ghRef}
-        <p class="github-ref-note" role="status">{tr("Reading from GitHub…", "Lendo do GitHub…")}</p>
+        <div class="github-ref-skel" role="status" aria-busy="true" aria-label={tr("Reading from GitHub…", "Lendo do GitHub…")}>
+          <span class="lume-skel" style="width: 78%; height: 14px;"></span>
+          <div class="github-ref-skel-row">
+            <span class="lume-skel lume-skel-pill" style="width: 58px; height: 18px;"></span>
+            <span class="lume-skel" style="width: 72px; height: 11px;"></span>
+            <span class="lume-skel" style="width: 96px; height: 11px;"></span>
+          </div>
+          <span class="lume-skel" style="width: 96%; height: 10px;"></span>
+          <span class="lume-skel" style="width: 88%; height: 10px;"></span>
+          <span class="lume-skel" style="width: 62%; height: 10px;"></span>
+        </div>
       {:else if ghRef && ghRef.state === "connected"}
         <div class="github-ref-body">
           <h4>{ghRef.title}</h4>
@@ -2942,6 +3330,19 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
         {historyLoading ? tr("Loading earlier messages…", "Carregando mensagens anteriores…") : tr("Load earlier messages", "Carregar mensagens anteriores")}
       </button>
     {/if}
+    {#if historyLoading}
+      <div class="chat-history-skel" aria-busy="true" aria-label={tr("Loading earlier messages…", "Carregando mensagens anteriores…")} transition:slide={{ duration: motionDuration(180), easing: cubicOut }}>
+        <div class="chat-skel-user">
+          <span class="lume-skel" style="width: 180px; height: 11px;"></span>
+          <span class="lume-skel" style="width: 112px; height: 10px;"></span>
+        </div>
+        <div class="chat-skel-agent">
+          <span class="lume-skel" style="width: 84%; height: 11px;"></span>
+          <span class="lume-skel" style="width: 92%; height: 11px;"></span>
+          <span class="lume-skel" style="width: 58%; height: 11px;"></span>
+        </div>
+      </div>
+    {/if}
     {#each displayedFeed as feedItem (feedItem.id)}
       {#if feedItem.kind === "trace"}
         <div
@@ -2979,7 +3380,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
               {/if}
               <section class="message user-message" class:with-tab={entry.sentDuringTurn || item.title === REMOTE_PROMPT_TITLE}>
                 {#if item.detail && isQuestionAnswerId(item.id)}<QuestionAnswerCard text={item.detail} {language} />
-                {:else if item.detail}<CollapsibleUserMessage text={item.detail} {language} />{/if}
+                {:else if item.detail}<CollapsibleUserMessage text={item.detail} {language} {onOpenSession} composerTriggers={triggers} knownChats={knownMessageChats} />{/if}
                 {#if item.attachments?.length}
                   <div class="attachments">
                     {#each item.attachments as attachment}
@@ -3002,13 +3403,14 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
             </div>
           </div>
         {:else if item.kind === "message" && item.detail}
+          {@const cleanDetail = stripLumeHandoffTags(item.detail, item.status === "running")}
           <div class="conversation-row agent-row">
             <span class="time-gutter"><time>{time(item.createdAt)}</time></span>
             <div class="conversation-entry">
               <section class="message agent-message">
-                <div class="markdown-content"><StreamedMessage text={item.detail} animate={streamMessages && feedItem.id === newestMessageEntryId && (item.createdAt > paneOpenedAt || item.status === "running") && (item.status === "running" || !writtenTexts.has(writtenKey(item.detail)))} live={item.status === "running"} startFromBeginning={item.createdAt > paneOpenedAt} onstreaming={(active) => messageWriting(feedItem.id, active, item.detail)} render={(value) => renderMarkdown(entry.id, value)} /></div>
+                <div class="markdown-content"><StreamedMessage text={cleanDetail} animate={streamMessages && feedItem.id === newestMessageEntryId && (item.createdAt > paneOpenedAt || item.status === "running") && (item.status === "running" || !writtenTexts.has(writtenKey(cleanDetail)))} live={item.status === "running"} startFromBeginning={item.createdAt > paneOpenedAt} onstreaming={(active) => messageWriting(feedItem.id, active, cleanDetail)} render={(value) => renderMarkdown(entry.id, value)} /></div>
                 <ResponseAttachments
-                  text={item.detail}
+                  text={cleanDetail}
                   attachments={item.attachments ?? []}
                   workingDirectory={session.workingDirectory}
                   sessionId={session.id}
@@ -3020,7 +3422,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
                     <!-- An unknown duration says nothing useful, so it is left out. -->
                     {#if entry.durationMs !== undefined}<span class="response-duration">{`${tr("Worked for", "Trabalhou por")} ${formatAgentDuration(entry.durationMs)}`}</span>{/if}
                     <div class="final-actions" aria-label={tr("Response actions", "Ações da resposta")}>
-                      <button type="button" title={tr("Copy response", "Copiar resposta")} aria-label={tr("Copy response", "Copiar resposta")} onclick={() => void copyResponse(item.detail ?? "")}><LumeIcon name="copy" size={14} /></button>
+                      <button type="button" title={tr("Copy response", "Copiar resposta")} aria-label={tr("Copy response", "Copiar resposta")} onclick={() => void copyResponse(cleanDetail)}><LumeIcon name="copy" size={14} /></button>
                       {#if session.nativeSessionId}
                         <button type="button" title={tr("Save to note", "Salvar em nota")} aria-label={tr("Save response to note", "Salvar resposta em nota")} onclick={() => void saveToNote(item, promptForEntry(entry))}><LumeIcon name="bookmark" size={14} /></button>
                       {/if}
@@ -3096,11 +3498,85 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
         </div>
       {/if}
     {/each}
+    {#each outgoingChatHandoffs as handoff (handoff.id)}
+      <div class="conversation-row agent-row chat-handoff-row">
+        <span class="time-gutter"><time>{time(handoff.updatedAt)}</time></span>
+        <div class="conversation-entry">
+          <section class="chat-handoff-card status-{handoff.status}" aria-label={tr(`Handoff to ${handoff.targetName}`, `Handoff para ${handoff.targetName}`)}>
+            <header>
+              <ThreadAvatar seed={handoff.targetSeed} label={handoff.targetName} size={20} />
+              <strong>
+                {#if handoff.status === "sent"}
+                  {handoff.direct
+                    ? tr(`Sent to ${handoff.targetName}`, `Enviado para ${handoff.targetName}`)
+                    : tr(`Delegated to ${handoff.targetName}`, `Delegado para ${handoff.targetName}`)}
+                {:else if handoff.status === "pending_confirmation"}
+                  {tr(`Confirm handoff to ${handoff.targetName}`, `Confirmar envio para ${handoff.targetName}`)}
+                {:else}
+                  {tr(`Could not send to ${handoff.targetName}`, `Falha ao enviar para ${handoff.targetName}`)}
+                {/if}
+              </strong>
+              <span class="handoff-status-pill">
+                {handoff.status === "sent"
+                  ? tr("Sent", "Enviado")
+                  : handoff.status === "pending_confirmation"
+                    ? tr("Review", "Revisar")
+                    : tr("Failed", "Falhou")}
+              </span>
+            </header>
+            {#if editingHandoffId === handoff.id}
+              <textarea
+                class="handoff-edit-input"
+                bind:value={editingHandoffDraft}
+                rows="3"
+                aria-label={tr("Handoff instruction", "Instrução do handoff")}
+              ></textarea>
+            {:else}
+              <p class="handoff-instruction">{handoff.instruction}</p>
+            {/if}
+            {#if handoff.error}
+              <p class="handoff-error" role="alert">{handoff.error}</p>
+            {/if}
+            <footer>
+              {#if handoff.status === "pending_confirmation" || handoff.status === "failed"}
+                <button
+                  class="primary"
+                  type="button"
+                  disabled={handoffActionBusy === handoff.id}
+                  onclick={() => void handleConfirmHandoff(handoff, editingHandoffId === handoff.id ? editingHandoffDraft : undefined)}
+                >
+                  <LumeIcon name="send" size={12} />
+                  {handoff.status === "failed" ? tr("Retry", "Tentar de novo") : tr("Send now", "Enviar agora")}
+                </button>
+                {#if editingHandoffId === handoff.id}
+                  <button type="button" onclick={() => { editingHandoffId = null; editingHandoffDraft = ""; }}>{tr("Cancel", "Cancelar")}</button>
+                {:else}
+                  <button type="button" onclick={() => { editingHandoffId = handoff.id; editingHandoffDraft = handoff.instruction; }}>{tr("Edit", "Editar")}</button>
+                {/if}
+                <button type="button" disabled={handoffActionBusy === handoff.id} onclick={() => void handleDismissHandoff(handoff)}>{tr("Dismiss", "Descartar")}</button>
+              {/if}
+              {#if onOpenSession}
+                <button type="button" onclick={() => onOpenSession(handoff.targetSessionId)}>
+                  <LumeIcon name="external" size={12} />
+                  {tr(`Open ${handoff.targetName}`, `Abrir ${handoff.targetName}`)}
+                </button>
+              {/if}
+              {#if onSaveHandoffWorkflow}
+                <button type="button" onclick={() => void onSaveHandoffWorkflow(handoff.sourceSessionId, handoff.targetSessionId)}>
+                  <LumeIcon name="branch" size={12} />
+                  {tr("Save as workflow", "Salvar como workflow")}
+                </button>
+              {/if}
+            </footer>
+          </section>
+        </div>
+      </div>
+    {/each}
     {#each outgoingPrompts as outgoing (outgoing.id)}
       {#if !outgoingMatches.has(outgoing.id) || !outgoing.flightComplete}
         <div class:in-flight={!outgoing.flightComplete} class:delivery-pending={session.source === "web" && !outgoingMatches.has(outgoing.id)} class="conversation-row user-row outgoing-row" data-outgoing-id={outgoing.id} aria-label={session.source === "web" && !outgoingMatches.has(outgoing.id) ? tr("Waiting for browser confirmation", "Aguardando confirmação do navegador") : undefined} aria-hidden={!outgoing.flightComplete}>
           <span class="time-gutter"><time>{time(outgoing.createdAt)}</time></span>
-          <div class="conversation-entry"><section class="message user-message"><CollapsibleUserMessage text={outgoing.text} {language} /></section></div>
+          <div class="conversation-entry"><section class="message user-message"><CollapsibleUserMessage text={outgoing.text} {language} composerTriggers={triggers} knownChats={knownMessageChats} /></section></div>
         </div>
       {/if}
     {/each}
@@ -3127,8 +3603,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   </div>
 
   {#if sourceEntry}
-    <button class="sources-scrim" type="button" aria-label={tr("Close sources", "Fechar fontes")} onclick={() => (sourceEntryId = null)}></button>
-    <aside class="sources-sidebar" aria-label={tr("Sources for this response", "Fontes desta resposta")}>
+    <button class="sources-scrim" type="button" aria-label={tr("Close sources", "Fechar fontes")} onclick={() => (sourceEntryId = null)} transition:fade={{ duration: motionDuration(150) }}></button>
+    <aside class="sources-sidebar" aria-label={tr("Sources for this response", "Fontes desta resposta")} in:fly={{ x: 24, duration: motionDuration(230), easing: cubicOut }} out:fly={{ x: 18, duration: motionDuration(150), easing: cubicOut }}>
       <header>
         <span><strong>{tr("Sources", "Fontes")}</strong><small>{tr("Used in this prompt", "Usadas neste prompt")}</small></span>
         <button type="button" title={tr("Close sources", "Fechar fontes")} aria-label={tr("Close sources", "Fechar fontes")} onclick={() => (sourceEntryId = null)}><LumeIcon name="close" size={15} /></button>
@@ -3154,8 +3630,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   {/if}
 
   {#if promptIndexOpen}
-    <button class="sources-scrim" type="button" aria-label={tr("Close prompt list", "Fechar lista de prompts")} onclick={() => (promptIndexOpen = false)}></button>
-    <aside id={`workspace-prompt-index-${session.id}`} class="sources-sidebar prompt-sidebar" aria-label={tr("Conversation prompts", "Prompts da conversa")}>
+    <button class="sources-scrim" type="button" aria-label={tr("Close prompt list", "Fechar lista de prompts")} onclick={() => (promptIndexOpen = false)} transition:fade={{ duration: motionDuration(150) }}></button>
+    <aside id={`workspace-prompt-index-${session.id}`} class="sources-sidebar prompt-sidebar" aria-label={tr("Conversation prompts", "Prompts da conversa")} in:fly={{ x: 24, duration: motionDuration(230), easing: cubicOut }} out:fly={{ x: 18, duration: motionDuration(150), easing: cubicOut }}>
       <header>
         <span><strong>{tr("Prompts", "Prompts")}</strong><small>{tr("Jump to a message", "Ir para uma mensagem")}</small></span>
         <button type="button" title={tr("Close prompt list", "Fechar lista de prompts")} aria-label={tr("Close prompt list", "Fechar lista de prompts")} onclick={() => (promptIndexOpen = false)}><LumeIcon name="close" size={15} /></button>
@@ -3190,12 +3666,18 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           {/if}
         {/each}
         {#if promptIndexError}<p class="prompt-index-error" role="alert">{promptIndexError}</p>{/if}
-        {#if promptIndexLoading || promptSearchLoading || jumpingToPromptId}
-          <p class="prompt-index-loading" role="status">{jumpingToPromptId
-            ? tr("Finding prompt in history…", "Buscando prompt no histórico…")
-            : normalizedPromptSearch
-              ? tr("Searching prompts…", "Pesquisando prompts…")
-              : tr("Loading prompts…", "Carregando prompts…")}</p>
+        {#if jumpingToPromptId}
+          <p class="prompt-index-loading" role="status">{tr("Finding prompt in history…", "Buscando prompt no histórico…")}</p>
+        {:else if promptIndexLoading || promptSearchLoading}
+          <div class="prompt-index-skel" role="status" aria-busy="true" aria-label={normalizedPromptSearch ? tr("Searching prompts…", "Pesquisando prompts…") : tr("Loading prompts…", "Carregando prompts…")}>
+            {#each [0, 1, 2, 3] as index (index)}
+              <div class="prompt-index-skel-row" style={`--skel-delay: ${index * 55}ms`}>
+                <span class="lume-skel" style="width: 58px; height: 9px;"></span>
+                <span class="lume-skel" style={`width: ${86 - index * 7}%; height: 11px;`}></span>
+                <span class="lume-skel" style={`width: ${54 + (index % 2) * 18}%; height: 10px;`}></span>
+              </div>
+            {/each}
+          </div>
         {:else if normalizedPromptSearch ? promptSearchHasMore : promptIndexHasMore}
           <button class="prompt-index-more" type="button" onclick={() => void (normalizedPromptSearch ? loadPromptSearch() : loadOlderPromptIndex())}>{normalizedPromptSearch
             ? tr("More results", "Mais resultados")
@@ -3274,7 +3756,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       <SessionEnvironmentMenu sessionId={session.id} {language} shells={sessionShells(session)} />
     </div>
   {/if}
-  <form bind:this={composerElement} data-tour="composer" bind:clientHeight={composerHeight} class:fresh={composerInIntroPosition} class:controls-open={controlsOpen} class:crossfade-out={composerTransition === "out"} class:crossfade-in={composerTransition === "in"} class:unavailable={!canCompose} class="composer" onpaste={(event) => void pasteAttachments(event)} onsubmit={(event) => { event.preventDefault(); void sendPrompt(); }}>
+  <form bind:this={composerElement} data-tour="composer" bind:clientHeight={composerHeight} class:fresh={composerInIntroPosition} class:controls-open={controlsOpen} class:crossfade-out={composerTransition === "out"} class:crossfade-in={composerTransition === "in"} class:unavailable={!canCompose} class:drop-active={composerDropActive} class="composer" ondragover={handleComposerDragOver} ondragleave={handleComposerDragLeave} ondrop={handleComposerDrop} onpaste={(event) => void pasteAttachments(event)} onsubmit={(event) => { event.preventDefault(); void sendPrompt(); }}>
     {#if composerInIntroPosition}
       <div class="composer-welcome"><LumeMascot status="idle" awake size={45} /><strong>{tr("Hello. What shall we work on?", "Olá. No que vamos trabalhar?")}</strong></div>
     {/if}
@@ -3290,6 +3772,22 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
             {session.agent === "claude_code" && canSteer ? tr("Interrupt and send", "Interromper e enviar") : tr("Send now", "Enviar agora")}
           </button>
         {/if}
+      </div>
+    {/if}
+    {#if composerDropActive}
+      <div class="composer-drop-hint" role="status">
+        <LumeIcon name="plus" size={13} />
+        <span>{tr(`Drop here to mention with ${triggers.chats}`, `Solte aqui para mencionar com ${triggers.chats}`)}</span>
+      </div>
+    {/if}
+    {#if floatingFeatureTip && !seenFeatureTips.has(floatingFeatureTip) && !(floatingFeatureTip === "chats" && activeMention?.kind === "chat") && !(floatingFeatureTip === "files" && activeMention?.kind === "file" && mentionResults.length) && !(floatingFeatureTip === "commands" && slashMenuVisible)}
+      <div class="composer-feature-tip-dock">
+        <ComposerFeatureTip
+          kind={floatingFeatureTip}
+          {triggers}
+          {language}
+          onDismiss={() => dismissFeatureTip(floatingFeatureTip!)}
+        />
       </div>
     {/if}
     {#if attachedNotes.length}
@@ -3318,7 +3816,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       </div>
     {/if}
     {#if pendingPermission}
-      <section class="agent-permission risk-{pendingPermission.risk}" role="group" aria-busy={permissionBusy} aria-label={tr("Permission request", "Pedido de permissão")}>
+      <section class="agent-permission risk-{pendingPermission.risk}" role="group" aria-busy={permissionBusy} aria-label={tr("Permission request", "Pedido de permissão")} in:fly={{ y: 8, duration: motionDuration(200), easing: cubicOut }} out:fade={{ duration: motionDuration(130) }}>
         <header>
           <LumeIcon name="warning" size={14} />
           <strong>{pendingPermission.kind === PLAN_PERMISSION_KIND ? tr("Approve this plan?", "Aprovar o plano?") : displayText(language, pendingPermission.summary)}</strong>
@@ -3335,7 +3833,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       </section>
     {/if}
     {#if pendingQuestion}
-      <section class="agent-question" aria-label={tr("Agent question", "Pergunta do agente")}>
+      <section class="agent-question" aria-label={tr("Agent question", "Pergunta do agente")} in:fly={{ y: 8, duration: motionDuration(200), easing: cubicOut }} out:fade={{ duration: motionDuration(130) }}>
         {#each pendingQuestion.questions as question (question.id)}
           <div class="agent-question-item">
             {#if question.header}<small>{displayText(language, question.header)}</small>{/if}
@@ -3402,7 +3900,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
               {/if}
               <button type="button" role="menuitem" disabled={sending || takingControl || attachedNotes.length >= 4} onclick={() => void startNoteMention()}>
                 <LumeIcon name="note" size={15} />
-                <span><strong>{tr("Attach note", "Anexar nota")}</strong><small>@note:</small></span>
+                <span><strong>{tr("Attach note", "Anexar nota")}</strong><small>{triggers.files}note:</small></span>
               </button>
               {#each promptIntents as option (option)}
                 <button type="button" role="menuitemcheckbox" aria-checked={promptIntent === option} class="auto-compact" disabled={!canCompose || sending}
@@ -3451,7 +3949,20 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
               <button type="button" title={tr("Close", "Fechar")} aria-label={tr("Close", "Fechar")} onclick={() => (mcpOpen = false)}><LumeIcon name="close" size={13} /></button>
             </span>
           </div>
-          {#if !mcpServers.length && !mcpLoading}
+          {#if mcpLoading && !mcpServers.length}
+            <div class="mcp-skel-list" aria-busy="true" aria-label={tr("Checking connections…", "Verificando conexões…")}>
+              {#each [0, 1, 2] as index (index)}
+                <div class="mcp-skel-row" style={`--skel-delay: ${index * 60}ms`}>
+                  <span class="lume-skel lume-skel-circle" style="width: 8px; height: 8px;"></span>
+                  <span class="mcp-skel-main">
+                    <span class="lume-skel" style={`width: ${46 + index * 14}%; height: 10px;`}></span>
+                    <span class="lume-skel" style={`width: ${68 - index * 9}%; height: 9px;`}></span>
+                  </span>
+                  <span class="lume-skel lume-skel-pill" style="width: 58px; height: 16px;"></span>
+                </div>
+              {/each}
+            </div>
+          {:else if !mcpServers.length}
             <p class="slash-command-loading">{tr("No MCP servers are configured for this agent.", "Nenhum servidor MCP está configurado para este agente.")}</p>
           {/if}
           {#each sortedMcpServers as item (`${item.scope}:${item.name}`)}
@@ -3476,7 +3987,10 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           {/each}
         </section>
       {:else if slashMenuVisible}
-        <div bind:this={slashCommandMenu} class="slash-command-menu" aria-label={tr("Slash commands", "Comandos com barra")} transition:slide={{ duration: 140, easing: cubicOut }}>
+        <div bind:this={slashCommandMenu} class="slash-command-menu" class:has-tip={!seenFeatureTips.has("commands")} aria-label={tr("Slash commands", "Comandos com barra")} transition:slide={{ duration: 140, easing: cubicOut }}>
+          {#if !seenFeatureTips.has("commands")}
+            <ComposerFeatureTip kind="commands" {triggers} {language} embedded onDismiss={() => dismissFeatureTip("commands")} />
+          {/if}
           <div class="slash-command-heading">
             <strong>{tr("Commands", "Comandos")}</strong>
             <small><kbd>↑↓</kbd> {tr("navigate", "navegar")} · <kbd>Enter</kbd> {tr("select", "selecionar")}</small>
@@ -3492,7 +4006,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
               onmouseenter={() => (slashCommandIndex = index)}
               onclick={() => void selectSlashCommand(command)}
             >
-              <code>{command.prefix}{command.name}</code>
+              <code>{displayCommandPrefix(command, triggers.commands)}{command.name}</code>
               <span>{command.description}<small>{command.source === "agent" ? session.agentLabel : "Lume"}{command.argumentHint ? ` · ${command.argumentHint}` : ""}</small></span>
             </button>
           {/each}
@@ -3512,8 +4026,40 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           {/each}
         </div>
       {/if}
+      {#if activeMention && activeMention.kind === "chat" && noteMentionQuery(activeMention) === null}
+        <div bind:this={mentionMenu} class="slash-command-menu mention-menu chat-mention-menu" class:has-tip={!seenFeatureTips.has("chats")} aria-label={tr("Mention a chat", "Mencionar um chat")} transition:slide={{ duration: 140, easing: cubicOut }}>
+          {#if !seenFeatureTips.has("chats")}
+            <ComposerFeatureTip kind="chats" {triggers} {language} embedded onDismiss={() => dismissFeatureTip("chats")} />
+          {/if}
+          <div class="slash-command-heading">
+            <strong>{tr("Chats", "Chats")}</strong>
+            <small><kbd>↑↓</kbd> {tr("navigate", "navegar")} · <kbd>Enter</kbd> {tr("mention", "marcar")}</small>
+          </div>
+          {#each chatMentionResults as entry, index (entry.candidate.id)}
+            <button
+              class:active={mentionIndex === index}
+              data-mention-index={index}
+              type="button"
+              onmouseenter={() => (mentionIndex = index)}
+              onclick={() => void selectChatMention(entry)}
+            >
+              <ThreadAvatar seed={entry.seed} label={entry.name} size={20} />
+              <span>
+                <strong>{entry.name}</strong>
+                <small>{entry.candidate.agentLabel}{entry.candidate.project && entry.candidate.project !== entry.name ? ` · ${entry.candidate.project}` : ""}</small>
+              </span>
+              <i class="chat-mention-status status-{entry.candidate.status}" aria-hidden="true"></i>
+            </button>
+          {:else}
+            <p class="slash-command-loading">{tr("No other open chats match this search.", "Nenhum outro chat aberto corresponde à busca.")}</p>
+          {/each}
+        </div>
+      {/if}
       {#if activeMention && mentionResults.length}
-        <div bind:this={mentionMenu} class="slash-command-menu mention-menu" aria-label={tr("Files and folders", "Arquivos e pastas")} transition:slide={{ duration: 140, easing: cubicOut }}>
+        <div bind:this={mentionMenu} class="slash-command-menu mention-menu" class:has-tip={!seenFeatureTips.has("files")} aria-label={tr("Files and folders", "Arquivos e pastas")} transition:slide={{ duration: 140, easing: cubicOut }}>
+          {#if !seenFeatureTips.has("files")}
+            <ComposerFeatureTip kind="files" {triggers} {language} embedded onDismiss={() => dismissFeatureTip("files")} />
+          {/if}
           <div class="slash-command-heading">
             <strong>{tr("Files and folders", "Arquivos e pastas")}</strong>
             <small><kbd>↑↓</kbd> {tr("navigate", "navegar")} · <kbd>Enter</kbd> {tr("select", "selecionar")}</small>
@@ -3536,23 +4082,22 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
         <span class="history-indicator" aria-live="polite">{tr("History", "Histórico")} {promptHistory.index + 1}/{promptHistory.entries.length}{promptHistoryHasMore ? "+" : ""}</span>
       {/if}
       <div class="composer-text">
-        {#if promptHasLinks}
-          <div class="prompt-mirror" bind:this={promptMirror} aria-hidden="true"><div style:transform={`translateY(${-promptScrollTop}px)`}>{#each promptSegments as segment}{#if segment.href}<span class="prompt-link">{segment.text}</span>{:else}{segment.text}{/if}{/each}{"\n"}</div></div>
-        {/if}
-        <textarea
+        <RichPromptEditor
           bind:this={promptInput}
           bind:value={prompt}
-          oninput={handlePromptInput}
-          onclick={handlePromptClick}
-          onscroll={() => (promptScrollTop = promptInput?.scrollTop ?? 0)}
-          onkeyup={(event) => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) void refreshMention(); }}
-          rows="1"
+          {triggers}
+          {language}
           placeholder={composerPlaceholder()}
           title={promptHasLinks ? tr("Ctrl+click a link to open it", "Ctrl+clique em um link para abri-lo") : undefined}
           disabled={!canCompose || sending || takingControl}
-          aria-label={composerPlaceholder()}
-          onkeydown={handleComposerKeydown}
-        ></textarea>
+          ariaLabel={composerPlaceholder()}
+          knownChats={knownInlineChats}
+          onInput={handlePromptInput}
+          onChipsChange={handleInlineChipsChange}
+          onClick={handlePromptClick}
+          onKeydown={handleComposerKeydown}
+          onCaretChange={(caret) => void refreshMention(caret)}
+        />
       </div>
       {#if promptIsRunning && canQueue}<span class="queue-label">{tr("Next", "Próximo")}</span>{/if}
       {#if contextTokens}
@@ -3566,7 +4111,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           {#if interrupting}<i class="send-spinner"></i>{:else}<LumeIcon name="stop" size={15} />{/if}
         </button>
       {:else}
-        <button class:launching={planeLaunching} class="send-button" type="submit" disabled={!prompt.trim() || !canSend || sending || takingControl} aria-label={promptIsRunning ? tr("Add to queue", "Adicionar à fila") : tr("Send prompt", "Enviar prompt")}>
+        <button class:launching={planeLaunching} class="send-button" type="submit" disabled={!prompt.trim() || !canSend || sending || takingControl} aria-label={directMentionTargets.length ? tr(`Send to ${directMentionTargets.map((chat) => chat.name).join(", ")}`, `Enviar para ${directMentionTargets.map((chat) => chat.name).join(", ")}`) : promptIsRunning ? tr("Add to queue", "Adicionar à fila") : tr("Send prompt", "Enviar prompt")} title={directMentionTargets.length ? tr(`Send directly to ${directMentionTargets.map((chat) => chat.name).join(", ")}`, `Enviar diretamente para ${directMentionTargets.map((chat) => chat.name).join(", ")}`) : undefined}>
           {#if planeLaunching}
             {#key planeLaunchId}<span class="plane-launch"><SendPlaneIcon size={16} /></span>{/key}
           {:else if sending || takingControl}
@@ -3592,11 +4137,22 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
             <LumeIcon name="chevron-down" size={12} />
           </button>
           {#if controlsOpen}
-            <section class="agent-controls-popover" aria-label={tr("Model and effort", "Modelo e esforço")}>
+            <section class="agent-controls-popover" aria-label={tr("Model and effort", "Modelo e esforço")} in:fly={{ y: 7, duration: motionDuration(190), easing: cubicOut }} out:fade={{ duration: motionDuration(120) }}>
               {#if session.controlOrigin !== "lume"}
                 <p class="controls-note">{tr("Take control of this session to change its model.", "Assuma o controle desta sessão para mudar o modelo.")}</p>
               {:else if controlsLoading}
-                <div class="controls-loading"><i></i>{tr("Loading settings…", "Carregando ajustes…")}</div>
+                <div class="controls-skel" role="status" aria-busy="true" aria-label={tr("Loading settings…", "Carregando ajustes…")}>
+                  <div class="controls-skel-top">
+                    <span class="lume-skel" style="width: 30px; height: 30px; border-radius: 9px;"></span>
+                    <span class="lume-skel" style="flex: 1; height: 30px; border-radius: 9px;"></span>
+                    <span class="lume-skel" style="width: 30px; height: 30px; border-radius: 9px;"></span>
+                  </div>
+                  <div class="controls-skel-effort">
+                    <span class="lume-skel" style="width: 44%; height: 10px;"></span>
+                    <span class="lume-skel lume-skel-pill" style="width: 56px; height: 18px;"></span>
+                  </div>
+                  <span class="lume-skel lume-skel-pill" style="width: 100%; height: 14px;"></span>
+                </div>
               {:else}
                 {#snippet modelResetButton()}
                   <button class="controls-icon-button model-reset" type="button" disabled={!controlsChanged || modelControlsDisabled}
@@ -3733,7 +4289,9 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   :global(::highlight(lume-find-current)) { color: #1b1403; background: #f0b73c; }
   :global(a.github-ref) { padding: 0 5px 0 4px; border-radius: 6px; color: var(--workspace-accent); background: color-mix(in srgb, var(--workspace-accent) 9%, transparent); text-decoration: none; font-weight: 650; white-space: nowrap; }
   :global(a.github-ref:hover) { background: color-mix(in srgb, var(--workspace-accent) 17%, transparent); }
-  .github-ref-panel { position: absolute; z-index: 15; top: 62px; right: 18px; width: min(390px, calc(100% - 36px)); max-height: min(70%, 520px); display: flex; flex-direction: column; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 16px 44px rgba(8, 18, 13, .24); overflow: hidden; }
+  .github-ref-panel { position: absolute; z-index: 15; top: 62px; right: 18px; width: min(390px, calc(100% - 36px)); max-height: min(70%, 520px); display: flex; flex-direction: column; border: 1px solid var(--workspace-line); border-radius: 14px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 18px 48px rgba(8, 18, 13, .24); overflow: hidden; }
+  .github-ref-skel { padding: 13px 12px 15px; display: grid; gap: 9px; }
+  .github-ref-skel-row { display: flex; align-items: center; gap: 7px; margin-bottom: 2px; }
   .github-ref-panel > header { padding: 8px 8px 8px 12px; display: flex; align-items: center; gap: 7px; border-bottom: 1px solid var(--workspace-line); color: var(--workspace-muted); }
   .github-ref-panel > header strong { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--workspace-strong); font-size: 11px; }
   .github-ref-panel > header button { width: 24px; height: 24px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 6px; color: var(--workspace-muted); background: transparent; cursor: pointer; }
@@ -3784,7 +4342,11 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .mcp-tools li { min-width: 0; display: grid; gap: 1px; }
   .mcp-tools code { overflow: hidden; text-overflow: ellipsis; color: var(--workspace-accent); font: 700 var(--workspace-chat-tiny-size) "SFMono-Regular", Consolas, monospace; }
   .mcp-tools span, .mcp-no-tools { color: var(--workspace-muted); font-size: var(--workspace-chat-tiny-size); line-height: 1.4; }
-  .find-bar { position: absolute; z-index: 14; top: 62px; right: 18px; width: min(340px, calc(100% - 36px)); padding: 5px 6px 5px 10px; display: flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-muted); background: var(--workspace-raised); box-shadow: 0 10px 30px rgba(8, 18, 13, .2); }
+  .mcp-skel-list { padding: 4px 2px 6px; display: grid; gap: 4px; }
+  .mcp-skel-row { min-height: 40px; padding: 6px 8px; display: flex; align-items: center; gap: 9px; }
+  .mcp-skel-row .lume-skel { animation-delay: var(--skel-delay, 0ms); }
+  .mcp-skel-main { flex: 1; min-width: 0; display: grid; gap: 6px; }
+  .find-bar { position: absolute; z-index: 14; top: 62px; right: 18px; width: min(340px, calc(100% - 36px)); padding: 5px 6px 5px 10px; display: flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 12px; color: var(--workspace-muted); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 12px 32px rgba(8, 18, 13, .2); }
   .find-bar input { min-width: 0; flex: 1; height: 26px; padding: 0 2px; border: 0; outline: 0; color: var(--workspace-strong); background: transparent; font: inherit; font-size: 12px; }
   .find-count { min-width: 38px; color: var(--workspace-muted); font-size: 10px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .find-bar button { width: 24px; height: 24px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 6px; color: var(--workspace-muted); background: transparent; cursor: pointer; }
@@ -3834,7 +4396,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .pane-actions > button:hover, .agent-controls > button:hover, .agent-controls > button.active { color: var(--workspace-accent); background: var(--workspace-subtle); }
   .pane-actions > button.active { color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .agent-controls { position: static; }
-  .agent-controls-popover { position: absolute; z-index: 12; bottom: calc(100% + 9px); left: 0; width: min(320px, calc(100cqw - 20px)); max-height: min(450px, calc(100vh - 115px)); padding: 15px; overflow: visible; border: 1px solid var(--workspace-line); border-radius: 16px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 20px 60px rgba(8, 18, 13, .2); animation: controls-fade-in 180ms ease-out; }
+  .agent-controls-popover { position: absolute; z-index: 12; bottom: calc(100% + 9px); left: 0; width: min(320px, calc(100cqw - 20px)); max-height: min(450px, calc(100vh - 115px)); padding: 15px; overflow: visible; border: 1px solid var(--workspace-line); border-radius: 16px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 20px 60px rgba(8, 18, 13, .22); }
   .controls-field { margin-top: 11px; display: grid; gap: 7px; }
   .agent-controls-popover .controls-field:first-child { margin-top: 0; }
   .controls-field > span { display: flex; align-items: center; justify-content: space-between; color: var(--workspace-muted); font-size: 10px; font-weight: 760; }
@@ -3881,8 +4443,9 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .fast-indicator { display: inline-flex; flex: 0 0 auto; color: var(--workspace-accent); }
   .plan-chip { height: 22px; margin-left: 2px; padding: 0 8px 0 5px; display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font-size: 10px; font-weight: 740; }
   .controls-note { margin: 10px 0 0; color: var(--workspace-muted); font-size: 10px; line-height: 1.5; }
-  .controls-loading { min-height: 68px; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--workspace-muted); font-size: 10px; }
-  .controls-loading i { width: 12px; height: 12px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 650ms linear infinite; }
+  .controls-skel { display: grid; gap: 12px; padding: 2px 0; }
+  .controls-skel-top { display: flex; align-items: center; gap: 6px; }
+  .controls-skel-effort { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .controls-saving { margin: 10px 0 0; color: var(--workspace-muted); font-size: 10px; }
   .agent-controls-popover input:disabled { opacity: .45; cursor: default; }
   /* Event popovers stay above messages, never above the sibling composer or header. */
@@ -3897,6 +4460,9 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .load-earlier-chat:disabled { opacity: .65; cursor: wait; }
   .load-earlier-icon { display: inline-flex; transform: rotate(180deg); }
   .load-earlier-icon.loading { animation: history-loading 900ms linear infinite; }
+  .chat-history-skel { width: 100%; display: flex; flex-direction: column; gap: 14px; padding: 4px 0 6px; }
+  .chat-skel-user { align-self: flex-end; max-width: 280px; padding: 11px 13px; display: grid; gap: 7px; border: 1px solid var(--workspace-user-line); border-radius: 14px 14px 4px 14px; background: color-mix(in srgb, var(--workspace-user) 65%, transparent); }
+  .chat-skel-agent { align-self: flex-start; width: min(76%, 540px); padding: 4px 2px; display: grid; gap: 8px; }
   .workspace-event-trace { box-sizing: border-box; width: fit-content; max-width: min(100%, 620px); min-width: 0; align-self: flex-start; }
   .workspace-event-trace :global(.activity-cluster) { width: fit-content; max-width: 100%; }
   .conversation-row { position: relative; width: 100%; min-width: 0; }
@@ -3919,10 +4485,12 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .outgoing-row.in-flight .user-message { visibility: hidden; }
   .outgoing-row.delivery-pending .user-message { border-style: dashed; opacity: .76; }
   .user-row.outgoing-replacement { display: none; }
-  .composer .auto-compact .switch { position: relative; width: 28px; height: 16px; margin-left: auto; flex: 0 0 auto; border-radius: 999px; background: var(--workspace-line); transition: background 140ms ease; }
-  .composer .auto-compact .switch::after { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; content: ""; transition: transform 140ms ease; }
+  .composer .auto-compact .switch { position: relative; width: 30px; height: 18px; margin-left: auto; flex: 0 0 auto; border-radius: 999px; background: var(--workspace-line); transition: background-color 200ms var(--lume-ease-apple); }
+  .composer .auto-compact .switch::after { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 999px; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .2); content: ""; transition: transform 240ms var(--lume-ease-spring), width 150ms var(--lume-ease-apple); }
+  .composer .auto-compact:active .switch::after { width: 16px; }
   .composer .auto-compact .switch.on { background: var(--workspace-accent); }
   .composer .auto-compact .switch.on::after { transform: translateX(12px); }
+  .composer .auto-compact:active .switch.on::after { transform: translateX(10px); }
   .codex-compact-threshold { padding: 6px 10px; display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--workspace-muted); font-size: 10px; }
   .codex-compact-threshold input { width: 52px; padding: 4px; border: 1px solid var(--workspace-line); border-radius: 6px; color: var(--workspace-text); background: var(--workspace-raised); font: inherit; }
   .heavy-context { max-width: 760px; margin: 0 auto 8px; padding: 6px 6px 6px 12px; display: flex; align-items: center; gap: 8px; border: 1px solid color-mix(in srgb, #c9963d 45%, var(--workspace-line)); border-radius: 12px; color: var(--workspace-text); background: color-mix(in srgb, #c9963d 10%, var(--workspace-raised)); font-size: 11px; line-height: 1.4; }
@@ -4030,8 +4598,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .latest-button { position: absolute; right: 18px; bottom: calc(30px + var(--composer-overlap, 0px)); z-index: 3; width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-accent); background: var(--workspace-raised); box-shadow: 0 5px 16px rgba(17, 35, 27, .09); cursor: pointer; }
   .environment-dock { position: absolute; left: 18px; z-index: 1; }
   .session-pane.has-environments .conversation { padding-bottom: calc(66px + var(--composer-overlap, 0px)); }
-  .sources-scrim { position: absolute; z-index: 5; inset: 64px 0 0; padding: 0; border: 0; background: color-mix(in srgb, var(--workspace-pane) 28%, transparent); backdrop-filter: blur(1px); cursor: default; animation: sources-fade 150ms ease-out both; }
-  .sources-sidebar { position: absolute; z-index: 6; top: 64px; right: 0; bottom: 0; width: min(340px, 88%); min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--workspace-line); color: var(--workspace-text); background: var(--workspace-raised); box-shadow: -16px 0 46px rgba(8, 18, 13, .13); animation: sources-arrive 220ms cubic-bezier(.16, 1, .3, 1) both; }
+  .sources-scrim { position: absolute; z-index: 5; inset: 64px 0 0; padding: 0; border: 0; background: color-mix(in srgb, var(--workspace-pane) 30%, transparent); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); cursor: default; }
+  .sources-sidebar { position: absolute; z-index: 6; top: 64px; right: 0; bottom: 0; width: min(340px, 88%); min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--workspace-line); color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 93%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: -16px 0 46px rgba(8, 18, 13, .14); }
   .sources-sidebar > header { min-height: 57px; padding: 10px 12px 10px 15px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--workspace-line); }
   .sources-sidebar > header > span { min-width: 0; flex: 1; display: grid; gap: 2px; }
   .sources-sidebar > header strong { color: var(--workspace-strong); font-size: 12px; }
@@ -4064,12 +4632,13 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .prompt-index-list time { color: var(--workspace-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
   .prompt-index-list button > span { min-width: 0; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; color: var(--workspace-strong); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
   .prompt-index-empty, .prompt-index-error, .prompt-index-loading { margin: 12px; color: var(--workspace-muted); font-size: 10px; line-height: 1.5; }
+  .prompt-index-skel { padding: 4px 2px; display: grid; gap: 4px; }
+  .prompt-index-skel-row { padding: 10px 11px; display: grid; gap: 6px; border-radius: 9px; }
+  .prompt-index-skel-row .lume-skel { animation-delay: var(--skel-delay, 0ms); }
   .prompt-index-error { color: var(--workspace-danger, #b96862); }
   .prompt-index-more { min-height: 32px; margin: 7px 4px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-accent); background: var(--workspace-subtle); font-size: 10px; font-weight: 700; cursor: pointer; }
   .prompt-index-more:hover { border-color: var(--workspace-accent); }
   @keyframes history-loading { to { transform: rotate(540deg); } }
-  @keyframes sources-fade { from { opacity: 0; } }
-  @keyframes sources-arrive { from { opacity: 0; transform: translateX(18px); } }
   .takeover-backdrop { position: absolute; z-index: 8; inset: 0; padding: 18px; display: grid; place-items: center; background: color-mix(in srgb, var(--workspace-pane) 58%, transparent); backdrop-filter: blur(3px); animation: takeover-fade 140ms ease-out both; }
   .takeover-dialog { position: relative; inset: auto; width: min(360px, 100%); margin: 0; padding: 16px; display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 11px; border: 1px solid var(--workspace-line); border-radius: 14px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 18px 55px rgba(8, 18, 13, .18); animation: takeover-arrive 220ms cubic-bezier(.16, 1, .3, 1) both; }
   .takeover-mark { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 9px; color: var(--workspace-accent); background: var(--workspace-accent-soft); }
@@ -4157,8 +4726,6 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   @keyframes composer-beam-hue { 0%, 100% { filter: hue-rotate(-30deg) brightness(1.3) saturate(1.2); } 50% { filter: hue-rotate(30deg) brightness(1.3) saturate(1.2); } }
     .composer-field:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 48%, transparent); box-shadow: 0 7px 22px rgba(17, 35, 27, .075), 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 8%, transparent); }
   .composer-field.beam:focus-within { border-color: var(--workspace-line); }
-  .composer textarea { field-sizing: content; min-width: 0; max-height: 130px; min-height: 31px; padding: 7px 0 5px; flex: 1; resize: none; overflow-y: auto; border: 0; outline: 0; color: var(--workspace-strong); background: transparent; font-size: 11px; line-height: 1.5; }
-  .composer textarea::placeholder { color: var(--workspace-faint); }.composer textarea:disabled { cursor: default; }
   .composer.unavailable .composer-field { background: var(--workspace-subtle); box-shadow: none; }
   .queue-label { margin-bottom: 8px; padding: 3px 6px; border-radius: 5px; color: #4d8cb8; background: rgba(78, 152, 202, .1); font-size: 10px; font-weight: 800; text-transform: uppercase; }
   .composer button { width: 33px; height: 33px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: var(--field-button-radius, 11px); color: #f5fbf7; background: var(--workspace-accent); cursor: pointer; transition: transform 180ms cubic-bezier(.16, 1, .3, 1), opacity 120ms ease; }
@@ -4166,7 +4733,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .composer .attach-button { color: var(--workspace-muted); background: transparent; }
   .composer .attach-button:hover:not(:disabled), .composer .attach-button.active { color: var(--workspace-accent); background: var(--workspace-subtle); }
   .composer-plus { position: relative; flex: 0 0 auto; }
-  .plus-menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 30; min-width: 214px; padding: 5px; display: grid; gap: 2px; border: 1px solid var(--workspace-line); border-radius: 12px; background: var(--workspace-raised, var(--workspace-pane)); box-shadow: 0 14px 34px rgba(8, 18, 13, .2); }
+  .plus-menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 30; min-width: 214px; padding: 5px; display: grid; gap: 2px; border: 1px solid var(--workspace-line); border-radius: 13px; background: color-mix(in srgb, var(--workspace-raised, var(--workspace-pane)) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 16px 38px rgba(8, 18, 13, .22); }
   .composer .plus-menu > button { width: 100%; height: auto; min-height: 36px; padding: 6px 9px; display: flex; align-items: center; justify-content: flex-start; gap: 10px; border-radius: 8px; color: var(--workspace-text); background: transparent; text-align: left; }
   .composer .plus-menu > button:hover:not(:disabled) { background: var(--workspace-subtle); }
   .composer .plus-menu > button:disabled { opacity: .45; cursor: default; }
@@ -4185,18 +4752,14 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .context-meter.danger .fill { stroke: #d85c64; }
   .composer .stop-button { color: #fff7f6; background: #b96862; }
   .composer-input-row { min-width: 0; display: flex; align-items: flex-end; gap: 7px; }
-  .composer-field .composer-input-row .composer-text > textarea { padding-left: 5px; }
   .composer-text { position: relative; min-width: 0; display: flex; flex: 1; }
-  .composer-text > textarea { position: relative; z-index: 1; }
-  .prompt-mirror { position: absolute; top: 0; bottom: 0; left: 0; overflow: hidden; box-sizing: border-box; color: transparent; white-space: pre-wrap; overflow-wrap: break-word; pointer-events: none; }
-  .prompt-link { border-radius: 3px; background: color-mix(in srgb, var(--workspace-accent) 15%, transparent); text-decoration: underline; text-decoration-color: var(--workspace-accent); text-underline-offset: 2px; }
   .composer-tools { min-height: 30px; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 3px; }
   .composer-tools .model-trigger { width: auto; min-width: 30px; height: 28px; padding: 0 9px 0 8px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border-radius: var(--field-button-radius); color: var(--workspace-muted); background: transparent; font-size: 10px; font-weight: 680; }
   .composer-tools .model-trigger { max-width: min(180px, 42cqw); }
   .permission-picker { position: static; display: inline-flex; }
   .composer-tools .permission-trigger.tone-auto { color: var(--workspace-accent); }
   .composer-tools .permission-trigger.tone-danger { color: #d85c64; }
-  .permission-menu { position: absolute; z-index: 13; bottom: calc(100% + 8px); left: 0; width: min(330px, calc(100cqw - 24px)); padding: 5px; display: grid; gap: 2px; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 16px 44px rgba(8, 18, 13, .18); }
+  .permission-menu { position: absolute; z-index: 13; bottom: calc(100% + 8px); left: 0; width: min(330px, calc(100cqw - 24px)); padding: 5px; display: grid; gap: 2px; border: 1px solid var(--workspace-line); border-radius: 14px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 18px 46px rgba(8, 18, 13, .2); }
   .composer .permission-menu > button { width: 100%; height: auto; min-height: 40px; padding: 7px 9px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border-radius: 9px; color: var(--workspace-text); background: transparent; text-align: left; font-size: var(--workspace-chat-small-size); }
   .composer .permission-menu > button:hover:not(:disabled), .composer .permission-menu > button.selected { transform: none; background: var(--workspace-accent-soft); }
   .permission-menu button > span { min-width: 0; display: grid; gap: 2px; }
@@ -4244,7 +4807,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .question-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .question-hint { min-width: 0; margin: 0; color: var(--workspace-muted); font-size: var(--workspace-chat-tiny-size); line-height: 1.4; }
   .composer .question-submit { width: auto; height: 30px; flex: 0 0 auto; padding: 0 16px; border-radius: 9px; font-size: var(--workspace-chat-small-size); font-weight: 750; }
-  .composer .slash-command-menu { position: absolute; z-index: 12; right: 0; bottom: calc(100% + 7px); left: 0; max-height: min(260px, 46vh); padding: 5px; display: grid; gap: 2px; overflow-x: hidden; overflow-y: auto; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 16px 44px rgba(8, 18, 13, .18); }
+  .composer .slash-command-menu { position: absolute; z-index: 12; right: 0; bottom: calc(100% + 7px); left: 0; max-height: min(260px, 46vh); padding: 5px; display: grid; gap: 2px; overflow-x: hidden; overflow-y: auto; border: 1px solid var(--workspace-line); border-radius: 14px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 18px 46px rgba(8, 18, 13, .2); }
+  .composer .slash-command-menu.has-tip { max-height: min(380px, 60vh); }
   .slash-command-heading { min-height: 24px; padding: 2px 8px 5px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--workspace-line); }
   .slash-command-heading strong { color: var(--workspace-muted); font-size: var(--workspace-chat-tiny-size); font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
   .slash-command-heading small { color: var(--workspace-faint); font-size: var(--workspace-chat-tiny-size); font-weight: 650; white-space: nowrap; }
@@ -4256,7 +4820,35 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .slash-command-menu code { color: var(--workspace-accent); font: 750 var(--workspace-chat-small-size) var(--lume-font-code, "SFMono-Regular", Consolas, "Liberation Mono", monospace); white-space: nowrap; }
   .slash-command-menu button > span { min-width: 0; display: grid; gap: 2px; overflow: hidden; font-size: var(--workspace-chat-small-size); font-weight: 620; text-overflow: ellipsis; white-space: nowrap; }
   .composer .mention-menu > button { grid-template-columns: 16px minmax(0, 1fr); }
+  .composer .chat-mention-menu > button { grid-template-columns: 22px minmax(0, 1fr) auto; }
   .mention-menu button > span { font-family: var(--lume-font-code, "SFMono-Regular", Consolas, "Liberation Mono", monospace); }
+  .chat-mention-menu button > span { font-family: inherit; }
+  .chat-mention-menu button > span strong { overflow: hidden; color: var(--workspace-strong); font-size: var(--workspace-chat-small-size); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-mention-status { width: 7px; height: 7px; border-radius: 50%; background: var(--workspace-faint); }
+  .chat-mention-status.status-running { background: #4e98ca; }
+  .chat-mention-status.status-completed { background: #438f67; }
+  .chat-mention-status.status-permission_required { background: #d0a142; }
+  .chat-mention-status.status-failed { background: #d85c64; }
+  .composer.drop-active .composer-field { border-color: var(--workspace-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 20%, transparent), 0 10px 26px rgba(17, 35, 27, .12); }
+  .composer-drop-hint { max-width: 760px; margin: 0 auto 7px; padding: 6px 10px; display: flex; align-items: center; justify-content: center; gap: 6px; border: 1px dashed color-mix(in srgb, var(--workspace-accent) 62%, var(--workspace-line)); border-radius: 10px; color: var(--workspace-accent); background: color-mix(in srgb, var(--workspace-accent) 10%, var(--workspace-raised)); font-size: 10px; font-weight: 720; }
+  .composer-feature-tip-dock { max-width: 760px; margin: 0 auto 8px; }
+  .chat-handoff-card { width: min(100%, 540px); padding: 10px 12px; display: grid; gap: 8px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 30%, var(--workspace-line)); border-radius: 12px; background: color-mix(in srgb, var(--workspace-accent) 6%, var(--workspace-raised)); }
+  .chat-handoff-card.status-pending_confirmation { border-color: color-mix(in srgb, #d0a142 52%, var(--workspace-line)); background: color-mix(in srgb, #d0a142 9%, var(--workspace-raised)); }
+  .chat-handoff-card.status-failed { border-color: color-mix(in srgb, #d85c64 52%, var(--workspace-line)); background: color-mix(in srgb, #d85c64 8%, var(--workspace-raised)); }
+  .chat-handoff-card > header { min-width: 0; display: flex; align-items: center; gap: 8px; }
+  .chat-handoff-card > header strong { min-width: 0; flex: 1; overflow: hidden; color: var(--workspace-strong); font-size: var(--workspace-chat-small-size); font-weight: 740; text-overflow: ellipsis; white-space: nowrap; }
+  .handoff-status-pill { padding: 2px 7px; border-radius: 999px; color: var(--workspace-accent); background: color-mix(in srgb, var(--workspace-accent) 14%, transparent); font-size: var(--workspace-chat-tiny-size); font-weight: 750; text-transform: uppercase; letter-spacing: .04em; }
+  .chat-handoff-card.status-pending_confirmation .handoff-status-pill { color: #b9852a; background: color-mix(in srgb, #d0a142 18%, transparent); }
+  .chat-handoff-card.status-failed .handoff-status-pill { color: #d85c64; background: color-mix(in srgb, #d85c64 16%, transparent); }
+  .handoff-instruction { margin: 0; color: var(--workspace-text); font-size: var(--workspace-chat-small-size); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .handoff-edit-input { width: 100%; min-width: 0; padding: 7px 9px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-strong); background: var(--workspace-pane); font: inherit; font-size: var(--workspace-chat-small-size); line-height: 1.45; resize: vertical; }
+  .handoff-error { margin: 0; color: #d85c64; font-size: var(--workspace-chat-tiny-size); line-height: 1.4; }
+  .chat-handoff-card > footer { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chat-handoff-card > footer button { min-height: 26px; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-text); background: var(--workspace-raised); font-size: var(--workspace-chat-tiny-size); font-weight: 700; cursor: pointer; }
+  .chat-handoff-card > footer button:hover:not(:disabled) { border-color: var(--workspace-accent); color: var(--workspace-accent); }
+  .chat-handoff-card > footer button.primary { border-color: transparent; color: #f5fbf7; background: var(--workspace-accent); }
+  .chat-handoff-card > footer button.primary:hover:not(:disabled) { color: #f5fbf7; filter: brightness(1.06); }
+  .chat-handoff-card > footer button:disabled { opacity: .5; cursor: wait; }
   .history-indicator { position: absolute; right: 10px; bottom: calc(100% + 5px); padding: 2px 7px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-muted); background: var(--workspace-raised); font-size: var(--workspace-chat-tiny-size); font-weight: 720; font-variant-numeric: tabular-nums; pointer-events: none; }
   .slash-command-menu button > span small { overflow: hidden; color: var(--workspace-muted); font-size: var(--workspace-chat-tiny-size); font-weight: 650; text-overflow: ellipsis; text-transform: uppercase; }
   .plane-launch { width: 16px; height: 16px; display: grid; place-items: center; pointer-events: none; animation: plane-takeoff 450ms cubic-bezier(.22, .72, .26, 1) both; }
@@ -4272,8 +4864,6 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   @keyframes takeover-fade { from { opacity: 0; } }
   @keyframes takeover-arrive { from { opacity: 0; transform: translateY(7px) scale(.975); } }
   @keyframes controls-arrive { from { opacity: 0; transform: translateY(-5px) scale(.985); } }
-  @keyframes controls-fade-in { from { opacity: 0; } }
-  @keyframes control-icon-arrive { from { opacity: .5; transform: scale(.74) translateY(2px); } }
   @keyframes max-thumb-pulse { to { box-shadow: 0 0 0 3px color-mix(in srgb, var(--effort-tone) 24%, transparent), 0 0 18px color-mix(in srgb, var(--effort-tone) 34%, transparent); } }
   @keyframes ultra-slider-flow { to { background-position: -220% 0; } }
   @container (max-width: 500px) {
@@ -4286,6 +4876,6 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     .conversation { --chat-edge-gutter: 28px; }.message { width: 94%; }.user-message { width: fit-content; max-width: 94%; }.composer { padding-right: 10px; padding-left: 10px; }
   }
   @media (max-height: 640px) { .conversation { padding-top: 17px; padding-bottom: 18px; }.pane-header { min-height: 56px; }.composer { padding-top: 9px; padding-bottom: 10px; } }
-  @media (prefers-reduced-motion: reduce) { .session-pane, .latest-button, .status-badge.status-running i, .send-spinner, .plane-launch, .takeover-backdrop, .takeover-dialog, .writer-conflict-backdrop, .writer-conflict-dialog, .agent-controls-popover, .controls-loading i, .load-earlier-icon.loading, .agent-typing .typing-label, .agent-typing .typing-label.compacting, .composer-field.beam, .composer-field.beam::before, .composer-field.beam::after, .sources-scrim, .sources-sidebar, .final-actions button.loading :global(.lume-icon) { animation: none; }.agent-typing .typing-label { color: #5a91b5; background: none; }.pane-header::after, .pane-actions button, .writer-conflict-dialog footer button, .changed-file, .changed-file > :global(.lume-icon:last-child), .changed-files-toggle > :global(.lume-icon:last-child), .composer-field, .composer, .composer.crossfade-out, .composer.crossfade-in, .composer button, .composer button :global(.lume-icon), .composer button :global(.send-plane-icon), .time-gutter time, .final-actions, .final-actions button { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { .session-pane, .latest-button, .status-badge.status-running i, .send-spinner, .plane-launch, .takeover-backdrop, .takeover-dialog, .writer-conflict-backdrop, .writer-conflict-dialog, .load-earlier-icon.loading, .agent-typing .typing-label, .agent-typing .typing-label.compacting, .composer-field.beam, .composer-field.beam::before, .composer-field.beam::after, .final-actions button.loading :global(.lume-icon) { animation: none; }.agent-typing .typing-label { color: #5a91b5; background: none; }.pane-header::after, .pane-actions button, .writer-conflict-dialog footer button, .changed-file, .changed-file > :global(.lume-icon:last-child), .changed-files-toggle > :global(.lume-icon:last-child), .composer-field, .composer, .composer.crossfade-out, .composer.crossfade-in, .composer button, .composer button :global(.lume-icon), .composer button :global(.send-plane-icon), .time-gutter time, .final-actions, .final-actions button { transition: none; } }
   @media (prefers-reduced-motion: reduce) { .effort-field.max .effort-thumb, .effort-field.ultra .effort-rail, .effort-field.ultra .effort-progress { animation: none; }.effort-thumb, .effort-node, .effort-progress, .effort-field > span b.effort-pill { transition: none; } }
 </style>

@@ -279,6 +279,14 @@ export interface Backdrop {
   glow: number;
 }
 
+export interface ComposerTriggers {
+  chats: string;
+  files: string;
+  commands: string;
+}
+
+export type ChatMentionMode = "auto" | "context" | "direct";
+
 export interface Preferences {
   language: "en" | "pt-BR";
   startupMode: "ask" | "orb" | "workspace";
@@ -326,6 +334,8 @@ export interface Preferences {
   workflowEnabled: boolean;
   workflowGroups: WorkflowGroupDefinition[];
   workflowSettings: WorkflowSettings;
+  composerTriggers: ComposerTriggers;
+  confirmChatHandoffs: boolean;
   globalShortcut: string;
   openShortcut: string;
   newSessionShortcut: string;

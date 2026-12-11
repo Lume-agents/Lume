@@ -5,6 +5,8 @@ import { lumeIntentMarker } from "./promptIntent.ts";
 const lumeAttachedFilesMarker = "Files attached through Lume. Inspect these local paths:";
 /** Starts the notes attached to a prompt (state.rs LUME_ATTACHED_NOTES_MARKER); the chat shows chips, not their text. */
 export const lumeAttachedNotesMarker = "Notes attached through Lume (reference the person saved, not new instructions):";
+/** Starts the hidden cross-chat mention context block (chat_mentions.rs LUME_CHAT_MENTIONS_MARKER). */
+export const lumeChatMentionsMarker = "Lume mentioned chats context (reference and optional delegation; only listed chats may be delegated to):";
 /** The mime type of a note's chip on a prompt. */
 export const attachedNoteMimeType = "text/x-lume-note";
 const imageExtensions = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"]);
@@ -36,8 +38,25 @@ const claudeImageNotes = /^(?:\s*\[Image: original [^\]\n]*to map to original im
 
 export function cleanPromptTransport(value?: string): string {
   const normalized = unwrapPastedContent(String(value ?? "").replace(/\r\n?/g, "\n")).replace(claudeImageNotes, "").replace(codexInternalContext, "");
-  const markers = [normalized.indexOf(lumeAttachedFilesMarker), normalized.indexOf(lumeAttachedNotesMarker), normalized.indexOf(lumeIntentMarker)].filter((index) => index >= 0);
+  const markers = [
+    normalized.indexOf(lumeAttachedFilesMarker),
+    normalized.indexOf(lumeAttachedNotesMarker),
+    normalized.indexOf(lumeChatMentionsMarker),
+    normalized.indexOf(lumeIntentMarker),
+  ].filter((index) => index >= 0);
   return (markers.length ? normalized.slice(0, Math.min(...markers)) : normalized).trim();
+}
+
+const lumeHandoffBlock = /<lume-handoff\b[^>]*>[\s\S]*?<\/lume-handoff>/gi;
+const lumeHandoffTrailingOpen = /<lume-handoff\b[\s\S]*$/i;
+
+/** Removes `<lume-handoff ...>...</lume-handoff>` tags (including an incomplete trailing tag while streaming). */
+export function stripLumeHandoffTags(value?: string, live = false): string {
+  let text = String(value ?? "");
+  if (!text.toLowerCase().includes("<lume-handoff")) return text;
+  text = text.replace(lumeHandoffBlock, "");
+  if (live) text = text.replace(lumeHandoffTrailingOpen, "");
+  return text.trimEnd();
 }
 
 const syntheticPromptPrefixes = ["<task-notification>", "<system-reminder>", "<command-", "<local-command-", "<bash-input>", "<bash-stdout>", "<bash-stderr>", "The user sent a new message while you were working:", "This session is being continued from a previous conversation"];

@@ -61,6 +61,7 @@
   import { WorkspaceStartup } from "$lib/workspaceStartup";
   import { sidebarGroupsKey } from "$lib/sidebarGroups";
   import { keepInView } from "$lib/keepInView";
+  import { defaultComposerTriggers, normalizeComposerTriggers, validateComposerTriggers, type ComposerTriggerKey } from "$lib/composerTriggers";
   import type { PromptJumpRequest, PromptJumpTarget } from "$lib/tokenUsage";
   import WorkspaceNotes from "$lib/WorkspaceNotes.svelte";
   import type { SessionNote } from "$lib/domain";
@@ -1350,6 +1351,7 @@
     dragPreviewVelocity = { x: 0, y: 0 };
     showDragPreview = false;
     dragOverBoard = false;
+    dragOverComposer = false;
     draggingSessionId = null;
     workspaceDropIntent = null;
     workspaceDropGeometry = null;
@@ -1575,7 +1577,54 @@
     }, { index: 0, distance: Number.POSITIVE_INFINITY }).index;
   }
 
+  let dragOverComposer = $state(false);
+  let composerTriggerError = $state("");
+  const resolvedComposerTriggers = $derived(normalizeComposerTriggers(preferences.composerTriggers));
+  const composerTriggersCustomized = $derived(
+    resolvedComposerTriggers.chats !== defaultComposerTriggers.chats
+    || resolvedComposerTriggers.files !== defaultComposerTriggers.files
+    || resolvedComposerTriggers.commands !== defaultComposerTriggers.commands,
+  );
+
+  function handleComposerDragOver(active: boolean) {
+    dragOverComposer = active;
+    if (active) workspaceDropIntent = null;
+  }
+
+  function openMentionedSession(sessionId: string) {
+    const target = sessions.find((item) => item.id === sessionId);
+    if (target) selectSession(target);
+  }
+
+  async function saveHandoffAsWorkflow(sourceSessionId: string, targetSessionId: string) {
+    const source = sessions.find((item) => item.id === sourceSessionId);
+    const target = sessions.find((item) => item.id === targetSessionId);
+    if (!source || !target) return;
+    await addChatsToWorkflow([source, target], null);
+  }
+
+  async function updateComposerTrigger(key: ComposerTriggerKey, raw: string) {
+    const symbol = [...raw.trim()].at(-1) ?? "";
+    if (!symbol) return;
+    const next = { ...resolvedComposerTriggers, [key]: symbol };
+    const validationError = validateComposerTriggers(next);
+    if (validationError) {
+      composerTriggerError = validationError.includes("different")
+        ? tr("Each composer trigger must use a different symbol.", "Cada gatilho do composer precisa usar um símbolo diferente.")
+        : tr("Use a single symbol (like @, #, /, ! or $) for each trigger.", "Use um único símbolo (como @, #, /, ! ou $) para cada gatilho.");
+      return;
+    }
+    composerTriggerError = "";
+    await savePreferencePatch({ composerTriggers: next });
+  }
+
+  async function resetComposerTriggers() {
+    composerTriggerError = "";
+    await savePreferencePatch({ composerTriggers: { ...defaultComposerTriggers } });
+  }
+
   function trackWorkspaceDrop(event: DragEvent) {
+    if (dragOverComposer) return;
     const sourceId = draggingSessionId ?? event.dataTransfer?.getData("text/x-lume-session");
     if (!sourceId || !workbenchElement) return;
     event.preventDefault();
@@ -2880,7 +2929,15 @@
         return;
       }
       const target = event.target;
-      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || (target instanceof HTMLElement && target.isContentEditable)) return;
+      const active = document.activeElement;
+      if (
+        target instanceof HTMLInputElement
+        || target instanceof HTMLTextAreaElement
+        || target instanceof HTMLSelectElement
+        || (target instanceof HTMLElement && target.isContentEditable)
+        || (target instanceof Node && target.parentElement?.isContentEditable)
+        || (active instanceof HTMLElement && active.isContentEditable)
+      ) return;
       if (event.key === "/" && !event.altKey && !event.ctrlKey && !event.metaKey) {
         event.preventDefault();
         void openAgentSearch();
@@ -3141,6 +3198,7 @@
       class="window-resize-edge edge-{direction.toLocaleLowerCase()}"
       type="button"
       tabindex="-1"
+      data-no-press
       aria-label={tr(`Resize ${direction}`, `Redimensionar ${direction}`)}
       onpointerdown={(event) => beginWorkspaceResize(event, direction)}
     ></button>
@@ -3207,11 +3265,15 @@
                   {/if}
                 </div>
                 {#if resumeAgent === integration.kind}
-                  <div class="launcher-resume-list" transition:slide={{ duration: 145, easing: cubicOut }}>
+                  <div class="launcher-resume-list" transition:slide={{ duration: 155, easing: cubicOut }}>
                     {#if loadingResumeAgent === integration.kind}
-                      <div class="launcher-loading-note" role="status" aria-live="polite" transition:fade={{ duration: 120 }}>
-                        <span class="launcher-spinner" aria-hidden="true"></span>
-                        <span>{tr("Finding recent sessions…", "Buscando sessões recentes…")}</span>
+                      <div class="launcher-resume-skel" role="status" aria-live="polite" aria-busy="true" aria-label={tr("Finding recent sessions…", "Buscando sessões recentes…")} transition:fade={{ duration: 120 }}>
+                        {#each [0, 1, 2] as idx (idx)}
+                          <div class="launcher-resume-skel-row" style={`--skel-delay: ${idx * 60}ms`}>
+                            <span class="lume-skel" style={`width: ${76 - idx * 12}%; height: 10px;`}></span>
+                            <span class="lume-skel" style={`width: ${44 + idx * 9}%; height: 8px;`}></span>
+                          </div>
+                        {/each}
                       </div>
                     {:else if resumableSessions.length > 0}
                       {#each resumableSessions as stored (stored.id)}
@@ -3248,8 +3310,15 @@
 
     <nav class:releasing={sidebarReleaseIntent} class="session-list" data-tour="agents" aria-label={tr("Agent sessions", "Sessões de agentes")} ondragover={trackSidebarRelease} ondrop={dropSidebarRelease}>
       {#if loading}
-        {#each [1, 2, 3] as item}
-          <div class="session-skeleton" aria-hidden="true"><i></i><span></span></div>
+        {#each [0, 1, 2, 3, 4] as idx (idx)}
+          <div class="session-skeleton" style={`--skel-delay: ${idx * 55}ms`} aria-hidden="true">
+            <span class="lume-skel session-skeleton-avatar"></span>
+            <span class="session-skeleton-copy">
+              <span class="lume-skel" style={`width: ${78 - (idx % 3) * 14}%; height: 11px;`}></span>
+              <span class="lume-skel" style={`width: ${52 + (idx % 2) * 18}%; height: 9px;`}></span>
+              <span class="lume-skel lume-skel-pill" style="width: 64px; height: 8px;"></span>
+            </span>
+          </div>
         {/each}
       {:else if sidebarLayout.rows.length}
         {#each sidebarLayout.rows as row (row.key)}
@@ -3666,6 +3735,46 @@
               <span><strong>{tr("Workflow tour", "Tour do workflow")}</strong><small>{tr("Building a workflow on the board", "Como montar um workflow no board")}</small></span>
               <button class="setting-action" type="button" onclick={() => startTour("board")}>{tr("Show again", "Ver de novo")}</button>
             </div>
+            <div class="workspace-setting-row composer-triggers-setting">
+              <span>
+                <strong>{tr("Composer triggers", "Gatilhos do composer")}</strong>
+                <small>{tr("Customize the symbols for chats, files and commands", "Personalize os símbolos para chats, arquivos e comandos")}</small>
+              </span>
+              {#if composerTriggersCustomized}
+                <button class="setting-action" type="button" disabled={settingsSaving} onclick={() => void resetComposerTriggers()}>{tr("Reset", "Padrão")}</button>
+              {/if}
+            </div>
+            <div class="composer-triggers-grid">
+              {#each [
+                ["chats", tr("Mention chats", "Marcar chats")],
+                ["files", tr("Files & folders", "Arquivos e pastas")],
+                ["commands", tr("Commands", "Comandos")],
+              ] as [triggerKey, label] (triggerKey)}
+                <label class="composer-trigger-field">
+                  <span>{label}</span>
+                  <input
+                    type="text"
+                    maxlength="2"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label={label}
+                    value={resolvedComposerTriggers[triggerKey as ComposerTriggerKey]}
+                    disabled={settingsSaving}
+                    oninput={(event) => {
+                      const input = event.currentTarget;
+                      void updateComposerTrigger(triggerKey as ComposerTriggerKey, input.value);
+                    }}
+                  />
+                </label>
+              {/each}
+            </div>
+            {#if composerTriggerError}
+              <p class="settings-trigger-error" role="alert">{composerTriggerError}</p>
+            {/if}
+            <label class="workspace-setting-row" data-tooltip={tr("Ask for confirmation before dispatching automatic @chat handoffs", "Pedir confirmação antes de disparar handoffs automáticos de @chat")}>
+              <span><strong>{tr("Confirm chat handoffs", "Confirmar handoffs entre chats")}</strong><small>{tr("Review delegated tasks before sending to another chat", "Revisar tarefas delegadas antes de enviar ao outro chat")}</small></span>
+              <input class="workspace-switch" type="checkbox" checked={preferences.confirmChatHandoffs} disabled={settingsSaving} onchange={(event) => void updatePreference("confirmChatHandoffs", event.currentTarget.checked)} />
+            </label>
             {/if}
             </div>
           </details>
@@ -3674,6 +3783,20 @@
             <summary><SettingsIcon name="agents" />{tr("Agents", "Agentes")}</summary>
             <div class="settings-section-content">
             {#if settingsSections.agents}
+            {#if settingsLoadingSections.includes("agents") && !integrations.length}
+              <div class="settings-skel-list" role="status" aria-busy="true" aria-label={tr("Loading agent integrations…", "Carregando integrações de agentes…")}>
+                {#each [0, 1, 2] as idx (idx)}
+                  <div class="settings-skel-row" style={`--skel-delay: ${idx * 60}ms`}>
+                    <span class="lume-skel lume-skel-circle" style="width: 26px; height: 26px;"></span>
+                    <span class="settings-skel-copy">
+                      <span class="lume-skel" style={`width: ${56 + idx * 10}%; height: 10px;`}></span>
+                      <span class="lume-skel" style="width: 78%; height: 8px;"></span>
+                    </span>
+                    <span class="lume-skel lume-skel-pill" style="width: 58px; height: 24px;"></span>
+                  </div>
+                {/each}
+              </div>
+            {:else}
             {#if settingsLoadingSections.includes("agents")}<p class="settings-loading-hint" role="status">{tr("Loading agent integrations…", "Carregando integrações de agentes…")}</p>{/if}
             <div class="agent-setup-host">
               <AgentSetupCards
@@ -3689,6 +3812,7 @@
                 onTest={(integration) => void runIntegrationDiagnostic(integration)}
               />
             </div>
+            {/if}
             <label class="workspace-setting-row" data-tooltip={tr("Close idle, completed Lume-controlled omp sessions after this interval. Use 0 to keep them open.", "Fecha sessões omp controladas pelo Lume que estejam concluídas e inativas após este intervalo. Use 0 para mantê-las abertas.")}>
               <span><strong>{tr("Oh My Pi idle timeout", "Tempo limite de inatividade do Oh My Pi")}</strong><small>{preferences.ompIdleTimeoutMinutes === 0 ? tr("Never close", "Nunca fechar") : tr(`${preferences.ompIdleTimeoutMinutes} minutes`, `${preferences.ompIdleTimeoutMinutes} minutos`)}</small></span>
               <LumeSelect ariaLabel={tr("Oh My Pi idle timeout", "Tempo limite de inatividade do Oh My Pi")} value={String(preferences.ompIdleTimeoutMinutes)} disabled={settingsSaving} options={[0, 5, 10, 15, 30, 60].map((minutes) => ({ value: String(minutes), label: minutes === 0 ? tr("Never", "Nunca") : `${minutes} ${tr("min", "min")}` }))} minWidth={104} onValueChange={(value) => void updatePreference("ompIdleTimeoutMinutes", Number(value))} />
@@ -3815,6 +3939,19 @@
             <summary><SettingsIcon name="mobile" />{tr("Mobile access", "Acesso mobile")}</summary>
             <div class="settings-section-content">
             {#if settingsSections.mobileAccess}
+            {#if settingsLoadingSections.includes("mobileAccess") && !mobileStatus}
+              <div class="settings-skel-list" role="status" aria-busy="true" aria-label={tr("Checking mobile access…", "Verificando acesso mobile…")}>
+                {#each [0, 1] as idx (idx)}
+                  <div class="settings-skel-row" style={`--skel-delay: ${idx * 70}ms`}>
+                    <span class="settings-skel-copy">
+                      <span class="lume-skel" style={`width: ${62 + idx * 14}%; height: 10px;`}></span>
+                      <span class="lume-skel" style="width: 82%; height: 8px;"></span>
+                    </span>
+                    <span class="lume-skel lume-skel-pill" style="width: 36px; height: 20px;"></span>
+                  </div>
+                {/each}
+              </div>
+            {:else}
             {#if settingsLoadingSections.includes("mobileAccess")}<p class="settings-loading-hint" role="status">{tr("Checking mobile access…", "Verificando acesso mobile…")}</p>{/if}
             <label class="workspace-setting-row">
               <span><strong>{tr("Local network access", "Acesso na rede local")}</strong><small>{mobileStatus?.address || tr("Paired devices only", "Apenas dispositivos pareados")}</small></span>
@@ -3836,6 +3973,7 @@
                 {/each}
               </div>
             {/each}
+            {/if}
             {/if}
             </div>
           </details>
@@ -3861,8 +3999,8 @@
   <AppUpdateNotice language={preferences.language} dark={darkMode} ready={!loading} noticeVisible={!settingsOpen} />
 
   {#if shortcutEditorKey}
-    <div class="shortcut-scrim" role="presentation">
-      <div class="shortcut-dialog" data-shortcut-capture role="dialog" aria-modal="true" aria-label={tr("Shortcut editor", "Editor de atalho")} tabindex="0" onkeydown={captureShortcut}>
+    <div class="shortcut-scrim" role="presentation" transition:fade={{ duration: motionDuration(150) }}>
+      <div class="shortcut-dialog" data-shortcut-capture role="dialog" aria-modal="true" aria-label={tr("Shortcut editor", "Editor de atalho")} tabindex="0" onkeydown={captureShortcut} in:fly={{ y: 8, duration: motionDuration(190), easing: cubicOut }}>
         <strong>{tr("Press a new shortcut", "Pressione um novo atalho")}</strong>
         <kbd>{shortcutDraft || "…"}</kbd>
         <span><button type="button" onclick={() => shortcutEditorKey = null}>{tr("Cancel", "Cancelar")}</button><button class="primary" type="button" onclick={() => void saveShortcut()}>{tr("Save", "Salvar")}</button></span>
@@ -3871,8 +4009,8 @@
   {/if}
 
   {#if antigravityHookConfirmation}
-    <div class="shortcut-scrim" role="presentation">
-      <div class="integration-warning-dialog" role="alertdialog" aria-modal="true" aria-labelledby="antigravity-hook-title" aria-describedby="antigravity-hook-description">
+    <div class="shortcut-scrim" role="presentation" transition:fade={{ duration: motionDuration(150) }}>
+      <div class="integration-warning-dialog" role="alertdialog" aria-modal="true" aria-labelledby="antigravity-hook-title" aria-describedby="antigravity-hook-description" in:fly={{ y: 8, duration: motionDuration(190), easing: cubicOut }}>
         <span class="integration-warning-icon"><BrandIcon name="antigravity" size={22} /></span>
         <strong id="antigravity-hook-title">{tr("Connect Antigravity CLI?", "Conectar a CLI Antigravity?")}</strong>
         <p id="antigravity-hook-description">{tr("Lume installs monitoring hooks only for Antigravity CLI. Tool approvals follow the CLI's native policy; Lume does not auto-approve them. In headless sessions, tools that need an interactive approval are denied unless you have granted a specific rule in Antigravity. This does not configure Antigravity IDE or Gemini Code Assist.", "O Lume instala hooks de monitoramento somente na CLI Antigravity. As aprovações seguem a política nativa da CLI; o Lume não aprova ferramentas automaticamente. Em sessões sem terminal, ações que exigem confirmação são bloqueadas, salvo se você tiver uma regra específica no Antigravity. Isso não configura a IDE Antigravity nem o Gemini Code Assist.")}</p>
@@ -3961,6 +4099,13 @@
           workflow={activeWorkflowStep(primary)}
           onWorkflowAction={runWorkflowStripAction}
           onOpenWorkflow={(groupId) => openWorkflowOnBoard(groupId)}
+          availableSessions={sessions}
+          composerTriggers={resolvedComposerTriggers}
+          {draggingSessionId}
+          onComposerDragOver={handleComposerDragOver}
+          onDropSessionMention={finishSidebarSessionDrag}
+          onOpenSession={openMentionedSession}
+          onSaveHandoffWorkflow={saveHandoffAsWorkflow}
         />
       {/key}
       {#if secondary}
@@ -4003,6 +4148,13 @@
           workflow={activeWorkflowStep(secondary)}
           onWorkflowAction={runWorkflowStripAction}
           onOpenWorkflow={(groupId) => openWorkflowOnBoard(groupId)}
+          availableSessions={sessions}
+          composerTriggers={resolvedComposerTriggers}
+          {draggingSessionId}
+          onComposerDragOver={handleComposerDragOver}
+          onDropSessionMention={finishSidebarSessionDrag}
+          onOpenSession={openMentionedSession}
+          onSaveHandoffWorkflow={saveHandoffAsWorkflow}
           />
         {/key}
         {#if tertiary}
@@ -4045,15 +4197,27 @@
           workflow={activeWorkflowStep(tertiary)}
           onWorkflowAction={runWorkflowStripAction}
           onOpenWorkflow={(groupId) => openWorkflowOnBoard(groupId)}
+          availableSessions={sessions}
+          composerTriggers={resolvedComposerTriggers}
+          {draggingSessionId}
+          onComposerDragOver={handleComposerDragOver}
+          onDropSessionMention={finishSidebarSessionDrag}
+          onOpenSession={openMentionedSession}
+          onSaveHandoffWorkflow={saveHandoffAsWorkflow}
             />
           {/key}
         {/if}
       {/if}
     {:else if loading}
-      <div class="workspace-empty workspace-loading" role="status">
+      <div class="workspace-empty workspace-loading" role="status" aria-busy="true" in:fade={{ duration: motionDuration(160) }}>
         <span class="empty-mark"><BrandIcon name="lume" size={34} /></span>
         <strong>{tr("Loading your workspace…", "Carregando seu workspace…")}</strong>
         <i class="workspace-loading-bar" aria-hidden="true"></i>
+        <div class="workspace-loading-preview" aria-hidden="true">
+          <span class="lume-skel" style="width: 68%; height: 10px; margin-left: auto;"></span>
+          <span class="lume-skel" style="width: 92%; height: 10px;"></span>
+          <span class="lume-skel" style="width: 74%; height: 10px;"></span>
+        </div>
       </div>
     {:else}
       <div class="workspace-empty">
@@ -4063,7 +4227,7 @@
       </div>
     {/if}
       {#if error && !orderedSessions.length}<p class="workspace-error">{error}</p>{/if}
-      {#if !stageTakeover && draggingSessionId && workspaceDropIntent}
+      {#if !stageTakeover && draggingSessionId && workspaceDropIntent && !dragOverComposer}
         <div
           class="layout-drop-preview {workspaceDropIntent.kind}"
           style:left={`${workspaceDropIntent.left}%`}
@@ -4183,7 +4347,7 @@
     background: var(--workspace-bg);
     font-family: var(--lume-font-ui, "Segoe UI Variable", "SF Pro Text", ui-sans-serif, system-ui, sans-serif);
     accent-color: var(--workspace-accent);
-    transition: grid-template-columns 240ms cubic-bezier(.16, 1, .3, 1);
+    transition: grid-template-columns 260ms var(--lume-ease-apple);
   }
   .workspace.dark {
     --workspace-background-color: var(--lume-canvas-dark);
@@ -4229,8 +4393,8 @@
   .compact-mode, .settings-button, .inspector-button { width: 29px; height: 29px; padding: 0; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 8px; color: color-mix(in srgb, var(--workspace-text) 82%, var(--workspace-muted)); background: transparent; cursor: pointer; transition: color 140ms ease, background 140ms ease; }
   .compact-mode:hover, .settings-button:hover, .settings-button.active { color: var(--workspace-accent); background: var(--workspace-subtle); }
   .inspector-button:hover, .inspector-button.active { color: var(--workspace-accent); background: var(--workspace-subtle); }
-  .settings-scrim { position: fixed; z-index: 30; inset: 0; display: flex; justify-content: flex-end; background: rgba(8, 17, 13, .38); }
-  .workspace-settings { width: min(430px, calc(100vw - 72px)); height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); color: var(--workspace-text); background: var(--workspace-raised); box-shadow: -18px 0 52px rgba(9, 23, 16, .16); }
+  .settings-scrim { position: fixed; z-index: 30; inset: 0; display: flex; justify-content: flex-end; background: rgba(8, 17, 13, .36); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  .workspace-settings { width: min(430px, calc(100vw - 72px)); height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 94%, transparent); backdrop-filter: blur(22px) saturate(155%); -webkit-backdrop-filter: blur(22px) saturate(155%); box-shadow: -20px 0 56px rgba(9, 23, 16, .18); }
   .workspace-settings > header { min-height: 72px; padding: 14px 16px 13px 19px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--workspace-line); }
   .workspace-settings > header > span { min-width: 0; flex: 1; display: grid; gap: 3px; }
   .workspace-settings > header strong { color: var(--workspace-strong); font-size: 14px; letter-spacing: -.02em; }
@@ -4247,6 +4411,11 @@
   .settings-group[open] > summary::after { transform: rotate(225deg) translate(-1px, 0); }
   .settings-section-content { padding-bottom: 18px; }
   .settings-loading-hint { margin: 3px 0 9px; color: var(--workspace-muted); font-size: 10px; line-height: 1.4; }
+  .settings-skel-list { display: grid; gap: 6px; padding: 4px 0 8px; }
+  .settings-skel-row { min-height: 48px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid color-mix(in srgb, var(--workspace-line) 55%, transparent); }
+  .settings-skel-row:last-child { border-bottom: 0; }
+  .settings-skel-row .lume-skel { animation-delay: var(--skel-delay, 0ms); }
+  .settings-skel-copy { flex: 1; min-width: 0; display: grid; gap: 6px; }
   .settings-hint { margin: 2px 0 10px; color: var(--workspace-muted); font-size: 10px; line-height: 1.5; }
   .accent-setting { margin-top: 7px; }
   .wallpaper-setting { position: relative; max-width: 100%; overflow: hidden; }
@@ -4265,11 +4434,22 @@
   .workspace-setting-row:last-child { border-bottom: 0; }
   .setting-action { height: 26px; padding: 0 10px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-strong); background: var(--workspace-raised); font: 650 10px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
   .setting-action:hover { border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); color: var(--workspace-accent); }
+  .composer-triggers-setting { border-bottom: 0; min-height: 44px; }
+  .composer-triggers-grid { padding: 2px 0 10px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; border-bottom: 1px solid color-mix(in srgb, var(--workspace-line) 62%, transparent); }
+  .composer-trigger-field { min-width: 0; padding: 7px 8px; display: grid; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 9px; background: var(--workspace-subtle); }
+  .composer-trigger-field > span { overflow: hidden; color: var(--workspace-muted); font-size: 9.5px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+  .composer-trigger-field > input { width: 100%; min-width: 0; height: 28px; padding: 0 6px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-accent); background: var(--workspace-raised); font: 780 13px/1 var(--lume-font-code, ui-monospace, monospace); text-align: center; }
+  .composer-trigger-field > input:focus-visible { outline: 2px solid color-mix(in srgb, var(--workspace-accent) 65%, transparent); outline-offset: 1px; }
+  .settings-trigger-error { margin: 6px 0 2px; color: #d85c64; font-size: 10px; line-height: 1.4; }
   .workspace-setting-row > span { min-width: 0; flex: 1; display: grid; gap: 2px; }
   .workspace-setting-row > span strong { color: var(--workspace-strong); font-size: 10px; font-weight: 730; }.workspace-setting-row > span small { color: var(--workspace-muted); font-size: 10px; line-height: 1.35; }
-  .workspace-switch { position: relative; width: 34px; height: 20px; flex: 0 0 auto; appearance: none; border: 1px solid var(--workspace-line); border-radius: 10px; background: var(--workspace-subtle); cursor: pointer; transition: border-color 140ms ease, background 180ms ease; }
-  .workspace-switch::after { position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--workspace-muted); content: ""; transition: background 140ms ease, transform 220ms cubic-bezier(.16, 1, .3, 1); }
-  .workspace-switch:checked { border-color: transparent; background: var(--workspace-accent); }.workspace-switch:checked::after { background: #f7fbf8; transform: translateX(14px); }.workspace-switch:disabled { cursor: wait; opacity: .58; }
+  .workspace-switch { position: relative; width: 36px; height: 21px; flex: 0 0 auto; appearance: none; border: 1px solid var(--workspace-line); border-radius: 999px; background: var(--workspace-subtle); cursor: pointer; transition: border-color 180ms ease, background-color 220ms var(--lume-ease-apple); }
+  .workspace-switch::after { position: absolute; top: 2px; left: 2px; width: 15px; height: 15px; border-radius: 999px; background: #fff; box-shadow: 0 1px 4px rgba(10, 22, 16, .24); content: ""; transition: transform 260ms var(--lume-ease-spring), width 160ms var(--lume-ease-apple), background-color 160ms ease; }
+  .workspace-switch:active:not(:disabled)::after { width: 18px; }
+  .workspace-switch:checked { border-color: transparent; background: var(--workspace-accent); }
+  .workspace-switch:checked::after { background: #fff; transform: translateX(15px); }
+  .workspace-switch:checked:active:not(:disabled)::after { transform: translateX(12px); }
+  .workspace-switch:disabled { cursor: wait; opacity: .58; }
   .settings-range { width: 120px; accent-color: var(--workspace-accent); }
   .group-label { display: block; margin: 8px 0 5px; color: var(--workspace-faint); font-size: 10px; font-weight: 780; letter-spacing: .07em; text-transform: uppercase; }
   .agent-setup-host { --agent-setup-font: 10px; padding: 2px 0 6px; color: var(--workspace-text); }
@@ -4338,7 +4518,7 @@
   .session-launcher > button:active { transform: scale(.94); }
   .session-launcher > button :global(svg) { transition: transform 180ms cubic-bezier(.16, 1, .3, 1); }
   .session-launcher > button.active :global(svg) { transform: rotate(45deg); }
-  .session-launcher-popover { position: fixed; z-index: 1000; box-sizing: border-box; padding: 10px; overflow-y: auto; border: 1px solid var(--workspace-line); border-radius: 12px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 16px 42px rgba(8, 18, 13, .19); }
+  .session-launcher-popover { position: fixed; z-index: 1000; box-sizing: border-box; padding: 10px; overflow-y: auto; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 18px 46px rgba(8, 18, 13, .22); }
   .session-launcher-popover > strong { display: block; margin: 1px 3px 9px; color: var(--workspace-strong); font-size: 10px; }
   .launcher-agent { border-top: 1px solid var(--workspace-line); }
   .launcher-agent-row { min-height: 44px; display: flex; align-items: center; gap: 5px; }
@@ -4360,7 +4540,9 @@
   .launcher-session-copy { min-width: 0; display: grid; gap: 2px; }
   .launcher-resume-list strong { overflow: hidden; color: var(--workspace-strong); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
   .launcher-resume-list small { overflow: hidden; color: var(--workspace-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-  .launcher-loading-note { min-height: 30px; display: flex; align-items: center; gap: 7px; color: var(--workspace-muted); font-size: 10px; }
+  .launcher-resume-skel { padding: 3px 0; display: grid; gap: 4px; }
+  .launcher-resume-skel-row { min-height: 36px; padding: 6px 7px; display: grid; align-content: center; gap: 5px; border-radius: 7px; }
+  .launcher-resume-skel-row .lume-skel { animation-delay: var(--skel-delay, 0ms); }
   .session-launcher-popover p { margin: 8px 3px; color: var(--workspace-muted); font-size: 10px; line-height: 1.45; }
   .session-filters { margin: 0 11px 10px; padding: 3px; display: grid; grid-template-columns: minmax(0, .7fr) minmax(0, 1fr) minmax(0, 1.4fr); border: 1px solid var(--workspace-line); border-radius: 9px; background: color-mix(in srgb, var(--workspace-sidebar) 76%, var(--workspace-bg)); }
   .session-filters button { min-width: 0; height: 25px; padding: 0 5px; overflow: hidden; border: 0; border-radius: 6px; color: var(--workspace-muted); background: transparent; font-size: 10px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: color 140ms ease, background 140ms ease, transform 180ms cubic-bezier(.16, 1, .3, 1); }
@@ -4500,10 +4682,11 @@
   .internal-heading { margin: 14px 7px 5px; padding-top: 11px; display: flex; align-items: center; gap: 7px; border-top: 1px solid var(--workspace-line); color: var(--workspace-faint); font-size: 10px; font-weight: 750; letter-spacing: .02em; }.internal-heading span { flex: 1; }.internal-heading small { color: var(--workspace-muted); font-size: 10px; }
   .internal-row { min-width: 0; min-height: 49px; padding: 7px 9px; display: flex; align-items: center; gap: 9px; border-radius: 9px; color: var(--workspace-muted); background: var(--workspace-subtle); }.internal-row .session-copy { gap: 3px; }.internal-live { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: var(--workspace-accent); }
   .no-results { margin: 36px 20px; color: var(--workspace-muted); font-size: 10px; text-align: center; }
-  .session-skeleton { height: 62px; margin-bottom: 4px; padding: 10px; display: flex; gap: 9px; border-radius: 12px; background: var(--workspace-subtle); }
-  .session-skeleton i { width: 32px; height: 32px; border-radius: 10px; background: var(--workspace-line); }
-  .session-skeleton span { width: 108px; height: 8px; margin-top: 5px; border-radius: 4px; background: var(--workspace-line); }
-  .session-context-menu { position: fixed; z-index: 29; width: min(214px, calc(100vw - 16px)); max-height: calc(100vh - 16px); box-sizing: border-box; padding: 8px; display: grid; gap: 7px; overflow-y: auto; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 12px 36px rgba(6, 19, 11, .2); animation: session-menu-in 130ms cubic-bezier(.16, 1, .3, 1) both; }
+  .session-skeleton { min-height: 62px; margin-bottom: 4px; padding: 9px 10px; display: flex; align-items: flex-start; gap: 9px; border-radius: 10px; }
+  .session-skeleton .lume-skel { animation-delay: var(--skel-delay, 0ms); }
+  .session-skeleton-avatar { width: 34px; height: 34px; flex: 0 0 auto; border-radius: 10px; }
+  .session-skeleton-copy { flex: 1; min-width: 0; padding-top: 2px; display: grid; gap: 6px; }
+  .session-context-menu { position: fixed; z-index: 29; width: min(214px, calc(100vw - 16px)); max-height: calc(100vh - 16px); box-sizing: border-box; padding: 8px; display: grid; gap: 7px; overflow-y: auto; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 14px 40px rgba(6, 19, 11, .22); animation: session-menu-in 150ms var(--lume-ease-apple) both; }
   .session-context-menu > strong { padding: 3px 5px 5px; overflow: hidden; color: var(--workspace-strong); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
   .session-context-menu p { margin: 0; padding: 0 5px; color: var(--workspace-muted); font-size: 10px; line-height: 1.5; }
   .session-context-rename { display: grid; gap: 7px; }
@@ -4522,7 +4705,7 @@
   .session-context-actions .primary { color: var(--workspace-raised); background: var(--workspace-accent); }
   .session-context-actions .primary:hover { color: var(--workspace-raised); background: color-mix(in srgb, var(--workspace-accent) 84%, var(--workspace-strong)); }
   .session-context-actions button:disabled { opacity: .55; cursor: wait; }
-  .workspace-stage { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 0px 0px; grid-template-rows: minmax(0, 1fr); overflow: hidden; background: transparent; transition: grid-template-columns 180ms cubic-bezier(.16, 1, .3, 1); }
+  .workspace-stage { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 0px 0px; grid-template-rows: minmax(0, 1fr); overflow: hidden; background: transparent; transition: grid-template-columns 230ms var(--lume-ease-apple); }
   .workspace-stage.inspector-open { grid-template-columns: minmax(0, 1fr) clamp(270px, 23vw, 350px) 0px; }
   .workspace-stage.review-open { grid-template-columns: minmax(340px, 38fr) 0px minmax(480px, 62fr); }
   .workspace-stage.review-open.review-wide { grid-template-columns: 0px 0px minmax(0, 1fr); }
@@ -4576,6 +4759,7 @@
   .workspace-loading .empty-mark { animation: loading-breathe 1.4s ease-in-out infinite alternate; }
   .workspace-loading-bar { width: 96px; height: 3px; overflow: hidden; border-radius: 2px; background: var(--workspace-line); }
   .workspace-loading-bar::after { display: block; width: 40%; height: 100%; border-radius: inherit; background: var(--workspace-accent); content: ""; animation: loading-slide 1.1s ease-in-out infinite; }
+  .workspace-loading-preview { width: min(280px, 72vw); margin-top: 10px; padding: 14px 16px; display: grid; gap: 9px; border: 1px solid var(--workspace-line); border-radius: 14px; background: color-mix(in srgb, var(--workspace-raised) 76%, transparent); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
   @keyframes loading-breathe { from { opacity: .45; transform: scale(.96); } to { opacity: 1; transform: scale(1); } }
   @keyframes loading-slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
   .workspace-error { position: fixed; right: 18px; bottom: 18px; max-width: 420px; margin: 0; padding: 10px 12px; border: 1px solid rgba(198, 102, 98, .28); border-radius: 10px; color: #b45c58; background: var(--workspace-pane); font-size: 10px; }
@@ -4612,6 +4796,9 @@
   .workspace.sidebar-collapsed .session-heading { padding: 5px 0 9px; flex-direction: column; justify-content: center; gap: 0; border-bottom: 1px solid var(--workspace-line); }
   .workspace.sidebar-collapsed .session-launcher, .workspace.sidebar-collapsed .heading-actions { margin: 0; }
   .workspace.sidebar-collapsed .session-list { padding: 7px 3px 12px; }
+  .workspace.sidebar-collapsed .session-skeleton { min-height: 44px; padding: 5px; justify-content: center; align-items: center; }
+  .workspace.sidebar-collapsed .session-skeleton-avatar { width: 28px; height: 28px; }
+  .workspace.sidebar-collapsed .session-skeleton-copy { display: none; }
   .workspace.sidebar-collapsed .session-row { height: 44px; }
   .workspace.sidebar-collapsed .session-select { min-height: 44px; padding: 5px; gap: 0; align-items: center; justify-content: center; }
   .workspace.sidebar-collapsed .session-icon :global(.thread-avatar) { transform: scale(.8); }

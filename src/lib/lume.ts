@@ -112,6 +112,12 @@ export const defaultPreferences: Preferences = {
     pauseOnRateLimit: true,
     minimumRateLimitRemainingPercent: 10,
   },
+  composerTriggers: {
+    chats: "@",
+    files: "#",
+    commands: "/",
+  },
+  confirmChatHandoffs: false,
   globalShortcut: "Ctrl+Shift+Space",
   openShortcut: "Ctrl+Alt+Shift+L",
   newSessionShortcut: "Ctrl+Alt+Shift+N",
@@ -491,6 +497,98 @@ export async function submitPrompt(
   delivery: PromptDelivery = "new_turn",
 ): Promise<void> {
   await invoke("submit_prompt", { sessionId, prompt, attachments, delivery });
+}
+
+export type ChatMentionMode = "auto" | "context" | "direct";
+
+export interface ChatMentionInput {
+  sessionId: string;
+  mode: ChatMentionMode;
+}
+
+export interface PreparedChatMentions {
+  transport: string;
+  delegatableCount: number;
+  redactions: number;
+  skipped: number;
+}
+
+export type ChatHandoffStatus =
+  | "pending_confirmation"
+  | "sent"
+  | "failed"
+  | "dismissed";
+
+export interface ChatHandoffRecord {
+  id: string;
+  sourceSessionId: string;
+  sourceName: string;
+  sourceSeed: string;
+  targetSessionId: string;
+  targetName: string;
+  targetSeed: string;
+  instruction: string;
+  status: ChatHandoffStatus;
+  direct: boolean;
+  chainDepth: number;
+  sourceResultId?: string | null;
+  error?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export async function prepareChatMentions(
+  sourceSessionId: string,
+  mentions: ChatMentionInput[],
+  budget: number,
+): Promise<PreparedChatMentions> {
+  return invoke<PreparedChatMentions>("prepare_chat_mentions", {
+    sourceSessionId,
+    mentions,
+    budget: Math.max(0, Math.round(budget)),
+  });
+}
+
+export async function sendChatHandoff(
+  sourceSessionId: string,
+  targetSessionId: string,
+  instruction: string,
+  includeContext = true,
+): Promise<ChatHandoffRecord> {
+  return invoke<ChatHandoffRecord>("send_chat_handoff", {
+    sourceSessionId,
+    targetSessionId,
+    instruction,
+    includeContext,
+  });
+}
+
+export async function confirmChatHandoff(
+  handoffId: string,
+  instruction?: string,
+): Promise<ChatHandoffRecord> {
+  return invoke<ChatHandoffRecord>("confirm_chat_handoff", {
+    handoffId,
+    instruction: instruction ?? null,
+  });
+}
+
+export async function dismissChatHandoff(handoffId: string): Promise<ChatHandoffRecord> {
+  return invoke<ChatHandoffRecord>("dismiss_chat_handoff", { handoffId });
+}
+
+export async function listChatHandoffs(sessionId?: string): Promise<ChatHandoffRecord[]> {
+  if (!inDesktop()) return [];
+  return invoke<ChatHandoffRecord[]>("list_chat_handoffs", { sessionId: sessionId ?? null });
+}
+
+export async function onChatHandoffsChanged(
+  handler: (record: ChatHandoffRecord) => void,
+): Promise<() => void> {
+  if (!inDesktop()) return () => {};
+  return listen<ChatHandoffRecord>("lume://chat-handoffs-changed", ({ payload }) => {
+    handler(payload);
+  });
 }
 
 /** Opens a file the agent cited; the Rust side only allows plain files inside the session's folder. */

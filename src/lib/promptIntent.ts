@@ -25,8 +25,13 @@ export function promptIntentHint(intent: PromptIntent, pt: boolean): string {
 }
 
 /** `/todo fix login` → the intent and the request without the command. */
-export function parsePromptIntent(value: string): { intent: PromptIntent; body: string } | null {
-  const match = /^\/(todo|goal|planning)(?:\s+([\s\S]*))?$/i.exec(value.trim());
+export function parsePromptIntent(
+  value: string,
+  commandTrigger = "/",
+): { intent: PromptIntent; body: string } | null {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith(commandTrigger)) return null;
+  const match = /^(todo|goal|planning)(?:\s+([\s\S]*))?$/i.exec(trimmed.slice(commandTrigger.length));
   if (!match) return null;
   return { intent: match[1].toLowerCase() as PromptIntent, body: (match[2] ?? "").trim() };
 }

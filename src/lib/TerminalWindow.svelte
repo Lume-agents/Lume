@@ -10,7 +10,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import type { AgentSession, DockPreviewEvent, DockSide, PermissionAction, Preferences, PromptAttachmentInput, QuestionAnswer, SessionActivity, SessionNote, TerminalWindowState, WorkflowGroupDefinition, WorkflowRole, WorkflowRoleContract, WorkflowStepDefinition } from "$lib/domain";
+  import type { AgentSession, ComposerTriggers, DockPreviewEvent, DockSide, PermissionAction, Preferences, PromptAttachmentInput, QuestionAnswer, SessionActivity, SessionNote, TerminalWindowState, WorkflowGroupDefinition, WorkflowRole, WorkflowRoleContract, WorkflowStepDefinition } from "$lib/domain";
   import type { HubSession, WorkItemStatus } from "$lib/hubProtocol";
   import BrandIcon from "$lib/BrandIcon.svelte";
   import LumeSelect from "$lib/LumeSelect.svelte";
@@ -150,6 +150,7 @@
     type WorkspacePromptIndexEntry,
   } from "$lib/lume";
   import { applyMention, mentionAtCaret, parentMention, type MentionQuery } from "$lib/promptMentions";
+  import { defaultComposerTriggers, normalizeComposerTriggers } from "$lib/composerTriggers";
   import { caretOnEdgeLine, emptyPromptHistory, historyEntries, stepPromptHistory } from "$lib/promptHistory";
   import { linkAtIndex, splitLinks } from "$lib/links";
 
@@ -290,6 +291,8 @@
   const tabScrollPositions: Partial<Record<TerminalTab, number>> = {};
   let language = $state<Language>("en");
   let darkMode = $state<boolean | undefined>(undefined);
+  let composerTriggers = $state<ComposerTriggers>({ ...defaultComposerTriggers });
+  let availableSessions = $state<HubSession[]>([]);
   let workflowGroups = $state<WorkflowGroupDefinition[]>([]);
   let workflowTerminals = $state<TerminalWindowState[]>([]);
   let workflowDraft = $state<WorkflowGroupDefinition | null>(null);
@@ -904,8 +907,8 @@
   }
 
   async function refreshMention() {
-    const mention = promptInput && session ? mentionAtCaret(prompt, promptInput.selectionStart ?? prompt.length) : null;
-    if (!mention || !session) {
+    const mention = promptInput && session ? mentionAtCaret(prompt, promptInput.selectionStart ?? prompt.length, composerTriggers) : null;
+    if (!mention || mention.kind !== "file" || !session) {
       if (activeMention) closeMention();
       return;
     }
@@ -1593,6 +1596,8 @@
       codeFont = nextPreferences.codeFont;
       void applyInterfaceScale(nextPreferences.interfaceScale);
       workflowGroups = nextPreferences.workflowGroups;
+      composerTriggers = normalizeComposerTriggers(nextPreferences.composerTriggers);
+      void loadHubSnapshot().then((snapshot) => { availableSessions = snapshot.sessions; }).catch(() => undefined);
       workflowTerminals = nextWorkflowTerminals;
       displayBackend = nextDisplayBackend;
       terminalVisible = nextTerminalVisible;
@@ -1692,6 +1697,7 @@
         codeFont = payload.codeFont;
         void applyInterfaceScale(payload.interfaceScale);
         workflowGroups = payload.workflowGroups;
+        composerTriggers = normalizeComposerTriggers(payload.composerTriggers);
       });
       stopDockPreview = await listen<DockPreviewEvent>("lume://terminal-dock-preview", ({ payload }) => {
         const relevant = payload.preview &&
@@ -3683,7 +3689,7 @@
       >
         {#if activeTab === "chat"}
           <div class="terminal-pane workspace-tokens" class:dark={effectiveDark}>
-            <WorkspaceSessionPane {session} {language} header={false} focused visible onOpenReview={() => void selectTab("changes")} />
+            <WorkspaceSessionPane {session} {language} header={false} focused visible {availableSessions} {composerTriggers} onOpenReview={() => void selectTab("changes")} />
           </div>
         {:else if activeTab === "changes"}
           <section class="changes-panel">

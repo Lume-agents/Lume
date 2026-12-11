@@ -95,24 +95,39 @@
 
     <h2>{client.tr("This device", "Este aparelho")}</h2>
     <div class="group">
-      <div class="row">
-        <span>
-          <strong>{client.device?.name ?? client.tr("Paired phone", "Celular pareado")}</strong>
-          <small>{client.transport === "relay" ? client.tr("Connected via Relay (outside local network)", "Conectado via Relay (fora da rede local)") : client.apiBase || (client.hasRelay ? client.tr("Relay ready", "Relay pronto") : "")}</small>
-          {#if client.hasRelay && client.transport !== "relay"}
-            <small>{client.tr("Relay fallback ready for mobile data", "Fallback via Relay pronto para dados móveis")}</small>
-          {/if}
-        </span>
-      </div>
-      <div class="block">
-        <span class="label">{client.tr("Allowed from this phone", "Permitido neste celular")}</span>
-        <div class="scopes">
-          {#each scopeNames as [scope, label] (scope)}
-            <span class:on={client.scopes.includes(scope)} class="scope"><LumeIcon name={client.scopes.includes(scope) ? "check" : "close"} size={12} />{label}</span>
-          {/each}
+      {#if client.initialLoading && !client.device}
+        <div class="row device-skel" aria-busy="true">
+          <div class="skel skel-dev-name"></div>
+          <div class="skel skel-dev-sub"></div>
         </div>
-        <small class="hint">{client.tr("Change these in Lume on your computer, under Mobile access.", "Mude isso no Lume do computador, em Acesso pelo celular.")}</small>
-      </div>
+        <div class="block device-skel">
+          <div class="skel skel-dev-label"></div>
+          <div class="scopes">
+            <span class="skel skel-pill skel-scope"></span>
+            <span class="skel skel-pill skel-scope"></span>
+            <span class="skel skel-pill skel-scope"></span>
+          </div>
+        </div>
+      {:else}
+        <div class="row">
+          <span>
+            <strong>{client.device?.name ?? client.tr("Paired phone", "Celular pareado")}</strong>
+            <small>{client.transport === "relay" ? client.tr("Connected via Relay (outside local network)", "Conectado via Relay (fora da rede local)") : client.apiBase || (client.hasRelay ? client.tr("Relay ready", "Relay pronto") : "")}</small>
+            {#if client.hasRelay && client.transport !== "relay"}
+              <small>{client.tr("Relay fallback ready for mobile data", "Fallback via Relay pronto para dados móveis")}</small>
+            {/if}
+          </span>
+        </div>
+        <div class="block">
+          <span class="label">{client.tr("Allowed from this phone", "Permitido neste celular")}</span>
+          <div class="scopes">
+            {#each scopeNames as [scope, label] (scope)}
+              <span class:on={client.scopes.includes(scope)} class="scope"><LumeIcon name={client.scopes.includes(scope) ? "check" : "close"} size={12} />{label}</span>
+            {/each}
+          </div>
+          <small class="hint">{client.tr("Change these in Lume on your computer, under Mobile access.", "Mude isso no Lume do computador, em Acesso pelo celular.")}</small>
+        </div>
+      {/if}
       <button class="row danger" type="button" onclick={() => void disconnect()}><strong>{client.tr("Disconnect this phone", "Desconectar este celular")}</strong></button>
     </div>
 
@@ -148,6 +163,12 @@
   .group.spaced { margin-top: 10px; }
   .group { overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 18px; background: var(--workspace-raised); }
   .row, .block { width: 100%; min-height: 56px; padding: 12px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 0; border-bottom: 1px solid var(--workspace-line); color: var(--workspace-strong); background: transparent; text-align: left; }
+  button.row:active { transform: none; opacity: 1; background: var(--workspace-subtle); }
+  .device-skel { display: grid; justify-content: stretch; gap: 8px; }
+  .skel-dev-name { width: 46%; height: 14px; border-radius: 7px; }
+  .skel-dev-sub { width: 68%; height: 11px; border-radius: 6px; }
+  .skel-dev-label { width: 40%; height: 12px; border-radius: 6px; }
+  .skel-scope { width: 84px; height: 28px; }
   .block { display: grid; justify-content: stretch; }
   .group > :last-child { border-bottom: 0; }
   .row > span { min-width: 0; display: grid; gap: 2px; }
@@ -168,10 +189,12 @@
   .segmented button { height: 38px; padding: 0 11px; border: 0; border-radius: 9px; color: var(--workspace-muted); background: transparent; font-size: 13px; font-weight: 680; }
   .segmented button.on { color: var(--workspace-strong); background: var(--workspace-raised); box-shadow: 0 1px 3px rgba(0, 0, 0, .18); }
   select { max-width: 52%; height: 36px; padding: 0 10px; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-strong); background: var(--workspace-bg); font-size: 14px; }
-  .switch { position: relative; width: 46px; height: 28px; flex: 0 0 auto; border-radius: 999px; background: color-mix(in srgb, var(--workspace-muted) 35%, transparent); transition: background 160ms ease; }
-  .switch::after { position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .3); content: ""; transition: transform 180ms cubic-bezier(.2, .8, .2, 1); }
+  .switch { position: relative; width: 48px; height: 28px; flex: 0 0 auto; border-radius: 999px; background: color-mix(in srgb, var(--workspace-muted) 35%, transparent); transition: background 220ms var(--ease-ios); }
+  .switch::after { position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .28); content: ""; transition: transform 240ms var(--ease-spring), width 160ms var(--ease-ios); }
   .switch.on { background: var(--workspace-accent); }
-  .switch.on::after { transform: translateX(18px); }
+  .switch.on::after { transform: translateX(20px); }
+  button.toggle:active .switch::after { width: 25px; }
+  button.toggle:active .switch.on::after { transform: translateX(17px); }
   .scopes { display: flex; flex-wrap: wrap; gap: 6px; }
   .scope { height: 30px; padding: 0 10px; display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; color: var(--workspace-faint); background: var(--workspace-subtle); font-size: 12.5px; font-weight: 650; }
   .scope.on { color: var(--workspace-accent); background: var(--workspace-accent-soft); }

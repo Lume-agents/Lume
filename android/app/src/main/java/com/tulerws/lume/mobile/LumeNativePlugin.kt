@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.Call
 import okhttp3.Callback
@@ -361,12 +362,32 @@ class LumeNativePlugin : Plugin() {
         requestBody: JSONObject,
     ) {
         val activeRelay = relayConnection
-        if ((activeRelay != null && activeRelay.isAuthenticated) || !config.hasGateway) {
-            if (activeRelay == null || !activeRelay.isAuthenticated) {
-                rejectOnMain(pluginCall, "Relay is not connected yet.", "REQUEST_FAILED")
+        val preferRelay = (activeRelay != null && activeRelay.isAuthenticated)
+            || !config.hasGateway
+            || (config.hasRelay && !isLocalNetworkAvailable())
+        if (preferRelay) {
+            if (activeRelay != null && activeRelay.isAuthenticated) {
+                sendSecureRequestOverRelay(activeRelay, pluginCall, method, path, requestBody)
                 return
             }
-            sendSecureRequestOverRelay(activeRelay, pluginCall, method, path, requestBody)
+            storageScope.launch {
+                val deadline = System.currentTimeMillis() + 7_500L
+                while (System.currentTimeMillis() < deadline) {
+                    val ready = relayConnection
+                    if (ready != null && ready.isAuthenticated) {
+                        sendSecureRequestOverRelay(ready, pluginCall, method, path, requestBody)
+                        return@launch
+                    }
+                    if (desiredConfig != config) break
+                    delay(80)
+                }
+                val stillConnecting = connectionState in setOf("connecting", "authenticating", "reconnecting")
+                rejectOnMain(
+                    pluginCall,
+                    if (stillConnecting) "Still connecting via Relay…" else "Relay is not connected yet.",
+                    if (stillConnecting) "RELAY_CONNECTING" else "REQUEST_FAILED",
+                )
+            }
             return
         }
         val requestNonce = randomValue(16)

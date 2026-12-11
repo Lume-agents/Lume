@@ -25,9 +25,57 @@
 </nav>
 
 <style>
-  .mobile-nav { padding: 6px 10px calc(var(--safe-bottom) + 6px); display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; border-top: 1px solid var(--workspace-line); background: color-mix(in srgb, var(--workspace-sidebar) 92%, transparent); backdrop-filter: blur(14px); }
-  button { min-height: 54px; padding: 6px 4px; display: grid; justify-items: center; align-content: center; gap: 3px; border: 0; border-radius: 14px; color: var(--workspace-muted); background: transparent; font-size: 11.5px; font-weight: 650; }
-  button.active { color: var(--workspace-accent); background: var(--workspace-accent-soft); }
-  .icon { position: relative; display: grid; place-items: center; }
-  .badge { position: absolute; top: -5px; right: -9px; min-width: 17px; height: 17px; padding: 0 4px; display: grid; place-items: center; border: 2px solid var(--workspace-sidebar); border-radius: 999px; color: #1b1406; background: #e0a84a; font: 800 10px/1 var(--lume-font-ui, sans-serif); font-style: normal; }
+  .mobile-nav {
+    padding: 6px 10px calc(var(--safe-bottom) + 6px);
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    border-top: 1px solid color-mix(in srgb, var(--workspace-line) 82%, transparent);
+    background: color-mix(in srgb, var(--workspace-sidebar) 84%, transparent);
+    backdrop-filter: blur(22px) saturate(160%);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+  }
+  button {
+    min-height: 54px;
+    padding: 6px 4px;
+    display: grid;
+    justify-items: center;
+    align-content: center;
+    gap: 3px;
+    border: 0;
+    border-radius: 15px;
+    color: var(--workspace-muted);
+    background: transparent;
+    font-size: 11.5px;
+    font-weight: 650;
+  }
+  button.active {
+    color: var(--workspace-accent);
+    background: var(--workspace-accent-soft);
+  }
+  button.active .icon {
+    transform: translateY(-1px) scale(1.06);
+  }
+  .icon {
+    position: relative;
+    display: grid;
+    place-items: center;
+    transition: transform 240ms var(--ease-spring);
+  }
+  .badge {
+    position: absolute;
+    top: -5px;
+    right: -9px;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 4px;
+    display: grid;
+    place-items: center;
+    border: 2px solid var(--workspace-sidebar);
+    border-radius: 999px;
+    color: #1b1406;
+    background: #e0a84a;
+    font: 800 10px/1 var(--lume-font-ui, sans-serif);
+    font-style: normal;
+  }
 </style>

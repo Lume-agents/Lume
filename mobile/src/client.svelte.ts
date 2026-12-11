@@ -6,7 +6,7 @@ import type { CodexThreadModelSettings, PathMention } from "$lib/lume";
 import { decodeBytes, decryptPayload, encodeBytes, encryptPayload, keyFromSecret, randomBytes, type Envelope } from "./crypto";
 import { ed25519PublicKey, generateEd25519Seed } from "./ed25519";
 import { isNativeShell, nativePlatform, plugin, realtimePlugin, updaterPlugin, type MonitoringStatus, type RealtimeState } from "./native";
-import { pairingIntentUrl, parsePairingTarget, suggestedDeviceName, type PairingTarget } from "./pairing";
+import { formatPairingFailure, isRelayConnectingError, isTransportNetworkError, pairingIntentUrl, parsePairingTarget, suggestedDeviceName, type PairingTarget } from "./pairing";
 import { isAllowedRelayUrl, MobileRelayClient, pairOverRelay, RelayHttpError } from "./relay";
 import type { PreparedImage } from "./images";
 import { usageResetNotice } from "./usageReset";
@@ -97,7 +97,8 @@ export class MobileClient {
   pairing = $state(false);
   pairMessage = $state("");
   installPromptDismissed = $state(false);
-  connection = $state<{ state: "online" | "offline" | "idle"; label: string }>({ state: "idle", label: "Starting" });
+  connection = $state<{ state: "online" | "connecting" | "offline" | "idle"; label: string }>({ state: "idle", label: "Starting" });
+  initialLoading = $state(false);
   banner = $state<Banner | null>(null);
 
   // What the desktop reports.
@@ -115,6 +116,7 @@ export class MobileClient {
   background = $state(read(keys.background) === "on");
 
   // Updates of the mobile app itself.
+  appVersion = $state(typeof __LUME_MOBILE_VERSION__ === "string" ? __LUME_MOBILE_VERSION__ : "");
   update = $state<{ busy: boolean; detail: string; version: string; available: string | null; managed: boolean }>({ busy: false, detail: "", version: "", available: null, managed: false });
   /** A screen the app asks to show (an update notification opens Settings). */
   requestedView = $state<string | null>(null);
@@ -138,6 +140,7 @@ export class MobileClient {
   private lanProbeInFlight = false;
   private lastSequence = 0;
   private realtimeConnected = false;
+  private realtimeConnecting = false;
   private realtimeListeners = false;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private bannerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -163,11 +166,16 @@ export class MobileClient {
   constructor() {
     const params = new URLSearchParams(location.hash.slice(1) || location.search);
     this.pairingCode = params.get("code");
+    const explicitGateway = params.get("gateway");
     const relay = params.get("relay");
     const room = params.get("room");
     if (relay && room && isAllowedRelayUrl(relay)) {
       this.relayUrl = relay.replace(/\/+$/, "");
       this.relayRoom = room;
+      if (this.pairingCode && !explicitGateway) this.apiBase = "";
+    }
+    if (explicitGateway && /^https?:\/\//.test(explicitGateway)) {
+      this.apiBase = explicitGateway.replace(/\/+$/, "");
     }
   }
 
@@ -261,6 +269,18 @@ export class MobileClient {
       : this.tr("Connected", "Conectado");
   }
 
+  private connectingLabel(reconnecting = false) {
+    const viaRelay = this.transport === "relay" || (this.hasRelay && (!this.apiBase.startsWith("http://") || this.isOnCellular()));
+    if (reconnecting) {
+      return viaRelay
+        ? this.tr("Reconnecting (Relay)…", "Reconectando (Relay)…")
+        : this.tr("Reconnecting…", "Reconectando…");
+    }
+    return viaRelay
+      ? this.tr("Connecting (Relay)…", "Conectando (Relay)…")
+      : this.tr("Connecting…", "Conectando…");
+  }
+
   private getOrCreateRelaySeed(): Uint8Array {
     const stored = read(keys.relaySeed);
     if (stored) {
@@ -351,7 +371,7 @@ export class MobileClient {
             this.webRelay = null;
             this.realtimeConnected = false;
             if (this.paired) {
-              this.connection = { state: "offline", label: this.tr("Reconnecting", "Reconectando") };
+              this.connection = { state: "connecting", label: this.connectingLabel(true) };
               clearTimeout(this.pollTimer);
               this.pollTimer = setTimeout(() => void this.poll(), 1_500);
             }
@@ -361,7 +381,7 @@ export class MobileClient {
           if (!online) {
             this.connection = { state: "offline", label: this.tr("Computer offline", "Computador offline") };
           } else if (this.webRelay === client) {
-            this.connection = { state: "offline", label: this.tr("Reconnecting", "Reconectando") };
+            this.connection = { state: "connecting", label: this.connectingLabel(true) };
           }
         },
       });
@@ -420,6 +440,11 @@ export class MobileClient {
       .finally(() => clearTimeout(timer));
   }
 
+  private isOnCellular() {
+    const connection = (navigator as Navigator & { connection?: { type?: string } }).connection;
+    return connection?.type === "cellular";
+  }
+
   private async securePair(body: { code: string | null; deviceName: string }, timeoutMs?: number) {
     const key = await keyFromSecret(this.pairingCode || body.code || "");
     const relayPublicKey = await this.getRelayPublicKeyB64();
@@ -432,7 +457,11 @@ export class MobileClient {
       method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(envelope),
     }, timeoutMs);
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error?.message || `Lume returned ${response.status}`);
+    if (!response.ok) {
+      const err = new Error(payload.error?.message || `Lume returned ${response.status}`) as Error & { status?: number };
+      err.status = response.status;
+      throw err;
+    }
     return decryptPayload<any>(key, payload as Envelope, "lume-pair-response-v1");
   }
 
@@ -499,35 +528,40 @@ export class MobileClient {
     if (realtime && path !== "/api/v1/pair") return realtime.request({ method, path, body: body ?? {} });
     if (path === "/api/v1/pair") {
       const pairBody = body as { code: string | null; deviceName: string };
-      if (this.apiBase.startsWith("http://")) {
-        try {
-          return await this.securePair(pairBody, this.hasRelay ? 3_500 : undefined);
-        } catch (error) {
-          if (this.hasRelay && this.isNetworkFailure(error)) {
-            return await this.pairViaRelay(pairBody);
+      if (this.hasRelay) {
+        if (this.apiBase.startsWith("http://") && !this.isOnCellular()) {
+          try {
+            return await this.securePair(pairBody, 2_000);
+          } catch (error) {
+            if (typeof (error as { status?: number })?.status !== "number") {
+              this.pairMessage = this.tr("Local network unavailable — connecting via Relay…", "Rede local indisponível — conectando via Relay…");
+              return await this.pairViaRelay(pairBody);
+            }
+            throw error;
           }
-          throw error;
         }
-      }
-      if (this.hasRelay && !this.apiBase) {
+        this.pairMessage = this.tr("Connecting via Relay…", "Conectando via Relay…");
         return await this.pairViaRelay(pairBody);
+      }
+      if (this.apiBase.startsWith("http://")) {
+        return await this.securePair(pairBody);
       }
     }
     if (this.webRelay?.connected) {
       return this.relayApi(path, method, body);
     }
+    if (this.hasRelay && (this.isOnCellular() || !this.apiBase.startsWith("http://"))) {
+      return this.relayApi(path, method, body);
+    }
     if (this.apiBase.startsWith("http://")) {
       try {
-        return await this.secureApi(path, method, body, this.hasRelay ? 4_000 : undefined);
+        return await this.secureApi(path, method, body, this.hasRelay ? 3_500 : undefined);
       } catch (error) {
         if (this.hasRelay && this.isNetworkFailure(error)) {
           return await this.relayApi(path, method, body);
         }
         throw error;
       }
-    }
-    if (!this.apiBase && this.hasRelay) {
-      return this.relayApi(path, method, body);
     }
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
@@ -541,10 +575,7 @@ export class MobileClient {
   }
 
   private isNetworkFailure(error: unknown) {
-    const status = (error as { status?: number })?.status;
-    if (typeof status === "number") return false;
-    const detail = String((error as Error)?.message || error);
-    return (error as Error)?.name === "AbortError" || /failed to fetch|networkerror|load failed|abort|timeout|timed out/i.test(detail);
+    return isTransportNetworkError(error);
   }
 
   async command(command: CommandInput, { refresh = true } = {}): Promise<HubCommandResponse> {
@@ -605,6 +636,8 @@ export class MobileClient {
     this.relaySyncInFlight = false;
     this.nativeCredentials = false;
     this.realtimeConnected = false;
+    this.realtimeConnecting = false;
+    this.initialLoading = false;
     this.usageEventsSeeded = false;
     this.seenUsageResets.clear();
     this.transportKey = undefined;
@@ -642,18 +675,23 @@ export class MobileClient {
   }
 
   private async showDashboard() {
-    this.phase = "loading";
+    this.initialLoading = !this.snapshot;
+    this.connection = { state: "connecting", label: this.connectingLabel(false) };
+    this.hideBanner("connection");
+    // Enter the app shell immediately so skeleton states render smoothly instead of a jarring flash.
+    this.phase = "app";
     await Promise.race([
       this.syncNotificationPreference(),
       new Promise((_, reject) => setTimeout(() => reject(new Error("Native monitoring startup timed out")), 2_000)),
     ]).catch(() => undefined);
     await Promise.race([this.initializeRealtime(), new Promise((resolve) => setTimeout(() => resolve(false), 4_000))]);
-    await this.refresh();
-    this.phase = "app";
+    if (!this.snapshot || !this.device) {
+      await this.refresh({ silentConnecting: true });
+    }
     void this.poll();
   }
 
-  async refresh() {
+  async refresh({ silentConnecting = false } = {}) {
     try {
       const [snapshot, device] = await Promise.all([this.api("/api/v1/snapshot"), this.api("/api/v1/me")]);
       this.device = device;
@@ -661,9 +699,16 @@ export class MobileClient {
       if (this.transport === "lan") void this.syncRelayRegistration();
       void this.loadDesktopAppearance();
       this.cached = false;
+      this.initialLoading = false;
       this.connection = { state: "online", label: this.connectedLabel() };
       this.hideBanner("connection");
     } catch (error) {
+      if (isRelayConnectingError(error) || (silentConnecting && this.realtimeConnecting)) {
+        this.connection = { state: "connecting", label: this.connectingLabel(Boolean(this.snapshot)) };
+        this.hideBanner("connection");
+        return;
+      }
+      this.initialLoading = false;
       this.connection = { state: "offline", label: this.tr("Offline", "Offline") };
       this.showBanner((error as Error).message, "error", "connection");
     }
@@ -675,6 +720,11 @@ export class MobileClient {
       this.pollTimer = setTimeout(() => void this.poll(), 10_000);
       return;
     }
+    // While Android's native realtime service is actively connecting/reconnecting, let it finish quietly.
+    if (this.realtimeConnecting && this.nativeCredentials && realtimePlugin()) {
+      this.pollTimer = setTimeout(() => void this.poll(), 1_500);
+      return;
+    }
     try {
       const payload = await this.api(`/api/v1/events?since=${this.lastSequence}`);
       const events: HubEventEnvelope[] = payload.events || [];
@@ -682,11 +732,16 @@ export class MobileClient {
       this.usageEventsSeeded = true;
       if (events.length) {
         this.lastSequence = Math.max(this.lastSequence, ...events.map((event) => event.sequence || 0));
-        await this.refresh();
+        await this.refresh({ silentConnecting: true });
       }
     } catch (error) {
-      this.connection = { ...this.connection, state: "offline" };
-      this.showBanner((error as Error).message, "error", "connection");
+      if (isRelayConnectingError(error)) {
+        this.connection = { state: "connecting", label: this.connectingLabel(Boolean(this.snapshot)) };
+        this.hideBanner("connection");
+      } else {
+        this.connection = { ...this.connection, state: "offline" };
+        this.showBanner((error as Error).message, "error", "connection");
+      }
     } finally {
       this.pollTimer = setTimeout(() => void this.poll(), 1400);
     }
@@ -718,6 +773,7 @@ export class MobileClient {
     }
     this.tracked = true;
     this.snapshot = snapshot;
+    this.initialLoading = false;
     // The board listens for run changes; on the phone they arrive with each snapshot.
     for (const record of snapshot.workflowHistory ?? []) {
       const version = record.run.updatedAt;
@@ -732,20 +788,26 @@ export class MobileClient {
 
   private applyRealtimeState = (state: RealtimeState = {}) => {
     const connected = state.status === "connected";
+    const connecting = state.status === "connecting" || state.status === "authenticating" || state.status === "reconnecting";
     const changed = this.realtimeConnected !== connected;
     this.realtimeConnected = connected;
+    this.realtimeConnecting = connecting;
     if (state.transport === "lan" || state.transport === "relay") {
       this.transport = state.transport;
     }
     if (connected) {
       this.connection = { state: "online", label: this.connectedLabel() };
       this.hideBanner("connection");
-    } else if (state.status === "reconnecting") {
-      this.connection = { state: "offline", label: this.tr("Reconnecting", "Reconectando") };
+      if (!this.device || !this.snapshot) {
+        void this.refresh({ silentConnecting: true });
+      }
+    } else if (connecting) {
+      this.connection = { state: "connecting", label: this.connectingLabel(state.status === "reconnecting") };
+      this.hideBanner("connection");
     }
     if (changed && this.paired) {
       clearTimeout(this.pollTimer);
-      this.pollTimer = setTimeout(() => void this.poll(), connected ? 10_000 : 250);
+      this.pollTimer = setTimeout(() => void this.poll(), connected ? 10_000 : 1_500);
     }
   };
 
@@ -755,8 +817,12 @@ export class MobileClient {
     this.applySnapshot(snapshot);
     this.cached = cached;
     if (cached) {
-      this.connection = { state: "offline", label: this.tr("Cached", "Em cache") };
-      this.showBanner(this.tr("Showing the last state saved on this phone.", "Mostrando o último estado salvo neste celular."), "info", "connection");
+      if (this.realtimeConnecting) {
+        this.connection = { state: "connecting", label: this.connectingLabel(false) };
+      } else {
+        this.connection = { state: "offline", label: this.tr("Cached", "Em cache") };
+        this.showBanner(this.tr("Showing the last state saved on this phone.", "Mostrando o último estado salvo neste celular."), "info", "connection");
+      }
     } else {
       this.connection = { state: "online", label: this.connectedLabel() };
       this.hideBanner("connection");
@@ -778,6 +844,8 @@ export class MobileClient {
         if (code === "authentication_failed") {
           this.nativeCredentials = false;
           this.realtimeConnected = false;
+          this.realtimeConnecting = false;
+          this.initialLoading = false;
           write(keys.device, null);
           write(keys.desktop, null);
           write(keys.relayUrl, null);
@@ -823,6 +891,7 @@ export class MobileClient {
       return true;
     } catch {
       this.realtimeConnected = false;
+      this.realtimeConnecting = false;
       return false;
     }
   }
@@ -910,28 +979,43 @@ export class MobileClient {
   }
 
   private pairingFailure(error: unknown) {
-    const detail = String((error as Error)?.message || error);
-    if (/failed to fetch|networkerror|load failed/i.test(detail)) {
-      return nativePlatform() === "ios"
-        ? this.tr("Could not reach Lume. In iPhone Settings, allow Lume to access the local network and confirm that both devices use the same Wi-Fi.", "Não foi possível alcançar o Lume. Nos Ajustes do iPhone, permita que o Lume acesse a rede local e confira se os dois aparelhos estão no mesmo Wi-Fi.")
-        : this.tr("Could not reach Lume. Allow local network access and confirm that both devices use the same Wi-Fi.", "Não foi possível alcançar o Lume. Permita o acesso à rede local e confira se os dois aparelhos estão no mesmo Wi-Fi.");
-    }
-    return /não está ativo|expirou|not active|expired/i.test(detail)
-      ? this.tr("Pairing code expired — generate a new QR code in Lume Desktop.", "O código de pareamento expirou: gere um novo QR no Lume do computador.")
-      : detail;
+    return formatPairingFailure(error, {
+      hasRelay: this.hasRelay,
+      platform: nativePlatform(),
+      language: this.language,
+    });
+  }
+
+  cancelPairing() {
+    clearTimeout(this.autoPairTimer);
+    this.pairingCode = null;
+    this.pairMessage = "";
+    this.pairing = false;
+    this.clearRelayConfig();
+    history.replaceState({}, "", new URL("./", location.href).pathname);
+    this.showEntry();
   }
 
   /** Pairs with the code from the link (or typed by hand, with its gateway). */
   async pair(manual?: { gateway: string; code: string }) {
     if (this.pairing) return;
     if (manual) {
-      const gateway = manual.gateway.trim().replace(/\/+$/, "");
+      const trimmedGateway = manual.gateway.trim();
+      const parsedLink = parsePairingTarget(trimmedGateway) || parsePairingTarget(manual.code.trim());
+      if (parsedLink) {
+        this.applyPairingTarget(parsedLink);
+        return;
+      }
+      const gateway = trimmedGateway.replace(/\/+$/, "");
       if (!/^https?:\/\//.test(gateway) || !manual.code.trim()) return;
+      this.clearRelayConfig();
       this.apiBase = gateway;
       this.pairingCode = manual.code.trim();
     }
     this.pairing = true;
-    this.pairMessage = this.tr("Pairing…", "Pareando…");
+    this.pairMessage = this.hasRelay && (!this.apiBase.startsWith("http://") || this.isOnCellular())
+      ? this.tr("Connecting via Relay…", "Conectando via Relay…")
+      : this.tr("Pairing…", "Pareando…");
     try {
       const credentials = await this.api("/api/v1/pair", "POST", { code: this.pairingCode, deviceName: this.deviceName.trim() });
       this.token = credentials.token;
@@ -1193,17 +1277,25 @@ export class MobileClient {
     if (nativePlatform() === "android" && updater) {
       try {
         const info = await updater.getInfo();
-        this.installedVersion = info.version;
+        this.installedVersion = info.version || this.appVersion || undefined;
+        if (info.version) this.appVersion = info.version;
         if (info.openedFromUpdateNotification) this.requestedView = "settings";
-        this.update.version = info.version ? this.tr(`Installed version ${info.version}`, `Versão instalada ${info.version}`) : "";
+        this.update.version = this.installedVersion
+          ? this.tr(`Installed version ${this.installedVersion}`, `Versão instalada ${this.installedVersion}`)
+          : this.tr("Android application", "Aplicativo Android");
       } catch {
-        this.update.version = this.tr("Android application", "Aplicativo Android");
+        this.update.version = this.appVersion
+          ? this.tr(`Installed version ${this.appVersion}`, `Versão instalada ${this.appVersion}`)
+          : this.tr("Android application", "Aplicativo Android");
       }
     }
     const last = Number(read(keys.updateCheck) || 0);
-    if (Date.now() - last >= UPDATE_INTERVAL) await this.checkUpdate();
+    const interval = this.paired ? UPDATE_INTERVAL : 30 * 60 * 1000;
+    if (Date.now() - last >= interval) await this.checkUpdate();
     else if (nativePlatform() === "web") {
-      this.update.version = this.tr("Web app", "App web");
+      this.update.version = this.appVersion
+        ? this.tr(`Web app v${this.appVersion}`, `App web v${this.appVersion}`)
+        : this.tr("Web app", "App web");
       this.update.detail = this.tr("The web app updates automatically.", "O app web se atualiza sozinho.");
     }
     setInterval(() => void this.checkUpdate(), UPDATE_INTERVAL);
@@ -1228,10 +1320,12 @@ export class MobileClient {
       this.update.busy = true;
       this.update.detail = this.tr("Checking the installed web app…", "Verificando o app web instalado…");
       try {
-        const registration = await navigator.serviceWorker?.ready;
+        const registration = await navigator.serviceWorker?.getRegistration();
         await registration?.update();
         this.update.detail = this.tr("The web app updates automatically.", "O app web se atualiza sozinho.");
-        this.update.version = this.tr("Web app", "App web");
+        this.update.version = this.appVersion
+          ? this.tr(`Web app v${this.appVersion}`, `App web v${this.appVersion}`)
+          : this.tr("Web app", "App web");
         return "up_to_date";
       } catch {
         this.update.detail = this.tr("Could not check the web app right now.", "Não foi possível verificar o app web agora.");
@@ -1242,7 +1336,9 @@ export class MobileClient {
     }
     if (platform === "ios") {
       this.update.detail = this.tr("Updates are managed securely by TestFlight or the App Store.", "As atualizações chegam pelo TestFlight ou pela App Store.");
-      this.update.version = this.tr("iOS application", "Aplicativo iOS");
+      this.update.version = this.appVersion
+        ? this.tr(`iOS app v${this.appVersion}`, `App iOS v${this.appVersion}`)
+        : this.tr("iOS application", "Aplicativo iOS");
       this.update.managed = true;
       return "managed";
     }
@@ -1256,9 +1352,10 @@ export class MobileClient {
     this.update.detail = this.tr("Checking for a new version…", "Procurando uma versão nova…");
     try {
       const info = await updater.getInfo();
-      this.installedVersion = info.version;
+      this.installedVersion = info.version || this.appVersion || undefined;
+      if (info.version) this.appVersion = info.version;
       if (info.openedFromUpdateNotification) this.requestedView = "settings";
-      if (info.version) this.update.version = this.tr(`Installed version ${info.version}`, `Versão instalada ${info.version}`);
+      if (this.installedVersion) this.update.version = this.tr(`Installed version ${this.installedVersion}`, `Versão instalada ${this.installedVersion}`);
       const manifest = await updater.getUpdateManifest();
       if (!manifest.version || !manifest.android?.url || !/^[a-f0-9]{64}$/i.test(manifest.android?.sha256 || "")) {
         throw new Error(this.tr("Invalid mobile update manifest", "Manifesto de atualização inválido"));

@@ -5,9 +5,15 @@ html, body { margin: 0; height: 100%; -webkit-tap-highlight-color: transparent; 
 body { overscroll-behavior: none; background: var(--mobile-page, #101713); }
 * { box-sizing: border-box; }
 button, input, textarea, select { font: inherit; color: inherit; }
+button, a { touch-action: manipulation; }
 button { -webkit-user-select: none; user-select: none; }
 
 .mobile-app {
+  --ease-ios: cubic-bezier(.32, .72, 0, 1);
+  --ease-spring: cubic-bezier(.22, 1.15, .36, 1);
+  --tactile-transition: transform 150ms var(--ease-ios), opacity 140ms ease, background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+  --skel-base: color-mix(in srgb, var(--workspace-muted) 12%, var(--workspace-raised));
+  --skel-highlight: color-mix(in srgb, var(--workspace-strong) 9%, transparent);
   --workspace-bg: var(--lume-canvas-light);
   --workspace-sidebar: var(--lume-sidebar-light);
   --workspace-pane: var(--lume-surface-light);
@@ -42,8 +48,11 @@ button { -webkit-user-select: none; user-select: none; }
   background: var(--workspace-bg);
   font-family: var(--lume-font-ui, "Lume Inter", ui-sans-serif, system-ui, sans-serif);
   accent-color: var(--workspace-accent);
+  -webkit-font-smoothing: antialiased;
 }
 .mobile-app.dark {
+  --skel-base: color-mix(in srgb, var(--workspace-muted) 15%, var(--workspace-raised));
+  --skel-highlight: color-mix(in srgb, #ffffff 8%, transparent);
   --workspace-bg: var(--lume-canvas-dark);
   --workspace-sidebar: var(--lume-sidebar-dark);
   --workspace-pane: var(--lume-surface-dark);
@@ -68,3 +77,41 @@ button { -webkit-user-select: none; user-select: none; }
 .mobile-app.text-large { --mobile-text-scale: 1.12; }
 .mobile-app ::selection { color: var(--workspace-strong); background: var(--workspace-accent-soft); }
 .mobile-app button:focus-visible, .mobile-app input:focus-visible, .mobile-app textarea:focus-visible { outline: 2px solid color-mix(in srgb, var(--workspace-accent) 70%, white); outline-offset: 2px; }
+
+/* Tactile iOS-like button physics across every screen. */
+.mobile-app button:not(:disabled) {
+  transition: var(--tactile-transition);
+  will-change: transform;
+}
+.mobile-app button:not(:disabled):active {
+  transform: scale(.968);
+  opacity: .88;
+}
+
+/* Reusable smooth shimmer skeleton primitives. */
+.mobile-app .skel {
+  position: relative;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--skel-base);
+}
+.mobile-app .skel::after {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 22%, var(--skel-highlight) 50%, transparent 78%);
+  transform: translateX(-100%);
+  animation: lume-shimmer 1.55s cubic-bezier(.4, 0, .2, 1) infinite;
+  content: "";
+}
+.mobile-app .skel-circle { border-radius: 50%; }
+.mobile-app .skel-pill { border-radius: 999px; }
+
+@keyframes lume-shimmer {
+  100% { transform: translateX(100%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mobile-app button:not(:disabled) { transition: none; }
+  .mobile-app button:not(:disabled):active { transform: none; }
+  .mobile-app .skel::after { animation: none; }
+}

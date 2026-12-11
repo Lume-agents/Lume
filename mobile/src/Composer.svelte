@@ -464,19 +464,19 @@
   .attached-image { position: relative; width: 62px; height: 62px; flex: 0 0 auto; overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 12px; }
   .attached-image img { width: 100%; height: 100%; object-fit: cover; }
   .attached-image button { position: absolute; top: 3px; right: 3px; width: 22px; height: 22px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 50%; color: #fff; background: rgba(0, 0, 0, .6); }
-  .field { min-height: 52px; padding: 5px; display: flex; align-items: flex-end; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 22px; background: var(--workspace-raised); }
-  .field:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 50%, var(--workspace-line)); }
+  .field { min-height: 52px; padding: 5px; display: flex; align-items: flex-end; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 24px; background: var(--workspace-raised); transition: border-color 180ms ease, box-shadow 180ms ease; }
+  .field:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 55%, var(--workspace-line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 14%, transparent); }
   .attach, .send { width: 40px; height: 40px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 50%; }
   .attach { color: var(--workspace-muted); background: var(--workspace-subtle); }
-  .send { color: #fff; background: var(--workspace-accent); }
-  .send:disabled { opacity: .4; }
+  .send { color: #fff; background: var(--workspace-accent); box-shadow: 0 3px 10px color-mix(in srgb, var(--workspace-accent) 30%, transparent); }
+  .send:disabled { opacity: .38; box-shadow: none; }
   .file-input { display: none; }
   textarea { min-width: 0; min-height: 40px; max-height: 168px; padding: 9px 4px 9px 8px; flex: 1; border: 0; outline: 0; resize: none; color: var(--workspace-strong); background: transparent; font-size: 16px; line-height: 1.4; }
   textarea::placeholder { color: var(--workspace-faint); }
   .unavailable { margin: 4px 6px; color: var(--workspace-muted); font-size: 13px; text-align: center; }
   .spinner { width: 16px; height: 16px; border: 2px solid rgba(255, 255, 255, .35); border-top-color: currentColor; border-radius: 50%; animation: spin 700ms linear infinite; }
-  .dialog-backdrop { position: fixed; z-index: 30; inset: 0; padding: 16px; display: grid; align-items: end; background: rgba(4, 9, 6, .55); backdrop-filter: blur(3px); }
-  .dialog { padding: 20px 18px calc(var(--safe-bottom) + 16px); display: grid; gap: 8px; border: 1px solid var(--workspace-line); border-radius: 22px; background: var(--workspace-raised); }
+  .dialog-backdrop { position: fixed; z-index: 30; inset: 0; padding: 16px; display: grid; align-items: end; background: rgba(4, 9, 6, .52); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+  .dialog { padding: 20px 18px calc(var(--safe-bottom) + 16px); display: grid; gap: 8px; border: 1px solid var(--workspace-line); border-radius: 24px; background: var(--workspace-raised); box-shadow: 0 18px 46px rgba(0, 0, 0, .35); }
   .dialog small { color: var(--workspace-accent); font-size: 11.5px; font-weight: 750; letter-spacing: .04em; text-transform: uppercase; }
   .dialog strong { color: var(--workspace-strong); font-size: 18px; }
   .dialog p { margin: 0 0 6px; color: var(--workspace-muted); font-size: 14px; line-height: 1.5; }

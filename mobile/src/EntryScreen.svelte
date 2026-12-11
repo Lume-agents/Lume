@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { fade, fly } from "svelte/transition";
+  import { fade, fly, slide } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import LumeMascot from "$lib/LumeMascot.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
@@ -8,57 +8,301 @@
   let { client }: { client: MobileClient } = $props();
 
   // svelte-ignore state_referenced_locally
-  let manualGateway = $state(client.apiBase || ""); // The form starts from the last gateway, then is the person's.
+  let manualGateway = $state(client.apiBase || "");
   let manualCode = $state("");
+  let manualLink = $state("");
+  // Keep the default screen clean when the native QR scanner is available.
+  // svelte-ignore state_referenced_locally
+  let manualOpen = $state(!client.canScan);
+  let manualTab = $state<"link" | "lan">("link");
   const apkUrl = "https://github.com/Lume-agents/Lume/releases/latest/download/Lume-Mobile.apk";
   const androidBrowser = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+
+  const versionBadge = $derived(client.appVersion ? `v${client.appVersion}` : "");
+  const platformTag = $derived(
+    client.platform === "android" ? "Android"
+      : client.platform === "ios" ? "iOS"
+      : "Web",
+  );
+  const transportBadge = $derived(
+    client.hasRelay && client.apiBase
+      ? client.tr("Local Wi-Fi + Relay (5G)", "Wi-Fi local + Relay (5G)")
+      : client.hasRelay
+        ? client.tr("Encrypted Relay (5G / internet)", "Relay criptografado (5G / internet)")
+        : client.tr("Local network (Wi-Fi)", "Rede local (Wi-Fi)"),
+  );
+  const updateSummary = $derived(
+    client.update.detail
+      || (client.update.available
+        ? client.tr(`Version ${client.update.available} is ready to install.`, `A versão ${client.update.available} está pronta para instalar.`)
+        : client.platform === "android"
+          ? client.tr("Check for updates without connecting first.", "Verifique atualizações sem precisar conectar antes.")
+          : client.tr("The web app updates automatically.", "O app web se atualiza sozinho.")),
+  );
+
+  function submitManualLink(event: SubmitEvent) {
+    event.preventDefault();
+    const raw = manualLink.trim();
+    if (!raw) return;
+    if (!client.handlePairingUrl(raw)) {
+      client.pairMessage = client.tr(
+        "Paste a valid Lume pairing link (https://… or lume://…).",
+        "Cole um link de pareamento válido do Lume (https://… ou lume://…).",
+      );
+    }
+  }
+
+  function submitManualLan(event: SubmitEvent) {
+    event.preventDefault();
+    void client.pair({ gateway: manualGateway, code: manualCode });
+  }
 </script>
 
 <section class="entry" in:fade={{ duration: 180 }}>
   {#if client.phase === "starting" || client.phase === "loading"}
-    <div class="loading">
-      <LumeMascot status="running" size={64} />
-      <p>{client.phase === "loading" ? client.tr("Connecting to Lume…", "Conectando ao Lume…") : client.tr("Starting…", "Abrindo…")}</p>
+    <div class="loading" in:fade={{ duration: 180 }}>
+      <div class="loading-card">
+        <LumeMascot status="running" size={64} />
+        <strong>
+          {client.phase === "loading"
+            ? (client.hasRelay
+              ? client.tr("Connecting via Relay…", "Conectando via Relay…")
+              : client.tr("Connecting to Lume…", "Conectando ao Lume…"))
+            : client.tr("Starting Lume…", "Abrindo o Lume…")}
+        </strong>
+        {#if versionBadge}<span class="loading-version">Lume Mobile {versionBadge}</span>{/if}
+        <div class="loading-skeleton" aria-hidden="true">
+          <div class="skel loading-skel-row"></div>
+          <div class="skel loading-skel-row short"></div>
+        </div>
+      </div>
     </div>
-  {:else if client.phase === "pair"}
-    <div class="hero">
-      <LumeMascot status="idle" awake size={64} />
-      <h1>{client.tr("Connect to Lume", "Conectar ao Lume")}</h1>
-      <p>{client.hasRelay
-        ? client.tr("This one-time code links only this device. Works on local Wi-Fi or mobile data via encrypted Relay.", "Este código de uso único conecta só este aparelho. Funciona no Wi-Fi local ou nos dados móveis via Relay criptografado.")
-        : client.tr("This one-time code links only this device. Allow local network access when your phone asks.", "Este código de uso único conecta só este aparelho. Permita o acesso à rede local quando o celular pedir.")}</p>
-    </div>
-    <form class="card" onsubmit={(event) => { event.preventDefault(); void client.pair(); }}>
-      <label><span>{client.tr("Device name", "Nome do aparelho")}</span><input bind:value={client.deviceName} maxlength="80" autocomplete="name" required /></label>
-      <button class="primary" type="submit" disabled={client.pairing}>{client.pairing ? client.tr("Connecting…", "Conectando…") : client.tr("Connect securely", "Conectar com segurança")}</button>
-      {#if client.pairMessage}<p class="message" aria-live="polite">{client.pairMessage}</p>{/if}
-    </form>
-    <p class="privacy"><LumeIcon name="shield" size={14} />{client.hasRelay
-      ? client.tr("End-to-end encrypted. No Lume cloud account required.", "Criptografado de ponta a ponta. Sem conta na nuvem do Lume.")
-      : client.tr("Encrypted locally. No certificate or Lume cloud account required.", "Criptografado localmente. Sem certificado nem conta na nuvem do Lume.")}</p>
   {:else}
-    <div class="hero">
-      <LumeMascot status={client.phase === "failed" ? "failed" : "idle"} size={64} />
-      <h1>{client.tr("Pair with your computer", "Parear com o computador")}</h1>
-      <p>{client.tr("Open Lume → Settings → Mobile access on your computer, then scan the QR code or enter the connection details below.", "No computador, abra Lume → Ajustes → Acesso pelo celular e escaneie o QR ou preencha os dados abaixo.")}</p>
+    <div class="shell">
+      <header class="topbar">
+        <button
+          class="version-pill"
+          class:has-update={Boolean(client.update.available)}
+          type="button"
+          disabled={client.update.busy}
+          onclick={() => void (client.update.available ? client.installUpdate() : client.platform === "web" ? client.reloadWebApp() : client.checkUpdate(true))}
+        >
+          <span class="dot" aria-hidden="true"></span>
+          <span>{versionBadge || "Lume"}</span>
+          {#if client.update.available}
+            <small>{client.tr("Update", "Atualizar")}</small>
+          {/if}
+        </button>
+
+        <div class="lang-switch" role="group" aria-label={client.tr("Language", "Idioma")}>
+          <button class:on={client.language === "pt-BR"} type="button" onclick={() => client.setLanguage("pt-BR")}>PT</button>
+          <button class:on={client.language === "en"} type="button" onclick={() => client.setLanguage("en")}>EN</button>
+        </div>
+      </header>
+
+      {#if client.update.available && client.platform === "android"}
+        <div class="update-banner" transition:slide={{ duration: 180 }}>
+          <div class="update-copy">
+            <strong>{client.tr(`Update ready · v${client.update.available}`, `Atualização disponível · v${client.update.available}`)}</strong>
+            <small>{client.tr("Update now before pairing so Relay and all features stay in sync.", "Atualize agora antes de parear para manter o Relay e tudo compatível.")}</small>
+          </div>
+          <button class="update-cta" type="button" disabled={client.update.busy} onclick={() => void client.installUpdate()}>
+            {client.update.busy ? client.tr("Downloading…", "Baixando…") : client.tr("Install", "Instalar")}
+          </button>
+        </div>
+      {/if}
+
+      {#if client.phase === "pair"}
+        <div class="hero">
+          <LumeMascot status={client.pairing ? "running" : "idle"} awake size={64} />
+          <h1>{client.tr("Connect to Lume", "Conectar ao Lume")}</h1>
+          <span class="transport-pill" class:relay={client.hasRelay}>
+            <LumeIcon name={client.hasRelay ? "bolt" : "server"} size={13} />
+            {transportBadge}
+          </span>
+          <p>
+            {client.hasRelay
+              ? client.tr("This one-time code links only this phone. Works on local Wi-Fi or 5G via encrypted Relay.", "Este código de uso único conecta só este celular. Funciona no Wi-Fi local ou no 5G via Relay criptografado.")
+              : client.tr("This one-time code links only this phone on your local Wi-Fi network.", "Este código de uso único conecta só este celular na sua rede Wi-Fi local.")}
+          </p>
+        </div>
+
+        <form class="card" onsubmit={(event) => { event.preventDefault(); void client.pair(); }}>
+          <label>
+            <span>{client.tr("Device name", "Nome do aparelho")}</span>
+            <input bind:value={client.deviceName} maxlength="80" autocomplete="name" required />
+          </label>
+          <button class="primary" type="submit" disabled={client.pairing}>
+            {#if client.pairing}<span class="btn-spin" aria-hidden="true"></span>{/if}
+            {client.pairing ? client.tr("Connecting…", "Conectando…") : client.tr("Connect securely", "Conectar com segurança")}
+          </button>
+          {#if client.pairMessage}
+            {#if client.pairing}
+              <p class="status-note" aria-live="polite"><span class="note-spin" aria-hidden="true"></span>{client.pairMessage}</p>
+            {:else}
+              <div class="error-box" role="alert">
+                <LumeIcon name="warning" size={16} />
+                <span>{client.pairMessage}</span>
+              </div>
+            {/if}
+          {/if}
+        </form>
+
+        <div class="pair-actions">
+          {#if client.canScan}
+            <button class="secondary-btn" type="button" disabled={client.pairing} onclick={() => void client.scanPairingCode()}>
+              {client.tr("Scan another QR", "Escanear outro QR")}
+            </button>
+          {/if}
+          <button class="ghost-btn" type="button" onclick={() => client.cancelPairing()}>
+            {client.tr("Back", "Voltar")}
+          </button>
+        </div>
+
+        <p class="privacy">
+          <LumeIcon name="shield" size={14} />
+          {client.tr("End-to-end encrypted. No Lume cloud account required.", "Criptografado de ponta a ponta. Sem conta na nuvem do Lume.")}
+        </p>
+      {:else}
+        <div class="hero">
+          <LumeMascot status={client.phase === "failed" ? "failed" : "idle"} awake size={62} />
+          <h1>{client.tr("Pair with your computer", "Parear com o computador")}</h1>
+          <p>{client.tr("Open Lume → Settings → Mobile access on your computer, then scan the QR code.", "No computador, abra Lume → Ajustes → Acesso pelo celular e escaneie o QR Code.")}</p>
+          <div class="capabilities" aria-hidden="true">
+            <span>{client.tr("Local Wi-Fi", "Wi-Fi local")}</span>
+            <span>{client.tr("5G via Relay", "5G via Relay")}</span>
+            <span>{client.tr("E2E encrypted", "Criptografia E2E")}</span>
+          </div>
+        </div>
+
+        {#if client.canScan}
+          <button class="scan-hero" type="button" onclick={() => void client.scanPairingCode()}>
+            <span class="scan-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M7 12h10" /></svg>
+            </span>
+            <span class="scan-copy">
+              <strong>{client.tr("Scan QR code", "Escanear QR Code")}</strong>
+              <small>{client.tr("Fastest way · works on Wi-Fi or 5G Relay", "Mais rápido · funciona no Wi-Fi ou 5G via Relay")}</small>
+            </span>
+            <LumeIcon name="arrow-right" size={18} />
+          </button>
+        {/if}
+
+        {#if client.pairMessage && !manualOpen}
+          <div class="error-box" role="alert">
+            <LumeIcon name="warning" size={16} />
+            <span>{client.pairMessage}</span>
+          </div>
+        {/if}
+
+        <div class="manual-shell">
+          <button
+            class="manual-toggle"
+            class:open={manualOpen}
+            type="button"
+            aria-expanded={manualOpen}
+            onclick={() => (manualOpen = !manualOpen)}
+          >
+            <span>{client.tr("Manual connection or pairing link", "Conexão manual ou link de pareamento")}</span>
+            <LumeIcon name="chevron-down" size={16} />
+          </button>
+
+          {#if manualOpen}
+            <div class="manual-body" transition:slide={{ duration: 180 }}>
+              <div class="manual-tabs" role="tablist">
+                <button class:on={manualTab === "link"} type="button" role="tab" aria-selected={manualTab === "link"} onclick={() => (manualTab = "link")}>
+                  {client.tr("Pairing link", "Link do QR")}
+                </button>
+                <button class:on={manualTab === "lan"} type="button" role="tab" aria-selected={manualTab === "lan"} onclick={() => (manualTab = "lan")}>
+                  {client.tr("Local gateway", "Gateway local")}
+                </button>
+              </div>
+
+              {#if manualTab === "link"}
+                <form class="manual-form" onsubmit={submitManualLink}>
+                  <label>
+                    <span>{client.tr("Paste pairing link", "Colar link de pareamento")}</span>
+                    <input
+                      bind:value={manualLink}
+                      inputmode="url"
+                      placeholder="https://lume-agents.github.io/Lume/#relay=…"
+                      required
+                    />
+                  </label>
+                  <button class="primary" type="submit" disabled={client.pairing || !manualLink.trim()}>
+                    {client.tr("Continue with link", "Continuar com o link")}
+                  </button>
+                  <p class="manual-hint">{client.tr("Supports both local Wi-Fi and encrypted 5G Relay links.", "Funciona tanto com links de Wi-Fi local quanto de Relay no 5G.")}</p>
+                </form>
+              {:else}
+                <form class="manual-form" onsubmit={submitManualLan}>
+                  <label>
+                    <span>{client.tr("Local gateway", "Gateway local")}</span>
+                    <input bind:value={manualGateway} inputmode="url" placeholder="http://192.168.1.10:43124" required />
+                  </label>
+                  <label>
+                    <span>{client.tr("One-time code", "Código de uso único")}</span>
+                    <input bind:value={manualCode} autocomplete="one-time-code" required />
+                  </label>
+                  <label>
+                    <span>{client.tr("Device name", "Nome do aparelho")}</span>
+                    <input bind:value={client.deviceName} maxlength="80" required />
+                  </label>
+                  <button class="primary" type="submit" disabled={client.pairing}>
+                    {client.pairing ? client.tr("Connecting…", "Conectando…") : client.tr("Connect locally", "Conectar localmente")}
+                  </button>
+                  <p class="manual-hint">{client.tr("Requires the phone and computer on the same Wi-Fi network.", "Exige que o celular e o computador estejam na mesma rede Wi-Fi.")}</p>
+                </form>
+              {/if}
+
+              {#if client.pairMessage}
+                <div class="error-box" role="alert">
+                  <LumeIcon name="warning" size={16} />
+                  <span>{client.pairMessage}</span>
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      <footer class="app-card">
+        <div class="app-meta">
+          <div class="app-title-row">
+            <strong>Lume Mobile</strong>
+            {#if versionBadge}<span class="chip">{versionBadge}</span>{/if}
+            <span class="chip subtle">{platformTag}</span>
+          </div>
+          <small>{updateSummary}</small>
+        </div>
+        {#if client.platform === "web"}
+          <button class="small-btn" type="button" disabled={client.update.busy} onclick={() => void client.reloadWebApp()}>
+            {client.tr("Reload", "Recarregar")}
+          </button>
+        {:else if !client.update.managed}
+          <button
+            class="small-btn"
+            class:accent={Boolean(client.update.available)}
+            type="button"
+            disabled={client.update.busy}
+            onclick={() => void (client.update.available ? client.installUpdate() : client.checkUpdate(true))}
+          >
+            {client.update.busy
+              ? client.tr("Working…", "Verificando…")
+              : client.update.available
+                ? client.tr("Install", "Instalar")
+                : client.tr("Check", "Verificar")}
+          </button>
+        {/if}
+      </footer>
+
+      {#if androidBrowser && client.platform === "web"}
+        <a class="download" href={apkUrl} rel="noopener">
+          <LumeIcon name="download" size={15} />
+          {client.tr("Download the Android app (APK)", "Baixar o app para Android (APK)")}
+        </a>
+      {/if}
     </div>
-    {#if client.canScan}
-      <button class="scan" type="button" onclick={() => void client.scanPairingCode()}>
-        <span class="scan-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M7 12h10" /></svg></span>
-        <span><strong>{client.tr("Scan QR code", "Escanear QR")}</strong><small>{client.tr("Use the camera to pair automatically", "Use a câmera para parear automaticamente")}</small></span>
-      </button>
-    {/if}
-    <form class="card" onsubmit={(event) => { event.preventDefault(); void client.pair({ gateway: manualGateway, code: manualCode }); }}>
-      <label><span>{client.tr("Local gateway", "Gateway local")}</span><input bind:value={manualGateway} inputmode="url" placeholder="http://192.168.1.10:43124" required /></label>
-      <label><span>{client.tr("One-time code", "Código de uso único")}</span><input bind:value={manualCode} autocomplete="one-time-code" required /></label>
-      <label><span>{client.tr("Device name", "Nome do aparelho")}</span><input bind:value={client.deviceName} maxlength="80" required /></label>
-      <button class="primary" type="submit" disabled={client.pairing}>{client.pairing ? client.tr("Connecting…", "Conectando…") : client.tr("Connect locally", "Conectar localmente")}</button>
-      <p class="hint"><span>1</span>{client.tr("Keep the phone and computer on the same Wi-Fi network.", "Deixe o celular e o computador na mesma rede Wi-Fi.")}</p>
-      {#if client.pairMessage}<p class="message" aria-live="polite">{client.pairMessage}</p>{/if}
-    </form>
-    {#if androidBrowser && client.platform === "web"}
-      <a class="download" href={apkUrl} rel="noopener">{client.tr("Download the Android app", "Baixar o app para Android")}</a>
-    {/if}
   {/if}
 </section>
 
@@ -83,39 +327,552 @@
 {/if}
 
 <style>
-  .entry { position: absolute; inset: 0; padding: calc(var(--safe-top) + 34px) 20px calc(var(--safe-bottom) + 28px); display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
-  .loading { margin: auto; display: grid; justify-items: center; gap: 14px; color: var(--workspace-muted); font-size: 14px; }
-  .hero { display: grid; justify-items: center; gap: 10px; text-align: center; }
-  h1 { margin: 6px 0 0; color: var(--workspace-strong); font-size: 23px; font-weight: 750; letter-spacing: -.02em; }
-  .hero p { margin: 0; max-width: 340px; color: var(--workspace-muted); font-size: 14.5px; line-height: 1.5; }
-  .card { padding: 16px; display: grid; gap: 13px; border: 1px solid var(--workspace-line); border-radius: 18px; background: var(--workspace-raised); }
+  .entry {
+    position: absolute;
+    inset: 0;
+    padding: calc(var(--safe-top) + 14px) 18px calc(var(--safe-bottom) + 20px);
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .shell {
+    width: 100%;
+    max-width: 440px;
+    min-height: 100%;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .loading {
+    width: 100%;
+    max-width: 360px;
+    margin: auto;
+    display: grid;
+    justify-items: stretch;
+  }
+  .loading-card {
+    padding: 28px 22px;
+    display: grid;
+    justify-items: center;
+    gap: 10px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 24px;
+    background: color-mix(in srgb, var(--workspace-raised) 90%, transparent);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, .18);
+    text-align: center;
+  }
+  .loading strong { color: var(--workspace-strong); font-size: 16px; font-weight: 720; }
+  .loading-version { color: var(--workspace-faint); font-size: 12.5px; }
+  .loading-skeleton { width: 100%; margin-top: 8px; display: grid; gap: 8px; }
+  .loading-skel-row { width: 100%; height: 11px; border-radius: 6px; }
+  .loading-skel-row.short { width: 68%; margin: 0 auto; }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .version-pill {
+    height: 32px;
+    padding: 0 11px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 999px;
+    color: var(--workspace-muted);
+    background: var(--workspace-raised);
+    font-size: 12.5px;
+    font-weight: 680;
+  }
+  .version-pill .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #4fb37f;
+  }
+  .version-pill.has-update {
+    border-color: color-mix(in srgb, #e0a84a 55%, var(--workspace-line));
+    color: var(--workspace-strong);
+  }
+  .version-pill.has-update .dot {
+    background: #e0a84a;
+    box-shadow: 0 0 0 3px rgba(224, 168, 74, .2);
+  }
+  .version-pill small {
+    padding: 2px 7px;
+    border-radius: 999px;
+    color: #1b1406;
+    background: #e0a84a;
+    font-size: 10.5px;
+    font-weight: 780;
+  }
+
+  .lang-switch {
+    display: inline-flex;
+    padding: 3px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 999px;
+    background: var(--workspace-raised);
+  }
+  .lang-switch button {
+    height: 26px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 999px;
+    color: var(--workspace-muted);
+    background: transparent;
+    font-size: 11.5px;
+    font-weight: 720;
+  }
+  .lang-switch button.on {
+    color: var(--workspace-strong);
+    background: var(--workspace-subtle);
+  }
+
+  .update-banner {
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    border: 1px solid color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line));
+    border-radius: 16px;
+    background: color-mix(in srgb, var(--workspace-accent-soft) 80%, var(--workspace-raised));
+  }
+  .update-copy {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 2px;
+  }
+  .update-copy strong { color: var(--workspace-strong); font-size: 13.5px; font-weight: 740; }
+  .update-copy small { color: var(--workspace-muted); font-size: 12px; line-height: 1.38; }
+  .update-cta {
+    height: 36px;
+    padding: 0 14px;
+    flex: 0 0 auto;
+    border: 0;
+    border-radius: 11px;
+    color: #fff;
+    background: var(--workspace-accent);
+    font-size: 13px;
+    font-weight: 740;
+  }
+  .update-cta:disabled { opacity: .6; }
+
+  .hero {
+    padding: 12px 4px 4px;
+    display: grid;
+    justify-items: center;
+    gap: 9px;
+    text-align: center;
+  }
+  h1 {
+    margin: 2px 0 0;
+    color: var(--workspace-strong);
+    font-size: 24px;
+    font-weight: 760;
+    letter-spacing: -.025em;
+    line-height: 1.18;
+  }
+  .hero p {
+    margin: 0;
+    max-width: 330px;
+    color: var(--workspace-muted);
+    font-size: 14px;
+    line-height: 1.48;
+  }
+  .capabilities {
+    margin-top: 2px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+  .capabilities span {
+    height: 26px;
+    padding: 0 10px;
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--workspace-line);
+    border-radius: 999px;
+    color: var(--workspace-muted);
+    background: var(--workspace-raised);
+    font-size: 11.5px;
+    font-weight: 640;
+  }
+  .transport-pill {
+    height: 28px;
+    padding: 0 11px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 999px;
+    color: var(--workspace-muted);
+    background: var(--workspace-raised);
+    font-size: 12px;
+    font-weight: 680;
+  }
+  .transport-pill.relay {
+    border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line));
+    color: var(--workspace-accent);
+    background: var(--workspace-accent-soft);
+  }
+
+  .scan-hero {
+    padding: 16px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    border: 0;
+    border-radius: 20px;
+    color: #fff;
+    background: var(--workspace-accent);
+    box-shadow: 0 10px 26px color-mix(in srgb, var(--workspace-accent) 28%, transparent);
+    text-align: left;
+  }
+  .scan-icon {
+    width: 48px;
+    height: 48px;
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    border-radius: 14px;
+    color: #fff;
+    background: rgba(255, 255, 255, .18);
+  }
+  .scan-icon svg {
+    width: 25px;
+    height: 25px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+  }
+  .scan-copy {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 3px;
+  }
+  .scan-copy strong { font-size: 16.5px; font-weight: 760; }
+  .scan-copy small { color: rgba(255, 255, 255, .84); font-size: 12.5px; line-height: 1.35; }
+
+  .card {
+    padding: 16px;
+    display: grid;
+    gap: 13px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 18px;
+    background: var(--workspace-raised);
+  }
   label { display: grid; gap: 6px; }
   label span { color: var(--workspace-muted); font-size: 12.5px; font-weight: 650; }
-  input { height: 46px; padding: 0 13px; border: 1px solid var(--workspace-line); border-radius: 12px; color: var(--workspace-strong); background: var(--workspace-bg); font-size: 16px; outline: 0; }
-  input:focus { border-color: color-mix(in srgb, var(--workspace-accent) 60%, var(--workspace-line)); }
-  .primary { height: 48px; display: grid; place-items: center; border: 0; border-radius: 13px; color: #fff; background: var(--workspace-accent); font-size: 15px; font-weight: 720; text-decoration: none; }
-  .primary:disabled { opacity: .6; }
-  .message { margin: 0; color: #d7867f; font-size: 13.5px; line-height: 1.45; }
-  .hint { margin: 0; display: flex; align-items: center; gap: 8px; color: var(--workspace-muted); font-size: 12.5px; }
-  .hint span { width: 20px; height: 20px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 50%; color: var(--workspace-accent); background: var(--workspace-accent-soft); font-weight: 750; }
-  .privacy { margin: 0; display: flex; align-items: center; justify-content: center; gap: 7px; color: var(--workspace-faint); font-size: 12.5px; text-align: center; }
-  .scan { padding: 14px; display: flex; align-items: center; gap: 14px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 40%, var(--workspace-line)); border-radius: 18px; color: var(--workspace-strong); background: var(--workspace-accent-soft); text-align: left; }
-  .scan-icon { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 13px; color: #fff; background: var(--workspace-accent); }
-  .scan-icon svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; }
-  .scan span { display: grid; gap: 3px; }
-  .scan strong { font-size: 15.5px; }
-  .scan small { color: var(--workspace-muted); font-size: 12.5px; }
-  .download { align-self: center; color: var(--workspace-accent); font-size: 14px; font-weight: 650; text-underline-offset: 3px; }
-  .install-backdrop { position: absolute; z-index: 30; inset: 0; padding: 20px; display: grid; align-items: end; background: rgba(4, 9, 6, .6); backdrop-filter: blur(4px); }
-  .install { position: relative; padding: 24px 20px calc(var(--safe-bottom) + 18px); display: grid; justify-items: center; gap: 8px; border: 1px solid var(--workspace-line); border-radius: 24px; background: var(--workspace-raised); text-align: center; }
+  input {
+    height: 46px;
+    padding: 0 13px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 12px;
+    color: var(--workspace-strong);
+    background: var(--workspace-bg);
+    font-size: 15.5px;
+    outline: 0;
+  }
+  input:focus { border-color: color-mix(in srgb, var(--workspace-accent) 65%, var(--workspace-line)); }
+  .primary {
+    height: 48px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    border: 0;
+    border-radius: 13px;
+    color: #fff;
+    background: var(--workspace-accent);
+    font-size: 15px;
+    font-weight: 720;
+    text-decoration: none;
+  }
+  .primary:disabled { opacity: .68; }
+  .btn-spin, .note-spin {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 auto;
+    border: 2px solid color-mix(in srgb, currentColor 30%, transparent);
+    border-top-color: currentColor;
+    border-radius: 50%;
+    animation: entry-spin 760ms linear infinite;
+  }
+  .note-spin { width: 12px; height: 12px; }
+  @keyframes entry-spin { to { transform: rotate(360deg); } }
+
+  .status-note {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--workspace-muted);
+    font-size: 13.5px;
+    text-align: center;
+  }
+  .error-box {
+    padding: 11px 13px;
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    border: 1px solid color-mix(in srgb, #d0645c 40%, var(--workspace-line));
+    border-radius: 13px;
+    color: #df8c85;
+    background: color-mix(in srgb, #d0645c 10%, var(--workspace-raised));
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .error-box :global(svg) { flex: 0 0 auto; margin-top: 2px; }
+
+  .pair-actions {
+    display: flex;
+    gap: 10px;
+  }
+  .secondary-btn, .ghost-btn {
+    height: 44px;
+    padding: 0 14px;
+    flex: 1;
+    border-radius: 13px;
+    font-size: 14px;
+    font-weight: 680;
+  }
+  .secondary-btn {
+    border: 1px solid color-mix(in srgb, var(--workspace-accent) 42%, var(--workspace-line));
+    color: var(--workspace-accent);
+    background: var(--workspace-accent-soft);
+  }
+  .ghost-btn {
+    border: 1px solid var(--workspace-line);
+    color: var(--workspace-muted);
+    background: var(--workspace-raised);
+  }
+
+  .manual-shell {
+    overflow: hidden;
+    border: 1px solid var(--workspace-line);
+    border-radius: 18px;
+    background: var(--workspace-raised);
+  }
+  .manual-toggle {
+    width: 100%;
+    min-height: 50px;
+    padding: 12px 15px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    border: 0;
+    color: var(--workspace-strong);
+    background: transparent;
+    font-size: 14px;
+    font-weight: 660;
+    text-align: left;
+  }
+  .manual-toggle :global(svg) {
+    color: var(--workspace-muted);
+    transition: transform 180ms ease;
+  }
+  .manual-toggle.open :global(svg) { transform: rotate(180deg); }
+  .manual-body {
+    padding: 0 15px 15px;
+    display: grid;
+    gap: 12px;
+    border-top: 1px solid var(--workspace-line);
+  }
+  .manual-tabs {
+    margin-top: 12px;
+    padding: 3px;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
+    border-radius: 12px;
+    background: var(--workspace-subtle);
+  }
+  .manual-tabs button {
+    height: 36px;
+    border: 0;
+    border-radius: 9px;
+    color: var(--workspace-muted);
+    background: transparent;
+    font-size: 13px;
+    font-weight: 680;
+  }
+  .manual-tabs button.on {
+    color: var(--workspace-strong);
+    background: var(--workspace-raised);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .18);
+  }
+  .manual-form { display: grid; gap: 11px; }
+  .manual-hint {
+    margin: 0;
+    color: var(--workspace-faint);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+
+  .privacy {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    color: var(--workspace-faint);
+    font-size: 12.5px;
+    text-align: center;
+  }
+
+  .app-card {
+    margin-top: auto;
+    padding: 13px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 16px;
+    background: var(--workspace-raised);
+  }
+  .app-meta {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 3px;
+  }
+  .app-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .app-title-row strong { color: var(--workspace-strong); font-size: 13.5px; font-weight: 700; }
+  .app-meta small { color: var(--workspace-muted); font-size: 12px; line-height: 1.38; }
+  .chip {
+    height: 20px;
+    padding: 0 7px;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 999px;
+    color: var(--workspace-accent);
+    background: var(--workspace-accent-soft);
+    font-size: 11px;
+    font-weight: 720;
+  }
+  .chip.subtle {
+    color: var(--workspace-muted);
+    background: var(--workspace-subtle);
+  }
+  .small-btn {
+    height: 36px;
+    padding: 0 13px;
+    flex: 0 0 auto;
+    border: 1px solid var(--workspace-line);
+    border-radius: 11px;
+    color: var(--workspace-strong);
+    background: transparent;
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .small-btn.accent {
+    border-color: transparent;
+    color: #fff;
+    background: var(--workspace-accent);
+  }
+  .small-btn:disabled { opacity: .6; }
+
+  .download {
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--workspace-accent);
+    font-size: 13.5px;
+    font-weight: 660;
+    text-underline-offset: 3px;
+  }
+
+  .install-backdrop {
+    position: absolute;
+    z-index: 30;
+    inset: 0;
+    padding: 20px;
+    display: grid;
+    align-items: end;
+    background: rgba(4, 9, 6, .6);
+    backdrop-filter: blur(4px);
+  }
+  .install {
+    position: relative;
+    padding: 24px 20px calc(var(--safe-bottom) + 18px);
+    display: grid;
+    justify-items: center;
+    gap: 8px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 24px;
+    background: var(--workspace-raised);
+    text-align: center;
+  }
   .install small { color: var(--workspace-accent); font-size: 12px; font-weight: 750; letter-spacing: .04em; text-transform: uppercase; }
   .install strong { color: var(--workspace-strong); font-size: 19px; }
   .install p { margin: 0 0 6px; color: var(--workspace-muted); font-size: 14px; }
   .install-actions { width: 100%; margin-top: 12px; display: grid; gap: 12px; }
-  .install-actions .primary, .install-actions .secondary, .install-actions .quiet { width: 100%; height: 50px; margin: 0; padding: 0 16px; display: flex; align-items: center; justify-content: center; gap: 10px; border-radius: 14px; font-size: 15px; font-weight: 700; text-decoration: none; box-sizing: border-box; }
-  .install-actions .secondary { border: 1px solid color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); color: var(--workspace-accent); background: var(--workspace-accent-soft); }
-  .install-actions .quiet { border: 1px solid var(--workspace-line); color: var(--workspace-muted); background: transparent; font-weight: 650; }
-  .install-actions .quiet svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-  .close { position: absolute; top: 12px; right: 12px; width: 34px; height: 34px; display: grid; place-items: center; border: 0; border-radius: 10px; color: var(--workspace-muted); background: transparent; }
-  .quiet { margin-top: 4px; padding: 8px; border: 0; color: var(--workspace-muted); background: transparent; font-size: 14px; }
+  .install-actions .primary, .install-actions .secondary, .install-actions .quiet {
+    width: 100%;
+    height: 50px;
+    margin: 0;
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    border-radius: 14px;
+    font-size: 15px;
+    font-weight: 700;
+    text-decoration: none;
+    box-sizing: border-box;
+  }
+  .install-actions .secondary {
+    border: 1px solid color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line));
+    color: var(--workspace-accent);
+    background: var(--workspace-accent-soft);
+  }
+  .install-actions .quiet {
+    border: 1px solid var(--workspace-line);
+    color: var(--workspace-muted);
+    background: transparent;
+    font-weight: 650;
+  }
+  .install-actions .quiet svg {
+    width: 18px;
+    height: 18px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .close {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    width: 34px;
+    height: 34px;
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-radius: 10px;
+    color: var(--workspace-muted);
+    background: transparent;
+  }
 </style>

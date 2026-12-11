@@ -144,7 +144,14 @@
       <ThreadAvatar seed={session.nativeSessionId || session.sessionName || session.id} label={sessionName(session)} size={36} />
       <span class="identity">
         <strong>{sessionName(session)}</strong>
-        <small><BrandIcon name={session.agent} size={11} />{session.agentLabel} · <span class="state state-{session.status}">{session.pendingQuestion ? client.tr("Question waiting", "Pergunta esperando") : displayText(client.language, session.statusLabel)}</span></small>
+        <small>
+          <BrandIcon name={session.agent} size={11} />{session.agentLabel} ·
+          {#if client.connection.state === "connecting"}
+            <span class="state-syncing"><i class="mini-spin" aria-hidden="true"></i>{client.connection.label}</span>
+          {:else}
+            <span class="state state-{session.status}">{session.pendingQuestion ? client.tr("Question waiting", "Pergunta esperando") : displayText(client.language, session.statusLabel)}</span>
+          {/if}
+        </small>
       </span>
       {#if tightest}
         <span class="usage" class:low={tightest.remaining <= 20} class:mid={tightest.remaining > 20 && tightest.remaining <= 50} style:--remaining={`${tightest.remaining * 3.6}deg`} title={tightest.title} role="img" aria-label={tightest.title}><b>{tightest.remaining}</b></span>
@@ -292,15 +299,23 @@
 </section>
 
 {#if subagent && session}
-  <div class="sheet-backdrop" transition:fade={{ duration: 150 }} onclick={(event) => { if (event.target === event.currentTarget) subagent = null; }} role="presentation">
-    <div class="sheet" role="dialog" aria-modal="true" aria-label={activityDisplayTitle(subagent.activity, client.language)} transition:fly={{ y: 40, duration: 220, easing: cubicOut }}>
+  <div class="sheet-backdrop" transition:fade={{ duration: 180 }} onclick={(event) => { if (event.target === event.currentTarget) subagent = null; }} role="presentation">
+    <div class="sheet" role="dialog" aria-modal="true" aria-label={activityDisplayTitle(subagent.activity, client.language)} transition:fly={{ y: 48, duration: 290, easing: cubicOut }}>
+      <span class="sheet-grabber" aria-hidden="true"></span>
       <header>
         <strong>{activityDisplayTitle(subagent.activity, client.language)}</strong>
         <button type="button" aria-label={client.tr("Close", "Fechar")} onclick={() => (subagent = null)}><LumeIcon name="close" size={16} /></button>
       </header>
       <div class="sheet-body">
         {#if subagent.events === null}
-          <p class="sheet-note">{client.tr("Loading what it did…", "Carregando o que ele fez…")}</p>
+          <div class="sheet-skeleton" aria-busy="true" aria-label={client.tr("Loading activity", "Carregando atividade")}>
+            {#each ["76%", "58%", "84%", "64%"] as width, index (index)}
+              <div class="sheet-skel-row">
+                <span class="skel skel-circle sheet-skel-dot"></span>
+                <span class="skel sheet-skel-line" style:width={width}></span>
+              </div>
+            {/each}
+          </div>
         {:else if subagent.error}
           <p class="sheet-note">{subagent.error}</p>
         {:else if !subagent.events.length}
@@ -323,12 +338,15 @@
 <style>
   .chat { height: 100%; display: flex; flex-direction: column; }
   .chat > :global(*) { flex: 0 0 auto; min-width: 0; }
-  .chat-header { padding: calc(var(--safe-top) + 8px) 12px 10px 6px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--workspace-line); background: color-mix(in srgb, var(--workspace-sidebar) 90%, transparent); backdrop-filter: blur(14px); }
+  .chat-header { padding: calc(var(--safe-top) + 8px) 12px 10px 6px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--workspace-line); background: color-mix(in srgb, var(--workspace-sidebar) 86%, transparent); backdrop-filter: blur(20px) saturate(160%); -webkit-backdrop-filter: blur(20px) saturate(160%); }
   .back { width: 40px; height: 40px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 12px; color: var(--workspace-strong); background: transparent; }
   .back svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
   .identity { min-width: 0; flex: 1; display: grid; gap: 2px; }
   .identity strong { overflow: hidden; color: var(--workspace-strong); font-size: 16px; font-weight: 740; text-overflow: ellipsis; white-space: nowrap; }
   .identity small { min-width: 0; display: flex; align-items: center; gap: 5px; overflow: hidden; color: var(--workspace-muted); font-size: 12.5px; white-space: nowrap; }
+  .state-syncing { display: inline-flex; align-items: center; gap: 5px; color: var(--workspace-accent); font-weight: 640; }
+  .mini-spin { width: 10px; height: 10px; border: 1.8px solid color-mix(in srgb, currentColor 28%, transparent); border-top-color: currentColor; border-radius: 50%; animation: chat-spin 760ms linear infinite; }
+  @keyframes chat-spin { to { transform: rotate(360deg); } }
   .state-running { color: #6ea6d6; }
   .state-permission_required, .state-waiting_for_input { color: #d39a4c; }
   .state-completed { color: #57b380; }
@@ -346,12 +364,17 @@
   .subagent.status-running i { background: #6ea6d6; box-shadow: 0 0 0 3px rgba(110, 166, 214, .2); }
   .subagent.status-completed i { background: #57b380; }
   .subagent.status-failed i { background: #d06e66; }
-  .sheet-backdrop { position: fixed; z-index: 30; inset: 0; display: grid; align-items: end; background: rgba(4, 9, 6, .55); }
-  .sheet { max-height: 82vh; display: grid; grid-template-rows: auto minmax(0, 1fr); border: 1px solid var(--workspace-line); border-bottom: 0; border-radius: 22px 22px 0 0; background: var(--workspace-bg); }
-  .sheet header { padding: 14px 12px 10px 18px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--workspace-line); }
+  .sheet-backdrop { position: fixed; z-index: 30; inset: 0; display: grid; align-items: end; background: rgba(4, 9, 6, .52); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  .sheet { max-height: 82vh; display: grid; grid-template-rows: auto auto minmax(0, 1fr); border: 1px solid var(--workspace-line); border-bottom: 0; border-radius: 24px 24px 0 0; background: var(--workspace-bg); box-shadow: 0 -16px 40px rgba(0, 0, 0, .35); }
+  .sheet-grabber { width: 38px; height: 4.5px; margin: 9px auto 2px; border-radius: 999px; background: color-mix(in srgb, var(--workspace-muted) 38%, transparent); }
+  .sheet header { padding: 8px 12px 10px 18px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--workspace-line); }
   .sheet header strong { flex: 1; color: var(--workspace-strong); font-size: 16px; }
   .sheet header button { width: 36px; height: 36px; display: grid; place-items: center; border: 0; border-radius: 11px; color: var(--workspace-muted); background: transparent; }
-  .sheet-body { min-height: 0; padding: 12px 14px calc(var(--safe-bottom) + 18px); display: grid; align-content: start; gap: 12px; overflow-y: auto; }
+  .sheet-body { min-height: 0; padding: 14px 14px calc(var(--safe-bottom) + 18px); display: grid; align-content: start; gap: 12px; overflow-y: auto; }
+  .sheet-skeleton { display: grid; gap: 12px; padding: 4px 2px; }
+  .sheet-skel-row { display: flex; align-items: center; gap: 10px; }
+  .sheet-skel-dot { width: 14px; height: 14px; flex: 0 0 auto; }
+  .sheet-skel-line { height: 13px; border-radius: 7px; }
   .sheet-note { margin: 0; color: var(--workspace-muted); font-size: 14px; }
   .subagent-reply { padding-top: 6px; border-top: 1px solid var(--workspace-line); }
   .bookmarks { padding: 0 12px; }
@@ -375,6 +398,7 @@
   .changed-files { border: 1px solid var(--workspace-line); border-radius: 14px; background: var(--workspace-raised); }
   .changed-toggle { width: 100%; min-height: 44px; padding: 0 12px; display: flex; align-items: center; gap: 8px; border: 0; color: var(--workspace-strong); background: transparent; font-size: 13.5px; font-weight: 650; }
   .changed-toggle span { flex: 1; text-align: left; }
+  .changed-toggle > :global(svg:last-child) { transition: transform 220ms var(--ease-ios); }
   .changed-files.open .changed-toggle > :global(svg:last-child) { transform: rotate(180deg); }
   .changed-list { padding: 0 8px 8px; display: grid; gap: 2px; }
   .changed-file { min-height: 34px; padding: 0 6px; display: flex; align-items: center; gap: 8px; border-radius: 9px; color: var(--workspace-text); font: 12.5px var(--lume-font-code, monospace); }

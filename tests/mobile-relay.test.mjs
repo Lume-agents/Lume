@@ -7,7 +7,13 @@ import {
   ed25519Sign,
   ed25519SignFallback,
 } from "../mobile/src/ed25519.ts";
-import { parsePairingTarget, pairingIntentUrl } from "../mobile/src/pairing.ts";
+import {
+  formatPairingFailure,
+  isRelayConnectingError,
+  isTransportNetworkError,
+  parsePairingTarget,
+  pairingIntentUrl,
+} from "../mobile/src/pairing.ts";
 import { ChunkReassembler, encodeWireFrames, isAllowedRelayUrl, relayWebsocketUrl } from "../mobile/src/relay.ts";
 import { relayPairingSecret } from "../mobile/src/crypto.ts";
 
@@ -117,4 +123,50 @@ test("relayWebsocketUrl, relayPairingSecret, and chunking round-trip cleanly", a
     assert.equal(capped.push(`t${i}`, 0, 2, "YQ"), null);
   }
   assert.equal(capped.push("t4", 0, 1, "YQ"), null);
+});
+
+test("isTransportNetworkError and formatPairingFailure distinguish Relay vs LAN errors", () => {
+  assert.equal(isTransportNetworkError(new TypeError("Failed to fetch")), true);
+  assert.equal(isTransportNetworkError(new Error("Network request failed")), true);
+  assert.equal(isTransportNetworkError(new Error("net::ERR_ADDRESS_UNREACHABLE")), true);
+  const aborted = new Error("signal is aborted without reason");
+  aborted.name = "AbortError";
+  assert.equal(isTransportNetworkError(aborted), true);
+
+  const httpErr = Object.assign(new Error("Pairing code expired"), { status: 401 });
+  assert.equal(isTransportNetworkError(httpErr), false);
+
+  const relayNet = formatPairingFailure(new TypeError("Failed to fetch"), {
+    hasRelay: true,
+    platform: "android",
+    language: "pt-BR",
+  });
+  assert.match(relayNet, /Relay/i);
+  assert.doesNotMatch(relayNet, /rede local|mesmo Wi-Fi/i);
+
+  const relayRejected = formatPairingFailure(new Error("Relay rejected connection (pairing_invalid)"), {
+    hasRelay: true,
+    platform: "android",
+    language: "pt-BR",
+  });
+  assert.match(relayRejected, /Relay recusou/i);
+
+  const expired = formatPairingFailure(new Error("O código de pareamento expirou"), {
+    hasRelay: true,
+    platform: "android",
+    language: "pt-BR",
+  });
+  assert.match(expired, /expirou/i);
+
+  const lanNet = formatPairingFailure(new TypeError("Failed to fetch"), {
+    hasRelay: false,
+    platform: "android",
+    language: "pt-BR",
+  });
+  assert.match(lanNet, /rede local/i);
+  assert.match(lanNet, /Relay/i);
+
+  assert.equal(isRelayConnectingError(Object.assign(new Error("Still connecting via Relay…"), { code: "RELAY_CONNECTING" })), true);
+  assert.equal(isRelayConnectingError(new Error("Relay is not connected yet.")), true);
+  assert.equal(isRelayConnectingError(new Error("Unauthorized")), false);
 });

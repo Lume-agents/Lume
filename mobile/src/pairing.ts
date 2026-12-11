@@ -77,6 +77,67 @@ export function pairingIntentUrl(target: PairingTarget) {
   return `intent://pair?${query.toString()}#Intent;scheme=lume;package=com.tulerws.lume.mobile;S.browser_fallback_url=${fallback};end`;
 }
 
+export function isRelayConnectingError(error: unknown): boolean {
+  const code = String((error as { code?: string })?.code || "");
+  if (code === "RELAY_CONNECTING") return true;
+  const detail = String((error as Error)?.message || error);
+  return /relay is not connected yet|still connecting via relay|relay ainda não conectado|conectando via relay/i.test(detail);
+}
+
+export function isTransportNetworkError(error: unknown): boolean {
+  const status = (error as { status?: number })?.status;
+  if (typeof status === "number" && Number.isFinite(status)) return false;
+  if (error instanceof TypeError) return true;
+  const name = String((error as Error)?.name || "");
+  const detail = String((error as Error)?.message || error);
+  return name === "AbortError" || /failed to fetch|networkerror|network request failed|load failed|abort|timeout|timed out|offline|err_/i.test(detail);
+}
+
+export function formatPairingFailure(
+  error: unknown,
+  options: { hasRelay: boolean; platform: string; language: "en" | "pt-BR" },
+): string {
+  const pt = options.language === "pt-BR";
+  const tr = (en: string, ptBr: string) => (pt ? ptBr : en);
+  const detail = String((error as Error)?.message || error);
+  if (/não está ativo|expirou|not active|expired|pairing_expired|pairing_not_open/i.test(detail)) {
+    return tr(
+      "Pairing code expired — generate a new QR code in Lume Desktop.",
+      "O código de pareamento expirou: gere um novo QR no Lume do computador.",
+    );
+  }
+  if (options.hasRelay) {
+    if (/relay rejected|unauthorized|forbidden|pairing_invalid|invalid_pairing/i.test(detail)) {
+      return tr(
+        "Relay rejected pairing. Generate a new QR code in Lume Desktop while Relay is connected.",
+        "O Relay recusou o pareamento. Gere um novo QR no Lume do computador com o Relay conectado.",
+      );
+    }
+    if (
+      /could not connect to relay|relay closed|relay error/i.test(detail)
+      || isTransportNetworkError(error)
+    ) {
+      return tr(
+        "Could not connect via Relay. Confirm Lume is open on your computer with Relay connected and your phone has internet access.",
+        "Não foi possível conectar via Relay. Confira se o Lume está aberto no computador com o Relay conectado e se o celular tem acesso à internet.",
+      );
+    }
+    return detail;
+  }
+  if (isTransportNetworkError(error)) {
+    return options.platform === "ios"
+      ? tr(
+          "Could not reach Lume on the local network. In iPhone Settings, allow local network access and check Wi-Fi (or enable Relay on your computer to pair over 5G).",
+          "Não foi possível alcançar o Lume na rede local. Nos Ajustes do iPhone, permita acesso à rede local e confira o mesmo Wi-Fi (ou ative o Relay no computador para parear pelo 5G).",
+        )
+      : tr(
+          "Could not reach Lume on the local network. Confirm both devices are on the same Wi-Fi (or enable Relay on your computer to pair over 5G).",
+          "Não foi possível alcançar o Lume na rede local. Confira se os dois aparelhos estão no mesmo Wi-Fi (ou ative o Relay no computador para parear pelo 5G).",
+        );
+  }
+  return detail;
+}
+
 export function suggestedDeviceName() {
   if (/iPad/i.test(navigator.userAgent)) return "iPad";
   if (/iPhone/i.test(navigator.userAgent)) return "iPhone";

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { fade, fly } from "svelte/transition";
+  import { fade, fly, scale } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import type { Language } from "$lib/i18n";
   import BrandIcon from "$lib/BrandIcon.svelte";
@@ -282,17 +282,31 @@
       <LumeIcon name="search" size={14} />
       <input bind:this={searchInput} bind:value={query} type="search" placeholder={tab === "catalog" ? tr("Search plugins", "Buscar plugins") : tr("Search extensions", "Buscar extensões")} aria-label={tr("Search", "Buscar")} />
     </label>
-    <button class="bar-icon" type="button" title={tr("Refresh", "Atualizar")} aria-label={tr("Refresh", "Atualizar")} disabled={loading || catalogLoading} onclick={() => { void load(); if (tab === "catalog") void loadCatalog(true); }}><LumeIcon name="refresh" size={15} /></button>
+    <button class="bar-icon" class:spinning={loading || catalogLoading} type="button" title={tr("Refresh", "Atualizar")} aria-label={tr("Refresh", "Atualizar")} disabled={loading || catalogLoading} onclick={() => { void load(); if (tab === "catalog") void loadCatalog(true); }}><LumeIcon name="refresh" size={15} /></button>
     <button class="bar-icon" type="button" title={tr("Close", "Fechar")} aria-label={tr("Close extensions", "Fechar extensões")} onclick={onClose}><LumeIcon name="close" size={15} /></button>
   </header>
 
   <nav class="agent-rail" aria-label={tr("Agents", "Agentes")}>
-    {#each agents as item (item.agent)}
-      <button class:on={item.agent === agent?.agent} class:empty={tab === "installed" && !item.items.length} type="button" onclick={() => chooseAgent(item.agent)}>
-        <BrandIcon name={item.agent as never} size={18} />
-        <span><strong>{item.label}</strong><small>{tab === "catalog" ? (item.managesPlugins ? tr("Plugin catalog", "Catálogo de plugins") : tr("No catalog", "Sem catálogo")) : tr(`${item.items.length} installed`, `${item.items.length} instalados`)}</small></span>
-      </button>
-    {/each}
+    {#if loading && !agents.length}
+      <div class="rail-skel-list" aria-busy="true" aria-label={tr("Loading agents", "Carregando agentes")}>
+        {#each [0, 1, 2, 3] as index (index)}
+          <div class="rail-skel-item" style={`--skel-delay: ${index * 65}ms`}>
+            <span class="lume-skel lume-skel-circle" style="width: 20px; height: 20px;"></span>
+            <span class="rail-skel-lines">
+              <span class="lume-skel" style={`width: ${70 - index * 6}%; height: 10px;`}></span>
+              <span class="lume-skel" style={`width: ${48 + (index % 2) * 14}%; height: 8px;`}></span>
+            </span>
+          </div>
+        {/each}
+      </div>
+    {:else}
+      {#each agents as item (item.agent)}
+        <button class:on={item.agent === agent?.agent} class:empty={tab === "installed" && !item.items.length} type="button" onclick={() => chooseAgent(item.agent)}>
+          <BrandIcon name={item.agent as never} size={18} />
+          <span><strong>{item.label}</strong><small>{tab === "catalog" ? (item.managesPlugins ? tr("Plugin catalog", "Catálogo de plugins") : tr("No catalog", "Sem catálogo")) : tr(`${item.items.length} installed`, `${item.items.length} instalados`)}</small></span>
+        </button>
+      {/each}
+    {/if}
     {#if project}
       <p class="rail-project" title={project}><LumeIcon name="folder" size={13} /><span>{tr("Including", "Incluindo")} <b>{project.split(/[\\/]/).filter(Boolean).at(-1)}</b></span></p>
     {/if}
@@ -300,19 +314,46 @@
 
   <div class="extensions-main">
     {#if notice}
-      <div class="notice {notice.tone}" role="status" transition:fly={{ y: -4, duration: 140 }}>
+      <div class="notice {notice.tone}" role="status" transition:fly={{ y: -6, duration: 190, easing: cubicOut }}>
         <span>{notice.text}</span>
         <button type="button" aria-label={tr("Dismiss", "Fechar")} onclick={() => (notice = null)}><LumeIcon name="close" size={12} /></button>
       </div>
     {/if}
 
     {#if loading && !agents.length}
-      <div class="state"><span class="spinner" aria-hidden="true"></span>{tr("Reading what your agents have installed…", "Lendo o que seus agentes têm instalado…")}</div>
+      <div class="ext-skel-view" aria-busy="true" aria-label={tr("Reading what your agents have installed…", "Lendo o que seus agentes têm instalado…")} in:fade={{ duration: 150 }}>
+        <div class="skel-filter-row">
+          {#each [62, 76, 68, 92, 82] as width, idx (idx)}
+            <span class="lume-skel lume-skel-pill" style={`width: ${width}px; height: 28px; animation-delay: ${idx * 45}ms;`}></span>
+          {/each}
+        </div>
+        <span class="lume-skel skel-section-heading" style="width: 118px; height: 11px;"></span>
+        <div class="card-grid">
+          {#each [0, 1, 2, 3, 4, 5] as index (index)}
+            <div class="ext-card skel-card" style={`--skel-delay: ${index * 55}ms`}>
+              <span class="card-head">
+                <span class="lume-skel skel-card-icon"></span>
+                <span class="lume-skel" style={`width: ${52 + (index % 3) * 14}%; height: 12px;`}></span>
+              </span>
+              <span class="skel-card-body">
+                <span class="lume-skel" style="width: 94%; height: 9px;"></span>
+                <span class="lume-skel" style={`width: ${64 + (index % 2) * 18}%; height: 9px;`}></span>
+              </span>
+              <span class="card-meta">
+                <span class="lume-skel lume-skel-pill" style="width: 54px; height: 18px;"></span>
+                <span class="lume-skel" style="width: 44px; height: 10px;"></span>
+              </span>
+            </div>
+          {/each}
+        </div>
+      </div>
     {:else if loadError}
-      <div class="state error">{loadError}</div>
+      <div class="state error" in:fade={{ duration: 150 }}>{loadError}</div>
     {:else if !agent}
-      <div class="state">{tr("No coding agents were found on this machine.", "Nenhum agente de código foi encontrado nesta máquina.")}</div>
+      <div class="state" in:fade={{ duration: 150 }}>{tr("No coding agents were found on this machine.", "Nenhum agente de código foi encontrado nesta máquina.")}</div>
     {:else if tab === "installed"}
+      {#key `installed:${agent.agent}`}
+      <div class="tab-stage" in:fade={{ duration: 170 }}>
       <div class="kind-filter" role="group" aria-label={tr("Show", "Mostrar")}>
         <button class:on={kindFilter === "all"} type="button" onclick={() => (kindFilter = "all")}>{tr("All", "Tudo")}<small>{agent.items.length}</small></button>
         {#each kinds as kind (kind)}
@@ -351,13 +392,42 @@
           </div>
         </section>
       {/each}
+      </div>
+      {/key}
     {:else if !agent.managesPlugins}
-      <div class="state">{agent.cli ? tr(`Lume does not yet manage a catalog for ${agent.label}. Its detected extensions are under Installed.`, `O Lume ainda não gerencia um catálogo para ${agent.label}. As extensões detectadas estão em Instalados.`) : tr(`Install the ${agent.label} CLI to browse its plugins.`, `Instale a CLI do ${agent.label} para ver os plugins dele.`)}</div>
+      <div class="state" in:fade={{ duration: 160 }}>{agent.cli ? tr(`Lume does not yet manage a catalog for ${agent.label}. Its detected extensions are under Installed.`, `O Lume ainda não gerencia um catálogo para ${agent.label}. As extensões detectadas estão em Instalados.`) : tr(`Install the ${agent.label} CLI to browse its plugins.`, `Instale a CLI do ${agent.label} para ver os plugins dele.`)}</div>
     {:else if catalogLoading && !catalog}
-      <div class="state"><span class="spinner" aria-hidden="true"></span>{tr(`Asking ${agent.label} for its marketplaces…`, `Pedindo ao ${agent.label} os marketplaces…`)}</div>
+      <div class="ext-skel-view" aria-busy="true" aria-label={tr(`Asking ${agent.label} for its marketplaces…`, `Pedindo ao ${agent.label} os marketplaces…`)} in:fade={{ duration: 150 }}>
+        <div class="catalog-toolbar">
+          <span class="lume-skel" style="width: 210px; height: 12px;"></span>
+          <span class="lume-skel lume-skel-pill" style="width: 155px; height: 28px;"></span>
+        </div>
+        <div class="card-grid">
+          {#each [0, 1, 2, 3, 4, 5, 6, 7] as index (index)}
+            <div class="ext-card catalog-card skel-card" style={`--skel-delay: ${index * 45}ms`}>
+              <span class="card-head">
+                <span class="lume-skel skel-card-icon"></span>
+                <span class="lume-skel" style={`width: ${46 + (index % 3) * 15}%; height: 12px;`}></span>
+                <span class="lume-skel lume-skel-pill" style="width: 48px; height: 16px; margin-left: auto;"></span>
+              </span>
+              <span class="skel-card-body">
+                <span class="lume-skel" style="width: 96%; height: 9px;"></span>
+                <span class="lume-skel" style={`width: ${58 + (index % 3) * 12}%; height: 9px;`}></span>
+              </span>
+              <span class="card-meta">
+                <span class="lume-skel lume-skel-pill" style="width: 62px; height: 18px;"></span>
+                <span class="lume-skel" style="width: 56px; height: 10px;"></span>
+                <span class="lume-skel lume-skel-pill" style="width: 66px; height: 24px; margin-left: auto;"></span>
+              </span>
+            </div>
+          {/each}
+        </div>
+      </div>
     {:else if catalogError}
-      <div class="state error">{catalogError}</div>
+      <div class="state error" in:fade={{ duration: 150 }}>{catalogError}</div>
     {:else if catalog}
+      {#key `catalog:${agent.agent}`}
+      <div class="tab-stage" in:fade={{ duration: 170 }}>
       <div class="catalog-toolbar">
         <p class="catalog-summary">{catalogMatches.length} plugins · {tr(`installed with the ${agent.label} CLI`, `instalação pela CLI do ${agent.label}`)}</p>
         <LumeSelect value={catalogSort} options={sortOptions} ariaLabel={tr("Sort plugins", "Ordenar plugins")} variant="heading" minWidth={155} menuMinWidth={190} onValueChange={(value) => { catalogSort = value as CatalogSort; catalogLimit = catalogPage; }} />
@@ -412,12 +482,14 @@
       {#if catalogMatches.length > catalogLimit}
         <button class="show-more" type="button" onclick={() => (catalogLimit += catalogPage)}>{tr(`Show more (${catalogMatches.length - catalogLimit})`, `Mostrar mais (${catalogMatches.length - catalogLimit})`)}</button>
       {/if}
+      </div>
+      {/key}
     {/if}
   </div>
 
   {#if selected && agent}
     {@const item = selected}
-    <aside class="detail" aria-label={item.name} in:fly={{ x: 16, duration: 180, easing: cubicOut }} out:fly={{ x: 12, duration: 120 }}>
+    <aside class="detail" aria-label={item.name} in:fly={{ x: 24, duration: 240, easing: cubicOut }} out:fly={{ x: 16, duration: 150, easing: cubicOut }}>
       <header>
         <span class="card-icon"><PluginImage url={item.iconUrl} darkUrl={item.iconDarkUrl}>{@render kindIcon(item.kind, 17)}</PluginImage></span>
         <span class="detail-title"><strong>{item.name}</strong><small>{kindLabel(item.kind, false)} · {scopeLabel(item.scope)}{item.version ? ` · v${item.version}` : ""}</small></span>
@@ -444,13 +516,20 @@
       {#if item.path}
         <div class="detail-preview">
           {#if preview?.id !== item.id || (!preview.text && !preview.error)}
-            <span class="spinner" aria-hidden="true"></span>
+            <div class="preview-skel" aria-busy="true" aria-label={tr("Loading file preview", "Carregando visualização do arquivo")}>
+              <span class="lume-skel" style="width: 44%; height: 13px;"></span>
+              <span class="lume-skel" style="width: 94%; height: 9px;"></span>
+              <span class="lume-skel" style="width: 88%; height: 9px;"></span>
+              <span class="lume-skel" style="width: 72%; height: 9px;"></span>
+              <span class="lume-skel preview-skel-code"></span>
+              <span class="lume-skel" style="width: 82%; height: 9px;"></span>
+            </div>
           {:else if preview.error}
-            <p class="preview-error">{preview.error}</p>
+            <p class="preview-error" in:fade={{ duration: 140 }}>{preview.error}</p>
           {:else if /\.md$/i.test(item.path)}
-            <div class="markdown">{@html renderSafeMarkdown(previewBody(preview.text))}</div>
+            <div class="markdown" in:fade={{ duration: 160 }}>{@html renderSafeMarkdown(previewBody(preview.text))}</div>
           {:else}
-            <pre>{preview.text}</pre>
+            <pre in:fade={{ duration: 160 }}>{preview.text}</pre>
           {/if}
         </div>
       {/if}
@@ -458,8 +537,8 @@
   {/if}
 
   {#if pending}
-    <div class="confirm-backdrop" transition:fade={{ duration: 120 }}>
-      <div class="confirm" role="alertdialog" aria-modal="true" aria-labelledby="extension-confirm-title">
+    <div class="confirm-backdrop" transition:fade={{ duration: 160 }}>
+      <div class="confirm" role="alertdialog" aria-modal="true" aria-labelledby="extension-confirm-title" in:scale={{ start: 0.95, duration: 200, easing: cubicOut }} out:scale={{ start: 0.97, duration: 130 }}>
         <strong id="extension-confirm-title">{tr("This plugin installs by running a command", "Este plugin é instalado rodando um comando")}</strong>
         <p>{tr("The marketplace declares the command below. It runs on this machine as you; install only plugins you trust.", "O marketplace declara o comando abaixo. Ele roda nesta máquina com o seu usuário; instale apenas plugins em que você confia.")}</p>
         <pre>{pending.command}</pre>
@@ -479,29 +558,45 @@
   .extensions-title strong { font-size: 14px; font-weight: 720; letter-spacing: -.01em; }
   .title-mark { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .extensions-tabs { display: inline-flex; gap: 2px; padding: 2px; border-radius: 9px; background: var(--workspace-subtle); }
-  .extensions-tabs button { height: 26px; padding: 0 11px; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
+  .extensions-tabs button { height: 26px; padding: 0 11px; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: color 160ms ease, background-color 180ms var(--lume-ease-apple), box-shadow 180ms ease, scale 140ms var(--lume-ease-spring); }
+  .extensions-tabs button:hover:not(.on) { color: var(--workspace-strong); }
   .extensions-tabs button.on { color: var(--workspace-strong); background: var(--workspace-raised); box-shadow: 0 1px 3px rgba(20, 38, 30, .12); }
-  .extensions-search { min-width: 0; max-width: 340px; height: 32px; margin-left: auto; padding: 0 10px; display: flex; flex: 1; align-items: center; gap: 7px; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-faint); background: var(--workspace-raised); }
-  .extensions-search:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 50%, var(--workspace-line)); }
+  .extensions-search { min-width: 0; max-width: 340px; height: 32px; margin-left: auto; padding: 0 10px; display: flex; flex: 1; align-items: center; gap: 7px; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-faint); background: var(--workspace-raised); transition: border-color 160ms ease, box-shadow 180ms ease; }
+  .extensions-search:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 55%, var(--workspace-line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 12%, transparent); }
   .extensions-search input { min-width: 0; flex: 1; border: 0; outline: 0; color: var(--workspace-strong); background: transparent; font: 12px var(--lume-font-ui, Inter, sans-serif); }
-  .bar-icon { width: 30px; height: 30px; padding: 0; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 8px; color: var(--workspace-muted); background: transparent; cursor: pointer; }
+  .bar-icon { width: 30px; height: 30px; padding: 0; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 8px; color: var(--workspace-muted); background: transparent; cursor: pointer; transition: var(--lume-tactile); }
   .bar-icon:hover:not(:disabled) { color: var(--workspace-accent); background: var(--workspace-subtle); }
   .bar-icon:disabled { opacity: .4; cursor: default; }
+  .bar-icon.spinning :global(svg) { animation: ext-spin 780ms linear infinite; }
 
   .agent-rail { min-height: 0; padding: 12px 10px; display: flex; flex-direction: column; gap: 3px; overflow-y: auto; border-right: 1px solid var(--workspace-line); }
-  .agent-rail button { width: 100%; min-height: 46px; padding: 6px 9px; display: flex; align-items: center; gap: 10px; border: 0; border-radius: 10px; color: var(--workspace-text); background: transparent; text-align: left; cursor: pointer; transition: background 120ms ease; }
+  .agent-rail button { width: 100%; min-height: 46px; padding: 6px 9px; display: flex; align-items: center; gap: 10px; border: 0; border-radius: 10px; color: var(--workspace-text); background: transparent; text-align: left; cursor: pointer; transition: background-color 160ms var(--lume-ease-apple), opacity 160ms ease, scale 140ms var(--lume-ease-spring); }
   .agent-rail button:hover { background: var(--workspace-subtle); }
   .agent-rail button.on { background: var(--workspace-accent-soft); }
   .agent-rail button span { min-width: 0; display: grid; gap: 2px; }
   .agent-rail strong { color: var(--workspace-strong); font: 680 12px/1.2 var(--lume-font-ui, Inter, sans-serif); }
   .agent-rail small { color: var(--workspace-faint); font: 600 10px/1.2 var(--lume-font-ui, Inter, sans-serif); }
+  .rail-skel-list { display: flex; flex-direction: column; gap: 4px; }
+  .rail-skel-item { min-height: 46px; padding: 6px 9px; display: flex; align-items: center; gap: 10px; border-radius: 10px; }
+  .rail-skel-lines { flex: 1; min-width: 0; display: grid; gap: 6px; }
+  .rail-skel-item .lume-skel { animation-delay: var(--skel-delay, 0ms); }
   .rail-project { margin: auto 2px 0; padding: 9px 7px 2px; display: flex; align-items: center; gap: 7px; border-top: 1px solid var(--workspace-line); color: var(--workspace-faint); font: 600 10px/1.35 var(--lume-font-ui, Inter, sans-serif); }
   .rail-project span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rail-project b { color: var(--workspace-muted); }
 
   .extensions-main { position: relative; min-width: 0; min-height: 0; padding: 16px 20px 28px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--workspace-scroll-thumb) transparent; }
+  .tab-stage { min-width: 0; }
+  .ext-skel-view { display: flex; flex-direction: column; gap: 14px; }
+  .skel-filter-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .skel-section-heading { margin-top: 2px; }
+  .skel-card { pointer-events: none; }
+  .skel-card .lume-skel { animation-delay: var(--skel-delay, 0ms); }
+  .skel-card-icon { width: 26px; height: 26px; border-radius: 7px; flex: 0 0 auto; }
+  .skel-card-body { display: grid; gap: 6px; align-content: center; }
+  .preview-skel { display: grid; gap: 9px; padding: 2px 0; }
+  .preview-skel-code { width: 100%; height: 58px; border-radius: 8px; margin: 4px 0; }
   .kind-filter { margin-bottom: 14px; display: flex; flex-wrap: wrap; gap: 5px; }
-  .kind-filter button { height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: transparent; font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
+  .kind-filter button { height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: transparent; font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: var(--lume-tactile); }
   .kind-filter button:hover { color: var(--workspace-strong); background: var(--workspace-subtle); }
   .kind-filter button.on { border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .kind-filter small { color: var(--workspace-faint); font-size: 10px; font-variant-numeric: tabular-nums; }
@@ -509,9 +604,9 @@
   .kind-section h3 { margin: 0 0 9px; display: flex; align-items: center; gap: 7px; color: var(--workspace-muted); font: 700 11px/1 var(--lume-font-ui, Inter, sans-serif); letter-spacing: .02em; }
   .kind-section h3 small { color: var(--workspace-faint); font-weight: 650; }
   .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 8px; }
-  .ext-card { min-width: 0; min-height: 104px; padding: 11px 12px 10px; display: grid; grid-template-rows: auto 1fr auto; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 12px; color: var(--workspace-text); background: var(--workspace-raised); text-align: left; font: inherit; transition: border-color 120ms ease, box-shadow 160ms ease, transform 160ms cubic-bezier(.16, 1, .3, 1); }
+  .ext-card { min-width: 0; min-height: 104px; padding: 11px 12px 10px; display: grid; grid-template-rows: auto 1fr auto; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 12px; color: var(--workspace-text); background: var(--workspace-raised); text-align: left; font: inherit; transition: border-color 150ms ease, box-shadow 200ms var(--lume-ease-apple), transform 200ms var(--lume-ease-apple), scale 140ms var(--lume-ease-spring); }
   button.ext-card { cursor: pointer; }
-  button.ext-card:hover { border-color: color-mix(in srgb, var(--workspace-accent) 30%, var(--workspace-line)); box-shadow: 0 6px 18px rgba(20, 38, 30, .08); }
+  button.ext-card:hover { transform: translateY(-1px); border-color: color-mix(in srgb, var(--workspace-accent) 32%, var(--workspace-line)); box-shadow: 0 8px 20px rgba(20, 38, 30, .09); }
   .ext-card.selected { border-color: color-mix(in srgb, var(--workspace-accent) 60%, var(--workspace-line)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--workspace-accent) 40%, transparent); }
   .ext-card.off { opacity: .66; }
   .card-head { min-width: 0; display: flex; align-items: center; gap: 8px; }
@@ -534,8 +629,8 @@
   .repo-stars:hover { color: var(--workspace-accent); text-decoration: underline; text-underline-offset: 3px; }
   .repo-stars:focus-visible { outline: 2px solid var(--workspace-accent); outline-offset: 3px; }
   .marketplace { max-width: 45%; overflow: hidden; color: var(--workspace-faint); font: 600 10px/1 var(--lume-font-ui, Inter, sans-serif); text-overflow: ellipsis; white-space: nowrap; }
-  .install { height: 24px; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px; border: 0; border-radius: 7px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font: 700 10.5px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
-  .install:hover:not(:disabled) { background: color-mix(in srgb, var(--workspace-accent) 18%, transparent); }
+  .install { height: 24px; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px; border: 0; border-radius: 7px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font: 700 10.5px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: var(--lume-tactile); }
+  .install:hover:not(:disabled) { background: color-mix(in srgb, var(--workspace-accent) 20%, transparent); }
   .install:disabled { opacity: .55; cursor: default; }
   .installed-mark { display: inline-flex; align-items: center; gap: 4px; color: var(--workspace-accent); }
   .catalog-summary { margin: 0 0 11px; color: var(--workspace-faint); font: 600 11px/1 var(--lume-font-ui, Inter, sans-serif); }
@@ -544,8 +639,8 @@
   .official-badge { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; padding: 3px 5px; border-radius: 5px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font: 650 10px/1 var(--lume-font-ui, Inter, sans-serif); white-space: nowrap; }
   .catalog-card .card-meta { min-height: 24px; flex-wrap: wrap; overflow: visible; row-gap: 6px; }
   .catalog-card .card-meta > span, .catalog-card time { white-space: nowrap; }
-  .show-more { margin: 14px auto 0; height: 30px; padding: 0 14px; display: block; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-muted); background: var(--workspace-raised); font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
-  .show-more:hover { color: var(--workspace-accent); }
+  .show-more { margin: 14px auto 0; height: 30px; padding: 0 14px; display: block; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-muted); background: var(--workspace-raised); font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: var(--lume-tactile); }
+  .show-more:hover { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 36%, var(--workspace-line)); }
   .state { min-height: 180px; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--workspace-muted); font: 600 12px/1.5 var(--lume-font-ui, Inter, sans-serif); text-align: center; }
   .state.error, .preview-error { color: #b4574f; }
   .problems { margin: -6px 0 12px; display: flex; align-items: center; gap: 6px; color: #a07a2c; font: 600 10.5px/1.4 var(--lume-font-ui, Inter, sans-serif); }
@@ -568,7 +663,7 @@
   .detail-facts dd { min-width: 0; margin: 0; color: var(--workspace-strong); overflow-wrap: anywhere; }
   .detail-path { padding: 6px 8px; overflow: hidden; border-radius: 7px; color: var(--workspace-muted); background: var(--workspace-subtle); font: 10.5px/1.4 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); text-overflow: ellipsis; white-space: nowrap; }
   .detail-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-  .detail-actions button { height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-strong); background: var(--workspace-raised); font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
+  .detail-actions button { height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-strong); background: var(--workspace-raised); font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: var(--lume-tactile); }
   .detail-actions button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--workspace-accent) 40%, var(--workspace-line)); color: var(--workspace-accent); }
   .detail-actions button.danger:hover:not(:disabled) { border-color: color-mix(in srgb, #b4574f 45%, var(--workspace-line)); color: #b4574f; }
   .detail-actions button:disabled { opacity: .5; cursor: default; }
@@ -583,8 +678,8 @@
   .markdown :global(pre) { padding: 8px 10px; overflow-x: auto; border-radius: 8px; background: var(--workspace-subtle); }
   .markdown :global(pre code) { padding: 0; background: transparent; }
 
-  .confirm-backdrop { position: absolute; z-index: 5; inset: 0; display: grid; place-items: center; padding: 20px; background: color-mix(in srgb, var(--workspace-bg) 60%, transparent); backdrop-filter: blur(3px); }
-  .confirm { width: min(460px, 100%); padding: 18px; display: grid; gap: 10px; border: 1px solid var(--workspace-line); border-radius: 14px; background: var(--workspace-raised); box-shadow: 0 20px 50px rgba(15, 30, 22, .25); }
+  .confirm-backdrop { position: absolute; z-index: 5; inset: 0; display: grid; place-items: center; padding: 20px; background: color-mix(in srgb, var(--workspace-bg) 58%, transparent); backdrop-filter: blur(8px) saturate(140%); -webkit-backdrop-filter: blur(8px) saturate(140%); }
+  .confirm { width: min(460px, 100%); padding: 18px; display: grid; gap: 10px; border: 1px solid var(--workspace-line); border-radius: 16px; background: var(--workspace-raised); box-shadow: 0 24px 60px rgba(15, 30, 22, .26); }
   .confirm strong { color: var(--workspace-strong); font: 720 13px/1.3 var(--lume-font-ui, Inter, sans-serif); }
   .confirm p { margin: 0; color: var(--workspace-muted); font: 500 12px/1.5 var(--lume-font-ui, Inter, sans-serif); }
   .confirm pre { max-height: 160px; margin: 0; padding: 9px 10px; overflow: auto; border-radius: 8px; color: var(--workspace-strong); background: var(--workspace-subtle); font: 11px/1.5 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }

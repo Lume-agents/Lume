@@ -318,7 +318,24 @@
       {/if}
 
       {#if mcpAgents.includes(session.agent) && mcpLoading && !mcpServers.length}
-        <section class="mcp-loading" role="status" aria-label={tr("Loading MCP servers", "Carregando servidores MCP")}><div class="loading-rows" aria-hidden="true"><i></i><i></i><i></i></div></section>
+        <section class="mcp-loading" role="status" aria-busy="true" aria-label={tr("Loading MCP servers", "Carregando servidores MCP")}>
+          <div class="mcp-skel-header">
+            <span class="lume-skel" style="width: 14px; height: 14px; border-radius: 4px;"></span>
+            <span class="lume-skel" style="width: 48px; height: 11px;"></span>
+          </div>
+          <div class="mcp-skel-rows" aria-hidden="true">
+            {#each [0, 1, 2] as idx (idx)}
+              <div class="mcp-skel-row" style={`--skel-delay: ${idx * 65}ms`}>
+                <span class="lume-skel lume-skel-circle" style="width: 8px; height: 8px;"></span>
+                <span class="mcp-skel-copy">
+                  <span class="lume-skel" style={`width: ${52 + idx * 14}%; height: 10px;`}></span>
+                  <span class="lume-skel" style={`width: ${76 - idx * 10}%; height: 8px;`}></span>
+                </span>
+                <span class="lume-skel lume-skel-pill" style="width: 36px; height: 14px;"></span>
+              </div>
+            {/each}
+          </div>
+        </section>
       {:else if mcpAgents.includes(session.agent) && (mcpServers.length || mcpProbing)}
         <details class="inspector-section mcp-section">
           <summary><LumeIcon name="server" size={14} /><span>MCP</span><em>{mcpServers.length}</em></summary>
@@ -392,11 +409,15 @@
     {/if}
   {:else}
     {#if loading}
-      <div class="inspector-scroll inspector-loading" role="status" aria-label={tr("Loading inspector", "Carregando o inspector")}>
+      <div class="inspector-scroll inspector-loading" role="status" aria-busy="true" aria-label={tr("Loading inspector", "Carregando o inspector")}>
         <section class="usage-section">
           <div class="usage-gauges loading"><i></i><i></i></div>
         </section>
-        <div class="loading-rows" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="loading-rows" aria-hidden="true">
+          <span class="lume-skel" style="width: 100%; height: 12px;"></span>
+          <span class="lume-skel" style="width: 78%; height: 12px; animation-delay: 60ms;"></span>
+          <span class="lume-skel" style="width: 56%; height: 12px; animation-delay: 120ms;"></span>
+        </div>
       </div>
     {:else}
     <div class="inspector-empty"><BrandIcon name="lume" size={30} /><span>{tr("Select an agent to inspect its work.", "Selecione um agente para inspecionar o trabalho.")}</span></div>
@@ -407,9 +428,9 @@
 <style>
   .workspace-inspector { min-width: 0; height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; border-left: 1px solid var(--workspace-line); color: var(--workspace-text); background: var(--workspace-sidebar); }
   .workspace-inspector.has-session { grid-template-rows: auto auto minmax(0, 1fr); }
-  .inspector-tabs { display: flex; gap: 3px; margin: 12px 12px 0; padding: 3px; border-radius: 8px; background: var(--workspace-subtle); }
-  .inspector-tabs > button { min-width: 0; flex: 1; min-height: 31px; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 5px; border: 0; border-radius: 6px; color: var(--workspace-muted); background: transparent; font: inherit; font-size: 11px; cursor: pointer; }
-  .inspector-tabs > button.active { color: var(--workspace-strong); background: var(--workspace-pane); }
+  .inspector-tabs { display: flex; gap: 3px; margin: 12px 12px 0; padding: 3px; border-radius: 9px; background: var(--workspace-subtle); }
+  .inspector-tabs > button { min-width: 0; flex: 1; min-height: 31px; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 5px; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; font: inherit; font-size: 11px; cursor: pointer; transition: color 150ms ease, background-color 180ms var(--lume-ease-apple), box-shadow 180ms ease, scale 140ms var(--lume-ease-spring); }
+  .inspector-tabs > button.active { color: var(--workspace-strong); background: var(--workspace-pane); box-shadow: 0 1px 3px rgba(15, 32, 24, .12); }
   .inspector-tabs > button.active :global(svg) { color: var(--workspace-accent); }
   .inspector-tabs > button:hover:not(.active) { color: var(--workspace-strong); }
   .inspector-tabs > button:focus-visible { outline: 2px solid var(--workspace-accent); outline-offset: -2px; }
@@ -468,14 +489,15 @@
   .inspector-empty { margin: auto; padding: 24px; display: grid; justify-items: center; gap: 10px; color: var(--workspace-faint); font-size: 10px; text-align: center; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .inspector-loading { padding-top: 1px; }
-  .mcp-loading { padding: 0 0 16px; border-bottom: 1px solid var(--workspace-line); }
-  .mcp-loading .loading-rows { margin-top: 14px; }
+  .mcp-loading { padding: 10px 0 12px; border-bottom: 1px solid var(--workspace-line); display: grid; gap: 8px; }
+  .mcp-skel-header { display: flex; align-items: center; gap: 7px; min-height: 22px; }
+  .mcp-skel-rows { display: grid; gap: 8px; }
+  .mcp-skel-row { display: flex; align-items: center; gap: 9px; padding: 3px 0; }
+  .mcp-skel-row .lume-skel { animation-delay: var(--skel-delay, 0ms); }
+  .mcp-skel-copy { flex: 1; min-width: 0; display: grid; gap: 5px; }
   .loading-rows { margin-top: 18px; display: grid; gap: 10px; }
-  .loading-rows > i { height: 12px; border-radius: 6px; background: var(--workspace-line); opacity: .5; animation: usage-pulse 1.2s ease-in-out infinite alternate; }
-  .loading-rows > i:nth-child(2) { width: 78%; }
-  .loading-rows > i:nth-child(3) { width: 54%; }
   @keyframes usage-pulse { to { opacity: .9; } }
-  @media (prefers-reduced-motion: reduce) { .inspector-section > summary::after, .gauge-progress { transition: none; }.usage-gauges.loading > i, .loading-rows > i { animation: none; } }
+  @media (prefers-reduced-motion: reduce) { .inspector-section > summary::after, .gauge-progress { transition: none; }.usage-gauges.loading > i { animation: none; } }
   .inspector-refresh.spinning :global(svg) { animation: inspector-spin 700ms linear infinite; }
   .inspector-refresh:disabled { cursor: default; }
   @keyframes inspector-spin { to { transform: rotate(360deg); } }

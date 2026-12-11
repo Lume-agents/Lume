@@ -264,26 +264,40 @@
       {/if}
     </div>
     <ul aria-busy={loading}>
-      {#each shown as note (note.id)}
-        <li>
-          <button class="note-row" class:on={note.id === selectedId} type="button" onclick={() => open(note)}>
-            <span class="row-top">
-              {#if note.agent}<BrandIcon name={note.agent as never} size={13} />{/if}
-              <strong>{note.title}</strong>
-              {#if note.pinned}<i class="pin" title={tr("Pinned", "Fixada")}></i>{/if}
+      {#if loading && !shown.length}
+        {#each [0, 1, 2, 3, 4] as idx (idx)}
+          <li class="note-skel-item" style={`--skel-delay: ${idx * 55}ms`} aria-hidden="true">
+            <span class="lume-skel" style={`width: ${68 - (idx % 3) * 12}%; height: 12px;`}></span>
+            <span class="lume-skel" style="width: 94%; height: 9px;"></span>
+            <span class="lume-skel" style={`width: ${60 + (idx % 2) * 18}%; height: 9px;`}></span>
+            <span class="note-skel-meta">
+              <span class="lume-skel lume-skel-pill" style="width: 46px; height: 14px;"></span>
+              <span class="lume-skel" style="width: 52px; height: 9px; margin-left: auto;"></span>
             </span>
-            <small>{noteExcerpt(note.body, 90)}</small>
-            <span class="row-meta">
-              {#if note.kind === "plan"}<b class="kind-plan">{tr("Plan", "Plano")}</b>{/if}
-              {#if note.project}<em>{projectLabel(note.project)}</em>{/if}
-              {#each (note.tags ?? []).slice(0, 3) as tag (tag)}<em class="tag">#{tag}</em>{/each}
-              <time>{date(note.updatedAt)}</time>
-            </span>
-          </button>
-        </li>
+          </li>
+        {/each}
       {:else}
-        <li class="empty">{loading ? tr("Loading…", "Carregando…") : query || tagFilter || agentFilter || kind ? tr("No notes match.", "Nenhuma nota corresponde.") : tr("No notes yet. Save one from a chat or create it here.", "Nenhuma nota ainda. Salve uma a partir de um chat ou crie aqui.")}</li>
-      {/each}
+        {#each shown as note (note.id)}
+          <li>
+            <button class="note-row" class:on={note.id === selectedId} type="button" onclick={() => open(note)}>
+              <span class="row-top">
+                {#if note.agent}<BrandIcon name={note.agent as never} size={13} />{/if}
+                <strong>{note.title}</strong>
+                {#if note.pinned}<i class="pin" title={tr("Pinned", "Fixada")}></i>{/if}
+              </span>
+              <small>{noteExcerpt(note.body, 90)}</small>
+              <span class="row-meta">
+                {#if note.kind === "plan"}<b class="kind-plan">{tr("Plan", "Plano")}</b>{/if}
+                {#if note.project}<em>{projectLabel(note.project)}</em>{/if}
+                {#each (note.tags ?? []).slice(0, 3) as tag (tag)}<em class="tag">#{tag}</em>{/each}
+                <time>{date(note.updatedAt)}</time>
+              </span>
+            </button>
+          </li>
+        {:else}
+          <li class="empty">{query || tagFilter || agentFilter || kind ? tr("No notes match.", "Nenhuma nota corresponde.") : tr("No notes yet. Save one from a chat or create it here.", "Nenhuma nota ainda. Salve uma a partir de um chat ou crie aqui.")}</li>
+        {/each}
+      {/if}
     </ul>
   </aside>
 
@@ -316,11 +330,11 @@
       {/if}
       {#if previewing}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="markdown preview" aria-label={tr("Preview", "Visualização")} title={tr("Double-click to edit", "Clique duas vezes para editar")} onclick={toggleTaskAt} ondblclick={(event) => { if (!(event.target instanceof HTMLInputElement)) void startEditing(); }}>
+        <div class="markdown preview" aria-label={tr("Preview", "Visualização")} title={tr("Double-click to edit", "Clique duas vezes para editar")} onclick={toggleTaskAt} ondblclick={(event) => { if (!(event.target instanceof HTMLInputElement)) void startEditing(); }} in:fade={{ duration: 140 }}>
           {#if draft.body.trim()}{@html renderSafeMarkdown(draft.body, { interactiveTasks: true })}{:else}<p class="placeholder">{tr("Nothing written yet.", "Nada escrito ainda.")}</p>{/if}
         </div>
       {:else}
-        <textarea bind:this={bodyInput} bind:value={draft.body} class="body-input" spellcheck="true" placeholder={tr("Write in Markdown…", "Escreva em Markdown…")} aria-label={tr("Note", "Nota")}></textarea>
+        <textarea bind:this={bodyInput} bind:value={draft.body} class="body-input" spellcheck="true" placeholder={tr("Write in Markdown…", "Escreva em Markdown…")} aria-label={tr("Note", "Nota")} in:fade={{ duration: 140 }}></textarea>
       {/if}
       <footer class="editor-actions">
         {#if selected}
@@ -345,10 +359,11 @@
   .notes-title strong { font-size: 14px; font-weight: 720; letter-spacing: -.01em; }
   .title-mark { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .notes-tabs, .mode-toggle { display: inline-flex; gap: 2px; padding: 2px; border-radius: 9px; background: var(--workspace-subtle); }
-  .notes-tabs button, .mode-toggle button { height: 26px; padding: 0 11px; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
+  .notes-tabs button, .mode-toggle button { height: 26px; padding: 0 11px; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: color 150ms ease, background-color 180ms var(--lume-ease-apple), box-shadow 180ms ease, scale 140ms var(--lume-ease-spring); }
+  .notes-tabs button:hover:not(.on), .mode-toggle button:hover:not(.on) { color: var(--workspace-strong); }
   .notes-tabs button.on, .mode-toggle button.on { color: var(--workspace-strong); background: var(--workspace-raised); box-shadow: 0 1px 3px rgba(20, 38, 30, .12); }
-  .notes-search { min-width: 0; max-width: 340px; height: 32px; margin-left: auto; padding: 0 10px; display: flex; flex: 1; align-items: center; gap: 7px; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-faint); background: var(--workspace-raised); }
-  .notes-search:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 50%, var(--workspace-line)); }
+  .notes-search { min-width: 0; max-width: 340px; height: 32px; margin-left: auto; padding: 0 10px; display: flex; flex: 1; align-items: center; gap: 7px; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-faint); background: var(--workspace-raised); transition: border-color 160ms ease, box-shadow 180ms ease; }
+  .notes-search:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 55%, var(--workspace-line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 12%, transparent); }
   .notes-search input { min-width: 0; flex: 1; border: 0; outline: 0; color: var(--workspace-strong); background: transparent; font: 12px var(--lume-font-ui, Inter, sans-serif); }
   .new-note, .primary { height: 30px; padding: 0 11px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 30%, var(--workspace-line)); border-radius: 8px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font: 700 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
   .primary { margin-left: auto; color: var(--workspace-pane); background: var(--workspace-accent); border-color: transparent; }
@@ -363,9 +378,12 @@
   .tag-filter button { height: 22px; padding: 0 7px; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: transparent; font: 650 10px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
   .tag-filter button.on { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); background: var(--workspace-accent-soft); }
   .notes-list ul { min-height: 0; margin: 0; padding: 8px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; list-style: none; }
-  .note-row { width: 100%; padding: 8px 9px; display: grid; gap: 4px; border: 0; border-radius: 9px; color: var(--workspace-text); background: transparent; text-align: left; cursor: pointer; }
+  .note-row { width: 100%; padding: 8px 9px; display: grid; gap: 4px; border: 0; border-radius: 9px; color: var(--workspace-text); background: transparent; text-align: left; cursor: pointer; transition: background-color 150ms var(--lume-ease-apple), scale 140ms var(--lume-ease-spring); }
   .note-row:hover { background: var(--workspace-subtle); }
   .note-row.on { background: var(--workspace-accent-soft); }
+  .note-skel-item { padding: 10px 9px; display: grid; gap: 6px; border-radius: 9px; }
+  .note-skel-item .lume-skel { animation-delay: var(--skel-delay, 0ms); }
+  .note-skel-meta { margin-top: 2px; display: flex; align-items: center; gap: 6px; }
   .row-top { min-width: 0; display: flex; align-items: center; gap: 6px; }
   .row-top strong { min-width: 0; flex: 1; overflow: hidden; color: var(--workspace-strong); font: 680 12px/1.25 var(--lume-font-ui, Inter, sans-serif); text-overflow: ellipsis; white-space: nowrap; }
   .pin { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: var(--workspace-accent); }

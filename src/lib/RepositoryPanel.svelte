@@ -200,7 +200,17 @@
 
 <section class="repository-panel" class:compact aria-label={tr("Chat repository", "Repositório do chat")}>
   {#if repository.loading && !local}
-    <div class="repository-skeleton" role="status" aria-label={tr("Loading repository", "Carregando repositório")}><i></i><i></i><i></i></div>
+    <div class="repository-skeleton" role="status" aria-busy="true" aria-label={tr("Loading repository", "Carregando repositório")}>
+      <div class="repo-skel-head">
+        <span class="lume-skel" style="width: 24px; height: 24px; border-radius: 7px;"></span>
+        <span class="repo-skel-title">
+          <span class="lume-skel" style="width: 62%; height: 13px;"></span>
+          <span class="lume-skel" style="width: 40%; height: 9px;"></span>
+        </span>
+      </div>
+      <span class="lume-skel" style="width: 100%; height: 34px; border-radius: 8px; animation-delay: 60ms;"></span>
+      <span class="lume-skel" style="width: 100%; height: 92px; border-radius: 10px; animation-delay: 120ms;"></span>
+    </div>
   {:else if !local}
     <div class="repository-empty"><LumeIcon name="repository" size={28} /><strong>{tr("Repository context", "Contexto do repositório")}</strong><p>{repositoryError(repository.error, language === "pt-BR")}</p><button type="button" disabled={repository.loading} onclick={() => void refresh()}><LumeIcon name="refresh" size={14} />{tr("Refresh", "Atualizar")}</button></div>
   {:else}
@@ -230,7 +240,11 @@
       <div class="section-heading"><h3>{tr("Recent commits", "Commits recentes")}</h3><button type="button" onclick={() => (tab = "commits")}>{tr("View history", "Ver histórico")}<LumeIcon name="arrow-right" size={12} /></button></div>
       <CommitGraph sessionId={session.id} {language} head={local.head} branch={local.branch} readonly limit={5} onPick={(oid) => { focusCommit = oid; selectSection("commits"); }} />
       {:else if accountLoading && !account}
-        <div class="repository-skeleton" role="status" aria-label={tr("Loading account activity", "Carregando atividade da conta")}><i></i><i></i><i></i></div>
+        <div class="repository-skeleton" role="status" aria-busy="true" aria-label={tr("Loading account activity", "Carregando atividade da conta")}>
+          <span class="lume-skel" style="width: 56%; height: 14px;"></span>
+          <span class="lume-skel" style="width: 100%; height: 84px; border-radius: 10px; animation-delay: 70ms;"></span>
+          <span class="lume-skel" style="width: 78%; height: 12px; animation-delay: 130ms;"></span>
+        </div>
       {:else if account?.state === "connected"}
         <div class="account-identity"><BrandIcon name="github" size={16} /><span><strong>{account.name || account.login}</strong><small>@{account.login}</small></span><button class="icon-button" type="button" disabled={accountLoading} aria-label={tr("Refresh account activity", "Atualizar atividade da conta")} onclick={() => void loadAccount(true)}><LumeIcon name="refresh" size={14} /></button></div>
         <GitHubActivity days={account.days ?? []} total={account.totalContributions} repositories={accountRepositories} {language} compact />
@@ -268,7 +282,13 @@
       {#if local.files.length > fileLimit}<button class="text-action" type="button" onclick={() => (fileLimit += 100)}>{tr("Show more files", "Mostrar mais arquivos")} · {local.files.length - fileLimit}</button>{/if}
       {#if previewPath && !onOpenWorkingFile}
         <section class="diff-preview"><header><FileTypeIcon path={previewPath} size={14} /><strong title={previewPath}>{fileName(previewPath)}</strong><button class="icon-button" type="button" aria-label={tr("Close diff", "Fechar diff")} onclick={() => { previewGeneration += 1; previewPath = ""; preview = null; }}><LumeIcon name="close" size={13} /></button></header>
-          {#if previewLoading}<p class="empty-list" role="status">{tr("Reading changes…", "Lendo mudanças…")}</p>
+          {#if previewLoading}
+            <div class="diff-preview-skel" role="status" aria-busy="true" aria-label={tr("Reading changes…", "Lendo mudanças…")}>
+              <span class="lume-skel" style="width: 82%; height: 10px;"></span>
+              <span class="lume-skel" style="width: 64%; height: 10px; animation-delay: 50ms;"></span>
+              <span class="lume-skel" style="width: 91%; height: 10px; animation-delay: 100ms;"></span>
+              <span class="lume-skel" style="width: 52%; height: 10px; animation-delay: 150ms;"></span>
+            </div>
           {:else if previewError}{#if !bannerReporter}<p class="inline-error" role="alert">{previewError}</p>{/if}
           {:else if preview?.binary}<p class="empty-list">{tr("Binary file. Preview unavailable.", "Arquivo binário. Visualização indisponível.")}</p>
           {:else if preview && !preview.diff}<p class="empty-list">{tr("No text difference from HEAD. Check staged and working tree status.", "Sem diferença de texto em relação ao HEAD. Confira o status do index e da árvore de trabalho.")}</p>
@@ -282,7 +302,17 @@
     {:else if !local.github}
       <p class="empty-list"><LumeIcon name="repository" size={21} />{tr("Connect a GitHub remote to use these tools.", "Conecte um remote do GitHub para usar estas ferramentas.")}</p>
     {:else if githubLoading && !github}
-      <div class="repository-skeleton" role="status" aria-label={tr("Loading GitHub", "Carregando GitHub")}><i></i><i></i><i></i></div>
+      <div class="repository-skeleton" role="status" aria-busy="true" aria-label={tr("Loading GitHub", "Carregando GitHub")}>
+        {#each [0, 1, 2] as idx (idx)}
+          <div class="repo-skel-item" style={`--skel-delay: ${idx * 65}ms`}>
+            <span class="lume-skel lume-skel-circle" style="width: 18px; height: 18px;"></span>
+            <span class="repo-skel-title">
+              <span class="lume-skel" style={`width: ${82 - idx * 12}%; height: 11px;`}></span>
+              <span class="lume-skel" style={`width: ${54 + idx * 8}%; height: 9px;`}></span>
+            </span>
+          </div>
+        {/each}
+      </div>
     {:else if github?.state !== "connected"}
       <div class="github-connection"><p>{repositoryError(github?.state ?? "command_failed", language === "pt-BR")}</p>{#if ["auth_required", "cli_missing"].includes(github?.state ?? "")}<code>gh auth login --hostname github.com</code><button class="text-action" type="button" onclick={() => void open("https://github.com/cli/cli#installation")}>{tr("GitHub CLI setup", "Configurar GitHub CLI")}</button>{/if}<button class="text-action" type="button" disabled={githubLoading} onclick={() => void loadGitHub(session.id, true)}><LumeIcon name="refresh" size={13} />{tr("Try again", "Tentar novamente")}</button></div>
     {:else if tab === "pulls"}
@@ -423,10 +453,12 @@
   .github-connection { padding-block: 18px; display: grid; gap: 13px; color: var(--workspace-muted); }
   .github-connection code { font-size: 10px; overflow-wrap: anywhere; }
   .text-action { display: inline-flex; align-items: center; gap: 6px; padding: 5px 0; border: 0; color: var(--workspace-accent); background: transparent; font-size: 11px; text-align: left; }
-  .repository-skeleton { padding-block: 18px; display: grid; gap: 10px; }
-  .repository-skeleton > i { height: 18px; border-radius: 4px; background: var(--workspace-subtle); }
-  .repository-skeleton > i:nth-child(2) { width: 72%; }
-  .repository-skeleton > i:nth-child(3) { height: 96px; }
+  .repository-skeleton { padding-block: 14px; display: grid; gap: 11px; }
+  .repo-skel-head, .repo-skel-item { display: flex; align-items: center; gap: 9px; }
+  .repo-skel-item { padding: 6px 2px; border-bottom: 1px solid color-mix(in srgb, var(--workspace-line) 55%, transparent); }
+  .repo-skel-item .lume-skel { animation-delay: var(--skel-delay, 0ms); }
+  .repo-skel-title { flex: 1; min-width: 0; display: grid; gap: 6px; }
+  .diff-preview-skel { padding: 12px 10px; display: grid; gap: 8px; }
   .inline-error { color: #c36c60; font-size: 11px; line-height: 1.6; }
   .compact { padding-top: 10px; }
   .compact .repository-title { display: flex; align-items: baseline; gap: 8px; }

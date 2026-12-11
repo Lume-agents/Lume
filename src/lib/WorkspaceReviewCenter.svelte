@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { fade, slide } from "svelte/transition";
+  import { cubicOut } from "svelte/easing";
   import FileTypeIcon from "$lib/FileTypeIcon.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
   import LumeSelect from "$lib/LumeSelect.svelte";
@@ -625,7 +627,7 @@
   </div>
 
   {#if correctionOpen}
-    <form class="correction-request" onsubmit={(event) => { event.preventDefault(); void sendCorrectionRequest(); }}>
+    <form class="correction-request" onsubmit={(event) => { event.preventDefault(); void sendCorrectionRequest(); }} transition:slide={{ duration: 180, easing: cubicOut }}>
       <label for="review-correction">{tr("What should be corrected?", "O que precisa ser corrigido?")}</label>
       {#if pendingComments.length}
         <p class="correction-comments"><LumeIcon name="note" size={12} />{pendingComments.length} {tr(pendingComments.length === 1 ? "line comment goes with this request" : "line comments go with this request", pendingComments.length === 1 ? "comentário de linha vai junto" : "comentários de linha vão junto")}: {[...new Set(pendingComments.map((comment) => comment.path.split("/").pop()))].join(", ")}</p>
@@ -661,14 +663,26 @@
               </button>
             </div>
           {:else}
-            <p>{commitMode
-              ? gitState === "loading" ? tr("Reading the commit…", "Lendo o commit…") : gitState === "error" ? gitMessage : tr("This commit changed no files.", "Este commit não mudou arquivos.")
-              : gitMode
-              ? gitState === "loading" ? tr("Reading the repository…", "Lendo o repositório…") : gitState === "error" ? gitMessage : tr("The git working tree has no pending changes.", "A árvore de trabalho do git não tem mudanças pendentes.")
-              : selectedTurn && !selectedTurn.activityAvailable
-                ? tr("This result is older than the loaded activity history.", "Este resultado é mais antigo que o histórico de atividades carregado.")
-                : tr("No file changes were captured for this task.", "Nenhuma alteração foi capturada nesta tarefa.")}</p>
-            {#if !gitMode && !commitMode}<button class="empty-action" type="button" onclick={() => void selectTurn(GIT_TURN)}>{tr("See pending changes in git", "Ver mudanças pendentes no git")}</button>{/if}
+            {#if (commitMode || gitMode) && gitState === "loading"}
+              <div class="review-files-skel" role="status" aria-busy="true" aria-label={commitMode ? tr("Reading the commit…", "Lendo o commit…") : tr("Reading the repository…", "Lendo o repositório…")}>
+                {#each [0, 1, 2, 3, 4, 5] as idx (idx)}
+                  <div class="review-file-skel-row" style={`--skel-delay: ${idx * 50}ms`}>
+                    <span class="lume-skel" style="width: 18px; height: 18px; border-radius: 5px;"></span>
+                    <span class="lume-skel" style={`flex: 1; max-width: ${84 - (idx % 3) * 16}%; height: 11px;`}></span>
+                    <span class="lume-skel" style="width: 30px; height: 9px; margin-left: auto;"></span>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <p>{commitMode
+                ? gitState === "error" ? gitMessage : tr("This commit changed no files.", "Este commit não mudou arquivos.")
+                : gitMode
+                ? gitState === "error" ? gitMessage : tr("The git working tree has no pending changes.", "A árvore de trabalho do git não tem mudanças pendentes.")
+                : selectedTurn && !selectedTurn.activityAvailable
+                  ? tr("This result is older than the loaded activity history.", "Este resultado é mais antigo que o histórico de atividades carregado.")
+                  : tr("No file changes were captured for this task.", "Nenhuma alteração foi capturada nesta tarefa.")}</p>
+              {#if !gitMode && !commitMode}<button class="empty-action" type="button" onclick={() => void selectTurn(GIT_TURN)}>{tr("See pending changes in git", "Ver mudanças pendentes no git")}</button>{/if}
+            {/if}
           {/each}
         </nav>
         {#if files.length}<footer><kbd>j</kbd><kbd>k</kbd> {tr("files", "arquivos")} · <kbd>v</kbd> {tr("reviewed", "revisado")}</footer>{/if}
@@ -721,7 +735,7 @@
                     {:else}
                       {#each [row.item.left, row.item.right] as cell, side}
                         {@const anchor = side === 0 ? (cell?.line.kind === "removed" ? anchorOf(cell.line) : null) : (cell && cell.line.kind !== "removed" ? anchorOf(cell.line) : null)}
-                        <div class="split-cell line-{cell?.line.kind ?? "empty"}"><span class="num">{#if anchor && cell}<button class="add-comment" type="button" title={tr("Comment on this line", "Comentar esta linha")} aria-label={tr("Comment on this line", "Comentar esta linha")} onclick={() => openComposer(anchor.side, anchor.number, cell.line.content)}>+</button>{/if}{cell && cell.line.kind !== "meta" && cell.line.kind !== "hunk" ? (side === 0 ? cell.line.oldLine ?? "" : cell.line.newLine ?? "") : ""}</span><code>{cell ? (cell.line.kind === "removed" ? "−" : cell.line.kind === "added" ? "+" : " ") : " "}{#if cell}{#each cell.segments as part}<span class="tk-{part.kind}" class:chg={part.changed}>{part.text}</span>{/each}{/if}</code></div>
+                        <div class="split-cell line-{cell?.line.kind ?? "empty"}" class:split-left={side === 0}><span class="num">{#if anchor && cell}<button class="add-comment" type="button" title={tr("Comment on this line", "Comentar esta linha")} aria-label={tr("Comment on this line", "Comentar esta linha")} onclick={() => openComposer(anchor.side, anchor.number, cell.line.content)}>+</button>{/if}{cell && cell.line.kind !== "meta" && cell.line.kind !== "hunk" ? (side === 0 ? cell.line.oldLine ?? "" : cell.line.newLine ?? "") : ""}</span><code>{cell ? (cell.line.kind === "removed" ? "−" : cell.line.kind === "added" ? "+" : " ") : " "}{#if cell}{#each cell.segments as part}<span class="tk-{part.kind}" class:chg={part.changed}>{part.text}</span>{/each}{/if}</code></div>
                       {/each}
                       {@const leftAnchor = row.item.left?.line.kind === "removed" ? anchorOf(row.item.left.line) : null}
                       {@const rightAnchor = row.item.right && row.item.right.line.kind !== "removed" ? anchorOf(row.item.right.line) : null}
@@ -738,19 +752,49 @@
             </div>
           {:else}
             {@const gitEntry = gitDiffs[selectedFile.path]}
-            <div class="diff-empty"><LumeIcon name="file" size={25} />
-              {#if gitEntry && "error" in gitEntry && gitEntry.error}
-                <strong>{tr("Could not read the diff", "Não foi possível ler o diff")}</strong><p>{gitEntry.error}</p>
-              {:else if gitEntry && "binary" in gitEntry && gitEntry.binary}
-                <strong>{tr("Binary file", "Arquivo binário")}</strong><p>{tr("Git does not show a text diff for this file.", "O git não mostra um diff de texto para este arquivo.")}</p>
-              {:else if gitEntry}
-                <strong>{tr("Reading the diff…", "Lendo o diff…")}</strong>
-              {:else}
-                <strong>{tr("Summary available", "Resumo disponível")}</strong><p>{tr("Lume captured the file and line totals, but this source did not provide the full diff.", "O Lume capturou o arquivo e os totais, mas esta origem não forneceu o diff completo.")}</p>
-                <button class="empty-action" type="button" onclick={() => void loadGitDiff(selectedFile.path)}>{tr("Load the diff from git", "Carregar o diff do git")}</button>
-              {/if}
-            </div>
+            {#if gitEntry && !("error" in gitEntry && gitEntry.error) && !("binary" in gitEntry && gitEntry.binary)}
+              <div class="diff-skel" role="status" aria-busy="true" aria-label={tr("Reading the diff…", "Lendo o diff…")} in:fade={{ duration: 140 }}>
+                {#each [
+                  [72, "neutral"],
+                  [58, "neutral"],
+                  [84, "removed"],
+                  [66, "removed"],
+                  [88, "added"],
+                  [76, "added"],
+                  [62, "added"],
+                  [50, "neutral"],
+                  [79, "neutral"],
+                ] as [width, tone], idx (idx)}
+                  <div class="diff-skel-line tone-{tone}" style={`--skel-delay: ${idx * 40}ms`}>
+                    <span class="lume-skel" style="width: 24px; height: 10px;"></span>
+                    <span class="lume-skel" style="width: 24px; height: 10px;"></span>
+                    <span class="lume-skel" style={`width: ${width}%; height: 10px;`}></span>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <div class="diff-empty"><LumeIcon name="file" size={25} />
+                {#if gitEntry && "error" in gitEntry && gitEntry.error}
+                  <strong>{tr("Could not read the diff", "Não foi possível ler o diff")}</strong><p>{gitEntry.error}</p>
+                {:else if gitEntry && "binary" in gitEntry && gitEntry.binary}
+                  <strong>{tr("Binary file", "Arquivo binário")}</strong><p>{tr("Git does not show a text diff for this file.", "O git não mostra um diff de texto para este arquivo.")}</p>
+                {:else}
+                  <strong>{tr("Summary available", "Resumo disponível")}</strong><p>{tr("Lume captured the file and line totals, but this source did not provide the full diff.", "O Lume capturou o arquivo e os totais, mas esta origem não forneceu o diff completo.")}</p>
+                  <button class="empty-action" type="button" onclick={() => void loadGitDiff(selectedFile.path)}>{tr("Load the diff from git", "Carregar o diff do git")}</button>
+                {/if}
+              </div>
+            {/if}
           {/if}
+        {:else if (commitMode || gitMode) && gitState === "loading"}
+          <div class="diff-skel" role="status" aria-busy="true" aria-label={commitMode ? tr("Reading the commit…", "Lendo o commit…") : tr("Reading the repository…", "Lendo o repositório…")} in:fade={{ duration: 140 }}>
+            {#each [64, 82, 54, 78, 90, 60, 70] as width, idx (idx)}
+              <div class="diff-skel-line tone-{idx === 2 ? 'removed' : idx === 3 || idx === 4 ? 'added' : 'neutral'}" style={`--skel-delay: ${idx * 45}ms`}>
+                <span class="lume-skel" style="width: 24px; height: 10px;"></span>
+                <span class="lume-skel" style="width: 24px; height: 10px;"></span>
+                <span class="lume-skel" style={`width: ${width}%; height: 10px;`}></span>
+              </div>
+            {/each}
+          </div>
         {:else}
           <div class="diff-empty"><LumeIcon name="diff" size={25} /><strong>{tr("Nothing to review yet", "Nada para revisar ainda")}</strong><p>{selectedTurn && !selectedTurn.activityAvailable
             ? tr("The final response is preserved, but its activity details are no longer in the loaded history.", "A resposta final está preservada, mas as atividades dela não estão mais no histórico carregado.")
@@ -832,7 +876,8 @@
   .no-turns { color: var(--workspace-faint); font-size: 12px; }
   .workflow-tag { max-width: 150px; min-height: 22px; padding: 0 8px; display: inline-flex; align-items: center; gap: 5px; overflow: hidden; border-radius: 999px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font-size: 11px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
   .mode-switch { margin-left: auto; padding: 3px; display: flex; border: 1px solid var(--workspace-line); border-radius: 9px; background: var(--workspace-subtle); }
-  .mode-switch button { height: 27px; padding: 0 9px; display: flex; align-items: center; gap: 5px; border: 0; border-radius: 6px; color: var(--workspace-muted); background: transparent; font-size: 11px; font-weight: 650; cursor: pointer; }
+  .mode-switch button { height: 27px; padding: 0 9px; display: flex; align-items: center; gap: 5px; border: 0; border-radius: 6px; color: var(--workspace-muted); background: transparent; font-size: 11px; font-weight: 650; cursor: pointer; transition: color 150ms ease, background-color 180ms var(--lume-ease-apple), box-shadow 180ms ease, scale 140ms var(--lume-ease-spring); }
+  .mode-switch button:hover:not(.active) { color: var(--workspace-strong); }
   .mode-switch button.active { color: var(--workspace-accent); background: var(--workspace-raised); box-shadow: 0 1px 4px rgba(18, 34, 25, .1); }
   .icon-button { position: relative; width: 31px; height: 31px; padding: 0; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 9px; color: var(--workspace-muted); background: transparent; cursor: pointer; }
   .icon-button:hover, .icon-button.active { color: var(--workspace-strong); background: var(--workspace-subtle); }
@@ -876,9 +921,17 @@
   .review-body.simple-view.notes-open { grid-template-columns: minmax(0, 1fr) clamp(220px, 27%, 290px); }
   .review-files { min-width: 0; min-height: 0; padding: 8px 6px 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; border-right: 1px solid var(--workspace-line); background: var(--workspace-sidebar); }
   .review-files nav { min-height: 0; display: grid; align-content: start; gap: 1px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--workspace-scroll-thumb) transparent; }
-  .file-row { min-width: 0; display: flex; align-items: center; border-radius: 7px; }
+  .file-row { min-width: 0; display: flex; align-items: center; border-radius: 7px; transition: background-color 140ms var(--lume-ease-apple); }
   .file-row:hover { background: var(--workspace-subtle); }
   .file-row.active { background: var(--workspace-accent-soft); }
+  .review-files-skel { padding: 4px 2px; display: grid; gap: 4px; }
+  .review-file-skel-row { min-height: 34px; padding: 0 6px; display: flex; align-items: center; gap: 8px; }
+  .review-file-skel-row .lume-skel { animation-delay: var(--skel-delay, 0ms); }
+  .diff-skel { padding: 14px 12px; display: grid; align-content: start; gap: 8px; }
+  .diff-skel-line { padding: 5px 8px; display: flex; align-items: center; gap: 14px; border-radius: 6px; }
+  .diff-skel-line.tone-added { background: rgba(61, 143, 98, .1); }
+  .diff-skel-line.tone-removed { background: rgba(179, 83, 78, .1); }
+  .diff-skel-line .lume-skel { animation-delay: var(--skel-delay, 0ms); }
   .file-check { width: 22px; height: 22px; margin: 0 2px 0 3px; padding: 0; display: grid; place-items: center; flex: 0 0 auto; border: 1.5px solid var(--workspace-line); border-radius: 6px; color: var(--workspace-raised); background: transparent; cursor: pointer; }
   .file-check:hover { border-color: var(--workspace-accent); }
   .file-row.done .file-check { border-color: var(--workspace-accent); background: var(--workspace-accent); }
@@ -916,7 +969,8 @@
   .unified-diff { min-width: max-content; }
   .diff-line { min-width: max-content; display: grid; grid-template-columns: 46px 46px minmax(520px, 1fr); font: 12px/1.65 var(--lume-font-code, ui-monospace, SFMono-Regular, Consolas, monospace); }
   .diff-line > span { padding: 0 8px; color: var(--workspace-faint); border-right: 1px solid color-mix(in srgb, var(--workspace-line) 55%, transparent); text-align: right; user-select: none; }
-  .diff-line code, .split-cell code { padding: 0 10px; color: var(--workspace-text); white-space: pre; }
+  .diff-line code { padding: 0 10px; color: var(--workspace-text); white-space: pre; }
+  .split-cell code { min-width: 0; padding: 0 10px; color: var(--workspace-text); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
   .diff-line code span, .split-cell code span { padding: 0; border: 0; text-align: inherit; user-select: auto; }
   .line-added { background: rgba(61, 143, 98, .14); } .line-removed { background: rgba(179, 83, 78, .14); } .line-hunk { background: rgba(67, 123, 161, .12); } .line-hunk code { color: #70a9cf; } .line-meta code { color: var(--workspace-faint); }
   .line-added .chg { border-radius: 3px; background: rgba(61, 143, 98, .38); }
@@ -926,13 +980,14 @@
   .tk-num { color: color-mix(in srgb, #d9962b 75%, var(--workspace-text)); }
   .tk-fn { color: color-mix(in srgb, #4b8fd1 72%, var(--workspace-text)); }
   .tk-com { color: var(--workspace-faint); font-style: italic; }
-  .split-diff { min-width: 640px; display: grid; grid-template-columns: repeat(2, minmax(320px, 1fr)); align-content: start; }
-  .split-cell { min-width: 0; display: grid; grid-template-columns: 38px max-content; border-right: 1px solid var(--workspace-line); font: 12px/1.65 var(--lume-font-code, ui-monospace, SFMono-Regular, Consolas, monospace); }
+  .split-diff { width: 100%; min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; }
+  .split-cell { min-width: 0; display: grid; grid-template-columns: 42px minmax(0, 1fr); overflow: hidden; font: 12px/1.65 var(--lume-font-code, ui-monospace, SFMono-Regular, Consolas, monospace); }
+  .split-cell.split-left { border-right: 1px solid var(--workspace-line); }
   .split-cell > span { padding: 0 6px; color: var(--workspace-faint); border-right: 1px solid color-mix(in srgb, var(--workspace-line) 55%, transparent); text-align: right; user-select: none; }
   .split-cell.line-empty { background: color-mix(in srgb, var(--workspace-line) 18%, transparent); }
   .split-cell.line-empty code { opacity: .3; }
   .num { position: relative; }
-  .add-comment { position: absolute; top: 50%; left: 3px; width: 17px; height: 17px; padding: 0; display: none; place-items: center; border: 0; border-radius: 5px; color: var(--workspace-raised); background: var(--workspace-accent); font: 700 13px/1 var(--lume-font-ui, sans-serif); transform: translateY(-50%); cursor: pointer; }
+  .add-comment { position: absolute; top: 10px; left: 3px; width: 17px; height: 17px; padding: 0; display: none; place-items: center; border: 0; border-radius: 5px; color: var(--workspace-raised); background: var(--workspace-accent); font: 700 13px/1 var(--lume-font-ui, sans-serif); transform: translateY(-50%); cursor: pointer; }
   .diff-line:hover .add-comment, .split-cell:hover .add-comment, .add-comment:focus-visible { display: grid; }
   .split-threads { grid-column: 1 / -1; min-width: 0; }
   .comment-card, .comment-composer { position: sticky; left: 0; box-sizing: border-box; width: min(560px, 62cqw); margin: 5px 0 6px 96px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 38%, var(--workspace-line)); border-radius: 10px; background: var(--workspace-pane); font-family: var(--lume-font-ui, sans-serif); white-space: normal; }

@@ -1,8 +1,8 @@
 // Browser smoke test of the real Workspace/Board, with native IPC and chat contents stubbed.
 // No provider prompt is sent. Uses runner-installed Chrome or the Puppeteer cache; custom environments can set LUME_TEST_BROWSER.
 import assert from "node:assert/strict";
-import { build } from "esbuild";
-import { compile } from "svelte/compiler";
+import { build, transformSync } from "esbuild";
+import { compile, compileModule } from "svelte/compiler";
 import { readFileSync, existsSync, readdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
@@ -27,7 +27,14 @@ await build({
   plugins: [{
     name: "svelte-browser-fixture",
     setup(builder) {
-      builder.onResolve({ filter: /^\$lib\// }, ({ path }) => ({ path: join(root, "src/lib", path.slice(5) + (extname(path) ? "" : ".ts")) }));
+      builder.onResolve({ filter: /^\$lib\// }, ({ path }) => {
+        const base = join(root, "src/lib", path.slice(5));
+        return { path: existsSync(base) ? base : `${base}.ts` };
+      });
+      builder.onLoad({ filter: /\.svelte\.ts$/ }, ({ path }) => {
+        const stripped = transformSync(readFileSync(path, "utf8"), { loader: "ts", sourcefile: path }).code;
+        return { contents: compileModule(stripped, { filename: path }).js.code, loader: "js", resolveDir: dirname(path) };
+      });
       builder.onLoad({ filter: /\.svelte$/ }, ({ path }) => {
         let source = readFileSync(path, "utf8");
         if (path.endsWith("WorkspaceSessionPane.svelte")) source = '<script>import WorkflowChatStrip from "$lib/WorkflowChatStrip.svelte"; let { session, language, workflow = null, onWorkflowAction, onOpenWorkflow } = $props();</script><section data-workspace-pane={session.id}>{#if workflow}<WorkflowChatStrip presence={workflow} {session} {language} onAction={(action) => onWorkflowAction(workflow, action)} onOpen={() => onOpenWorkflow(workflow.workflowId)} />{/if}<input aria-label="Preserved chat draft" /></section>';

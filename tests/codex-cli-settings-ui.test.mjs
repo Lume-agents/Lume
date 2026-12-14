@@ -1,7 +1,7 @@
 // Exercise the real Workspace pane with simulated native IPC; no CLI or agent is started.
 import assert from "node:assert/strict";
-import { build } from "esbuild";
-import { compile } from "svelte/compiler";
+import { build, transformSync } from "esbuild";
+import { compile, compileModule } from "svelte/compiler";
 import { readFileSync, existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
@@ -18,7 +18,14 @@ await build({
   external: ["/fonts/*"], define: { "import.meta.env": '{"DEV":true}' }, outfile: join(output, "app.js"), bundle: true, format: "esm", platform: "browser", conditions: ["browser", "svelte"],
   loader: { ".woff2": "file", ".woff": "file", ".png": "file", ".svg": "file" },
   plugins: [{ name: "svelte-fixture", setup(builder) {
-    builder.onResolve({ filter: /^\$lib\// }, ({ path }) => ({ path: join(root, "src/lib", path.slice(5) + (extname(path) ? "" : ".ts")) }));
+    builder.onResolve({ filter: /^\$lib\// }, ({ path }) => {
+      const base = join(root, "src/lib", path.slice(5));
+      return { path: existsSync(base) ? base : `${base}.ts` };
+    });
+    builder.onLoad({ filter: /\.svelte\.ts$/ }, ({ path }) => {
+      const stripped = transformSync(readFileSync(path, "utf8"), { loader: "ts", sourcefile: path }).code;
+      return { contents: compileModule(stripped, { filename: path }).js.code, loader: "js", resolveDir: dirname(path) };
+    });
     builder.onLoad({ filter: /\.svelte$/ }, ({ path }) => ({ contents: compile(readFileSync(path, "utf8"), { filename: path, css: "injected" }).js.code, loader: "js", resolveDir: dirname(path) }));
   } }],
 });
@@ -110,8 +117,8 @@ try {
     throw new Error("Timed out: " + expression + "\n" + failures.join("\n"));
   }
   await call("Page.navigate", { url: "http://127.0.0.1:" + server.address().port });
-  await wait("document.querySelector('.model-trigger') && document.querySelector('textarea')");
-  await evaluate("(() => { const input = document.querySelector('textarea'); input.value = 'Rascunho preservado'; input.dispatchEvent(new Event('input', { bubbles: true })); })()");
+  await wait("document.querySelector('.model-trigger') && document.querySelector('.rich-prompt-editor')");
+  await evaluate("(() => { const input = document.querySelector('.rich-prompt-editor'); input.textContent = 'Rascunho preservado'; input.dispatchEvent(new Event('input', { bubbles: true })); })()");
   await evaluate("document.querySelector('.model-trigger').click()");
   await wait("document.querySelector('.takeover-dialog')");
   assert.match(await evaluate("document.querySelector('.takeover-dialog').textContent"), /rascunho será preservado/i);
@@ -122,7 +129,7 @@ try {
   await wait("document.querySelector('.takeover-primary')");
   await evaluate("document.querySelector('.takeover-primary').click()");
   await wait("!document.querySelector('.takeover-dialog')");
-  assert.equal(await evaluate("document.querySelector('textarea').value"), "Rascunho preservado");
+  assert.equal(await evaluate("document.querySelector('.rich-prompt-editor').textContent.trim()"), "Rascunho preservado");
   assert.deepEqual(await evaluate("window.__calls.filter(([command]) => command === 'take_control_session').map(([, args]) => args)"), [{ sessionId: "codex-cli", prompt: "", attachments: [], force: false }]);
   assert.equal(await evaluate("window.__calls.filter(([command]) => /^set_session_(model|fast|permission|collaboration)/.test(command)).length"), 0, "settings are not changed before ownership transfers");
   await wait("document.querySelector('.permission-trigger')");
@@ -130,9 +137,9 @@ try {
   await wait("document.querySelector('.takeover-dialog')");
   await evaluate("document.querySelector('.takeover-dialog footer button').click()");
   await wait("!document.querySelector('.takeover-dialog')");
-  await evaluate("(() => { const input = document.querySelector('textarea'); input.value = '/plan'; input.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('form.composer').requestSubmit(); })()");
+  await evaluate("(() => { const input = document.querySelector('.rich-prompt-editor'); input.textContent = '/plan'; input.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('form.composer').requestSubmit(); })()");
   await wait("document.querySelector('.takeover-dialog')");
-  assert.equal(await evaluate("document.querySelector('textarea').value"), "/plan", "a local settings command stays in the draft");
+  assert.equal(await evaluate("document.querySelector('.rich-prompt-editor').textContent.trim()"), "/plan", "a local settings command stays in the draft");
   assert.equal(await evaluate("window.__calls.filter(([command]) => /^set_session_(model|fast|permission|collaboration)/.test(command)).length"), 0);
 
   await call("Page.navigate", { url: "http://127.0.0.1:" + server.address().port + "/?unidentified" });
@@ -196,7 +203,7 @@ try {
   await wait("document.querySelector('.attached-notes .note-chip')");
   assert.match(await evaluate("document.querySelector('.attached-notes').textContent"), /Decisões Claude/);
   assert.equal(await evaluate("window.__calls.filter(([command]) => command === 'submit_prompt').length"), 0, "selecting a note never sends a prompt");
-  await evaluate("(() => { const input = document.querySelector('textarea'); input.value = 'Use esta nota'; input.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('form.composer').requestSubmit(); })()");
+  await evaluate("(() => { const input = document.querySelector('.rich-prompt-editor'); input.textContent = 'Use esta nota'; input.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('form.composer').requestSubmit(); })()");
   await wait("window.__calls.some(([command]) => command === 'submit_prompt')");
   assert.deepEqual(await evaluate("window.__calls.find(([command]) => command === 'prepare_attached_notes')[1].noteIds"), ["claude-other"]);
   assert.match(await evaluate("window.__calls.find(([command]) => command === 'submit_prompt')[1].prompt"), /Nota preparada para teste/);

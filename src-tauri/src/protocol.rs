@@ -1444,6 +1444,97 @@ pub enum HubCommand {
     },
     /// The desktop's appearance, so the phone can follow it.
     GetDesktopAppearance {},
+    /// The desktop's composer triggers and context compaction thresholds.
+    GetDesktopComposerSettings {},
+    /// Updates context warning and auto-compaction thresholds on desktop.
+    UpdateContextCompaction {
+        settings: crate::domain::ContextCompactionSettings,
+    },
+    /// Compacts the conversation context for an idle Lume-managed session.
+    CompactSession {
+        session_id: String,
+    },
+    /// Lists MCP servers configured for the session's agent (optionally running a live probe).
+    ListMcpServers {
+        session_id: String,
+        #[serde(default)]
+        probe: bool,
+    },
+    /// Starts an interactive OAuth sign-in flow for an MCP server on the desktop computer.
+    StartMcpLogin {
+        session_id: String,
+        server_name: String,
+    },
+    /// Cancels an active MCP sign-in flow started on the desktop computer.
+    CancelMcpLogin {
+        login_id: String,
+    },
+    /// Signs out of an OAuth MCP server for the session's agent.
+    LogoutMcpServer {
+        session_id: String,
+        server_name: String,
+    },
+    /// Enables or disables an MCP server when supported by the session's agent.
+    ToggleMcpServer {
+        session_id: String,
+        server_name: String,
+        enabled: bool,
+    },
+    /// Removes a configured MCP server from the session's agent.
+    RemoveMcpServer {
+        session_id: String,
+        server_name: String,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    /// Adds a new MCP server configuration for the session's agent.
+    AddMcpServer {
+        session_id: String,
+        name: String,
+        transport: String,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        command: Option<String>,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        headers: Vec<String>,
+        #[serde(default)]
+        env: Vec<String>,
+    },
+    /// Builds the redacted cross-chat mention context block and registers auto-handoff watches.
+    PrepareChatMentions {
+        source_session_id: String,
+        mentions: Vec<crate::chat_mentions::ChatMentionInput>,
+        budget: usize,
+    },
+    /// Sends a direct handoff from one chat to another, optionally carrying source context.
+    SendChatHandoff {
+        source_session_id: String,
+        target_session_id: String,
+        instruction: String,
+        #[serde(default = "default_handoff_include_context")]
+        include_context: bool,
+    },
+    /// Searches project and global notes for `#note:` attachments in the mobile composer.
+    ListNotes {
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        query: String,
+    },
+    /// Builds the redacted notes transport block to append to a prompt.
+    PrepareAttachedNotes {
+        note_ids: Vec<String>,
+        budget: usize,
+    },
+}
+
+fn default_handoff_include_context() -> bool {
+    true
 }
 
 /// A workflow group sent by a client. Commands compare by value; the definition compares by its JSON.
@@ -1612,7 +1703,106 @@ impl HubCommandRequest {
                 validate_identifier("session_id", session_id, 256)?;
                 validate_identifier("activity_id", activity_id, 512)?;
             }
-            HubCommand::GetWorkflowRoleContract { .. } | HubCommand::GetDesktopAppearance {} => {}
+            HubCommand::GetWorkflowRoleContract { .. }
+            | HubCommand::GetDesktopAppearance {}
+            | HubCommand::GetDesktopComposerSettings {}
+            | HubCommand::UpdateContextCompaction { .. } => {}
+            HubCommand::CompactSession { session_id }
+            | HubCommand::ListMcpServers { session_id, .. } => {
+                validate_identifier("session_id", session_id, 512)?;
+            }
+            HubCommand::StartMcpLogin {
+                session_id,
+                server_name,
+            }
+            | HubCommand::LogoutMcpServer {
+                session_id,
+                server_name,
+            }
+            | HubCommand::ToggleMcpServer {
+                session_id,
+                server_name,
+                ..
+            }
+            | HubCommand::RemoveMcpServer {
+                session_id,
+                server_name,
+                ..
+            } => {
+                validate_identifier("session_id", session_id, 512)?;
+                validate_identifier("server_name", server_name, 128)?;
+            }
+            HubCommand::CancelMcpLogin { login_id } => {
+                validate_identifier("login_id", login_id, 128)?;
+            }
+            HubCommand::AddMcpServer {
+                session_id,
+                name,
+                transport,
+                url,
+                command,
+                args,
+                headers,
+                env,
+                ..
+            } => {
+                validate_identifier("session_id", session_id, 512)?;
+                validate_identifier("name", name, 128)?;
+                validate_identifier("transport", transport, 32)?;
+                if url.as_deref().is_some_and(|value| value.len() > 2048) {
+                    return Err(ProtocolError::new("url_too_long", "A URL é longa demais"));
+                }
+                if command.as_deref().is_some_and(|value| value.len() > 1024) {
+                    return Err(ProtocolError::new("command_too_long", "O comando é longo demais"));
+                }
+                if args.len() > 32 || headers.len() > 16 || env.len() > 32 {
+                    return Err(ProtocolError::new("too_many_mcp_fields", "Campos MCP em excesso"));
+                }
+            }
+            HubCommand::PrepareChatMentions {
+                source_session_id,
+                mentions,
+                ..
+            } => {
+                validate_identifier("source_session_id", source_session_id, 512)?;
+                if mentions.len() > 4 {
+                    return Err(ProtocolError::new("too_many_mentions", "No máximo 4 chats mencionados"));
+                }
+                for mention in mentions {
+                    validate_identifier("mention.session_id", &mention.session_id, 512)?;
+                }
+            }
+            HubCommand::SendChatHandoff {
+                source_session_id,
+                target_session_id,
+                instruction,
+                ..
+            } => {
+                validate_identifier("source_session_id", source_session_id, 512)?;
+                validate_identifier("target_session_id", target_session_id, 512)?;
+                if instruction.trim().is_empty() || instruction.len() > 16 * 1024 {
+                    return Err(ProtocolError::new(
+                        "handoff_instruction_invalid",
+                        "A instrução do handoff é inválida",
+                    ));
+                }
+            }
+            HubCommand::ListNotes { session_id, query } => {
+                if let Some(session_id) = session_id.as_deref().filter(|value| !value.is_empty()) {
+                    validate_identifier("session_id", session_id, 512)?;
+                }
+                if query.len() > 256 {
+                    return Err(ProtocolError::new("query_too_long", "A busca é longa demais"));
+                }
+            }
+            HubCommand::PrepareAttachedNotes { note_ids, .. } => {
+                if note_ids.len() > 4 {
+                    return Err(ProtocolError::new("too_many_notes", "No máximo 4 notas anexadas"));
+                }
+                for note_id in note_ids {
+                    validate_identifier("note_id", note_id, 256)?;
+                }
+            }
             HubCommand::PreviewWorkflowContext { group, connection_id, objective } => {
                 validate_identifier("workflow_id", &group.0.id, 256)?;
                 validate_identifier("connection_id", connection_id, 256)?;
@@ -2965,5 +3155,40 @@ mod tests {
             invalid.validate().expect_err("inválido").code,
             "version_invalid"
         );
+    }
+
+    #[test]
+    fn mobile_composer_mcp_compaction_and_mentions_commands_validate() {
+        for body in [
+            r#"{"requestId":"m1","type":"get_desktop_composer_settings"}"#,
+            r#"{"requestId":"m2","type":"update_context_compaction","settings":{"warningTokens":120000,"autoCompactEnabled":true,"autoCompactTokens":150000,"codexAutoCompactEnabled":false,"codexAutoCompactPercent":80}}"#,
+            r#"{"requestId":"m3","type":"compact_session","sessionId":"codex:thread-1"}"#,
+            r#"{"requestId":"m4","type":"list_mcp_servers","sessionId":"claude_code:s1","probe":true}"#,
+            r#"{"requestId":"m5","type":"start_mcp_login","sessionId":"claude_code:s1","serverName":"linear"}"#,
+            r#"{"requestId":"m6","type":"cancel_mcp_login","loginId":"login-1"}"#,
+            r#"{"requestId":"m7","type":"logout_mcp_server","sessionId":"claude_code:s1","serverName":"linear"}"#,
+            r#"{"requestId":"m8","type":"toggle_mcp_server","sessionId":"antigravity:s1","serverName":"fs","enabled":false}"#,
+            r#"{"requestId":"m9","type":"remove_mcp_server","sessionId":"claude_code:s1","serverName":"linear","scope":"user"}"#,
+            r#"{"requestId":"m10","type":"add_mcp_server","sessionId":"claude_code:s1","name":"linear","transport":"http","url":"https://mcp.linear.app/mcp"}"#,
+            r#"{"requestId":"m11","type":"prepare_chat_mentions","sourceSessionId":"claude_code:s1","mentions":[{"sessionId":"codex:t2","mode":"auto"}],"budget":8192}"#,
+            r#"{"requestId":"m12","type":"send_chat_handoff","sourceSessionId":"claude_code:s1","targetSessionId":"codex:t2","instruction":"Investigate auth bug"}"#,
+            r#"{"requestId":"m13","type":"list_notes","sessionId":"claude_code:s1","query":"deploy"}"#,
+            r#"{"requestId":"m14","type":"prepare_attached_notes","noteIds":["note-1"],"budget":4096}"#,
+        ] {
+            let request: HubCommandRequest = serde_json::from_str(body).expect(body);
+            request.validate().expect(body);
+        }
+
+        let too_many_mentions: HubCommandRequest = serde_json::from_str(
+            r#"{"requestId":"m15","type":"prepare_chat_mentions","sourceSessionId":"s1","mentions":[{"sessionId":"a"},{"sessionId":"b"},{"sessionId":"c"},{"sessionId":"d"},{"sessionId":"e"}],"budget":4096}"#,
+        )
+        .expect("parses");
+        assert_eq!(too_many_mentions.validate().unwrap_err().code, "too_many_mentions");
+
+        let empty_handoff: HubCommandRequest = serde_json::from_str(
+            r#"{"requestId":"m16","type":"send_chat_handoff","sourceSessionId":"s1","targetSessionId":"s2","instruction":"   "}"#,
+        )
+        .expect("parses");
+        assert_eq!(empty_handoff.validate().unwrap_err().code, "handoff_instruction_invalid");
     }
 }

@@ -37,7 +37,7 @@ use crate::{
     codex_bridge::CodexBridge,
     control,
     domain::{MobileScope, PairedDevice},
-    mobile_gateway::{relay_public_key_fingerprint, MobileGateway},
+    mobile_gateway::{local_desktop_name, relay_public_key_fingerprint, MobileGateway},
     mobile_relay::MobileRelayController,
     protocol::{
         self, HubSnapshot, HubStreamMessage, PROTOCOL_VERSION, STREAM_HEARTBEAT_INTERVAL_MS,
@@ -848,10 +848,17 @@ fn handle_realtime_stream<S: MobileStream>(
     let mut socket = WebSocket::from_raw_socket(stream, Role::Server, None);
     let (key, stream_nonce) = match authenticate_realtime_stream(&mut socket, &state, &gateway) {
         Ok(authenticated) => authenticated,
-        Err(_) => {
+        Err(StreamAuthError::Revoked) => {
             let _ = socket.close(Some(CloseFrame {
                 code: CloseCode::Policy,
-                reason: "authentication_failed".into(),
+                reason: "device_revoked".into(),
+            }));
+            return;
+        }
+        Err(StreamAuthError::Transient(reason)) => {
+            let _ = socket.close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: reason.into(),
             }));
             return;
         }
@@ -1041,30 +1048,36 @@ fn header_contains_token(headers: &HashMap<String, String>, name: &str, expected
     })
 }
 
+enum StreamAuthError {
+    Revoked,
+    Transient(&'static str),
+}
+
 fn authenticate_realtime_stream<S: Read + Write>(
     socket: &mut WebSocket<S>,
     state: &AppState,
     gateway: &MobileGateway,
-) -> Result<([u8; 32], String), String> {
+) -> Result<([u8; 32], String), StreamAuthError> {
     let message = loop {
-        match socket.read().map_err(|error| error.to_string())? {
+        match socket.read().map_err(|_| StreamAuthError::Transient("stream_read_failed"))? {
             Message::Text(value) => break value,
             Message::Ping(value) => {
                 socket
                     .send(Message::Pong(value))
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|_| StreamAuthError::Transient("stream_write_failed"))?;
             }
-            Message::Close(_) => return Err("Conexão encerrada antes da autenticação".into()),
+            Message::Close(_) => return Err(StreamAuthError::Transient("stream_closed")),
             _ => {}
         }
     };
     let request = serde_json::from_str::<SecureStreamAuthRequest>(&message)
-        .map_err(|_| "Autenticação do canal inválida".to_string())?;
+        .map_err(|_| StreamAuthError::Transient("invalid_auth"))?;
     let (device, key) = gateway
-        .authenticate_encrypted(state, &request.device_id)?
-        .ok_or_else(|| "Dispositivo não pareado".to_string())?;
+        .authenticate_encrypted(state, &request.device_id)
+        .map_err(|_| StreamAuthError::Transient("stream_auth_error"))?
+        .ok_or(StreamAuthError::Revoked)?;
     if !device.scopes.contains(&MobileScope::Monitor) {
-        return Err("Monitoramento não autorizado".into());
+        return Err(StreamAuthError::Transient("scope_required"));
     }
     let payload = decrypt_json::<SecureStreamAuthPayload>(
         &key,
@@ -1074,19 +1087,18 @@ fn authenticate_realtime_stream<S: Read + Write>(
         },
         b"lume-stream-auth-v1",
     )
-    .map_err(|_| "Autenticação do canal inválida".to_string())?;
+    .map_err(|_| StreamAuthError::Revoked)?;
     if !timestamp_is_recent(payload.timestamp)
         || payload.stream_nonce.len() < 16
         || payload.stream_nonce.len() > 128
     {
-        return Err("Autenticação do canal expirada".into());
+        return Err(StreamAuthError::Transient("expired_auth"));
     }
-    if !gateway.accept_request_nonce(
-        &request.device_id,
-        &payload.request_nonce,
-        payload.timestamp,
-    )? {
-        return Err("Autenticação do canal expirada ou repetida".into());
+    if !gateway
+        .accept_request_nonce(&request.device_id, &payload.request_nonce, payload.timestamp)
+        .map_err(|_| StreamAuthError::Transient("stream_auth_error"))?
+    {
+        return Err(StreamAuthError::Transient("replayed_auth"));
     }
     Ok((key, payload.stream_nonce))
 }
@@ -1245,7 +1257,25 @@ fn route_core(
     }
 
     if request.method == "GET" && request.path == "/api/v1/me" {
-        return json_response(200, &device);
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MobileMeResponse<'a> {
+            #[serde(flatten)]
+            device: &'a PairedDevice,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            desktop_id: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            desktop_name: Option<String>,
+        }
+        let desktop_id = gateway.desktop_id();
+        return json_response(
+            200,
+            &MobileMeResponse {
+                device: &device,
+                desktop_id: (!desktop_id.is_empty()).then_some(desktop_id),
+                desktop_name: local_desktop_name(),
+            },
+        );
     }
 
     if request.method == "POST" && request.path == "/api/v1/relay/register" {
@@ -1327,11 +1357,25 @@ fn route_core(
             protocol::HubCommand::ListSlashCommands { .. }
             | protocol::HubCommand::SearchPaths { .. }
             | protocol::HubCommand::GetModelSettings { .. }
-            | protocol::HubCommand::SetModelSettings { .. } => MobileScope::Prompt,
+            | protocol::HubCommand::SetModelSettings { .. }
+            | protocol::HubCommand::UpdateContextCompaction { .. }
+            | protocol::HubCommand::CompactSession { .. }
+            | protocol::HubCommand::StartMcpLogin { .. }
+            | protocol::HubCommand::CancelMcpLogin { .. }
+            | protocol::HubCommand::LogoutMcpServer { .. }
+            | protocol::HubCommand::ToggleMcpServer { .. }
+            | protocol::HubCommand::RemoveMcpServer { .. }
+            | protocol::HubCommand::AddMcpServer { .. }
+            | protocol::HubCommand::PrepareChatMentions { .. }
+            | protocol::HubCommand::SendChatHandoff { .. }
+            | protocol::HubCommand::PrepareAttachedNotes { .. } => MobileScope::Prompt,
             protocol::HubCommand::GetSubagentTimeline { .. }
             | protocol::HubCommand::GetWorkflowRoleContract { .. }
             | protocol::HubCommand::PreviewWorkflowContext { .. }
-            | protocol::HubCommand::GetDesktopAppearance {} => MobileScope::Monitor,
+            | protocol::HubCommand::GetDesktopAppearance {}
+            | protocol::HubCommand::GetDesktopComposerSettings {}
+            | protocol::HubCommand::ListMcpServers { .. }
+            | protocol::HubCommand::ListNotes { .. } => MobileScope::Monitor,
             protocol::HubCommand::ReportMobileVersion { .. } => MobileScope::Monitor,
         };
         if !device.scopes.contains(&required_scope) {

@@ -1254,7 +1254,7 @@ fn handle_stream_auth(
         return send_err(link, "scope_required", "Monitoramento não autorizado");
     }
     if let Err(message) = verify_peer_for_device(state, &device.id, from) {
-        return send_err(link, "unauthorized", &message);
+        return send_err(link, "relay_unauthorized", &message);
     }
     let payload = match decrypt_json::<SecureStreamAuthPayload>(
         &key,

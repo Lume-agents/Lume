@@ -62,6 +62,9 @@
     | "stash"
     | "rebase"
     | "dot"
+    | "pin"
+    | "pin-off"
+    | "grip"
     | "folder-plus";
 </script>
 
@@ -258,6 +261,17 @@
     <path d="m6.5 9 5.5 5.5L17.5 9" />
   {:else if name === "check"}
     <path d="m5 12.5 4.2 4.2L19 7" />
+  {:else if name === "pin"}
+    <path d="M12 17v5M9 10.8V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v5.8a2 2 0 0 0 .6 1.4l1.1 1.1A1 1 0 0 1 16 15H8a1 1 0 0 1-.7-1.7l1.1-1.1a2 2 0 0 0 .6-1.4Z" />
+  {:else if name === "pin-off"}
+    <path d="M12 17v5M3 3l18 18M9 9v1.8a2 2 0 0 1-.6 1.4l-1.1 1.1A1 1 0 0 0 8 15h6.5M15 9.3V5a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v.5" />
+  {:else if name === "grip"}
+    <circle cx="9" cy="6.5" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="15" cy="6.5" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="9" cy="17.5" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="15" cy="17.5" r="1.2" fill="currentColor" stroke="none" />
   {/if}
 </svg>
 

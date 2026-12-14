@@ -54,7 +54,7 @@ impl Default for ChatMentionMode {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMentionInput {
     pub session_id: String,

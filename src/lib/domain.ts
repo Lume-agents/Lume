@@ -279,6 +279,14 @@ export interface Backdrop {
   glow: number;
 }
 
+export interface ContextCompactionSettings {
+  warningTokens: number;
+  autoCompactEnabled: boolean;
+  autoCompactTokens: number;
+  codexAutoCompactEnabled: boolean;
+  codexAutoCompactPercent: number;
+}
+
 export interface ComposerTriggers {
   chats: string;
   files: string;
@@ -336,6 +344,7 @@ export interface Preferences {
   workflowSettings: WorkflowSettings;
   composerTriggers: ComposerTriggers;
   confirmChatHandoffs: boolean;
+  contextCompaction: ContextCompactionSettings;
   globalShortcut: string;
   openShortcut: string;
   newSessionShortcut: string;

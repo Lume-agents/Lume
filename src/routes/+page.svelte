@@ -28,6 +28,8 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import BrandIcon from "$lib/BrandIcon.svelte";
   import AppearanceSettings from "$lib/AppearanceSettings.svelte";
+  import ContextCompactionSettings from "$lib/ContextCompactionSettings.svelte";
+  import { mirrorLegacyContextCompaction, normalizeContextCompaction } from "$lib/contextCompaction";
   import { ensureCustomFonts } from "$lib/fonts";
   import { appearanceAttributes } from "$lib/appearance";
   import LumeLogo from "$lib/LumeLogo.svelte";
@@ -4090,6 +4092,17 @@
                   <div><strong>{tr("Orb tour", "Tour do Orb")}</strong><span>{tr("A short walk through the panel, terminals and workflows.", "Um passeio rápido pelo painel, os terminais e os workflows.")}</span></div>
                   <button class="tour-replay" type="button" onclick={() => { view = "sessions"; orbTourOpen = true; }}>{tr("Show again", "Ver de novo")}</button>
                 </div>
+                <ContextCompactionSettings
+                  settings={normalizeContextCompaction(preferences.contextCompaction)}
+                  language={preferences.language}
+                  dark={effectiveDark}
+                  disabled={savingSettings}
+                  onChange={(next) => {
+                    const normalized = normalizeContextCompaction(next);
+                    mirrorLegacyContextCompaction(normalized, typeof localStorage !== "undefined" ? localStorage : null);
+                    return updatePreference("contextCompaction", normalized);
+                  }}
+                />
               </div>
             </details>
             <details use:animatedDisclosure class="settings-section" data-agent-integrations>

@@ -118,6 +118,13 @@ export const defaultPreferences: Preferences = {
     commands: "/",
   },
   confirmChatHandoffs: false,
+  contextCompaction: {
+    warningTokens: 150_000,
+    autoCompactEnabled: false,
+    autoCompactTokens: 150_000,
+    codexAutoCompactEnabled: false,
+    codexAutoCompactPercent: 85,
+  },
   globalShortcut: "Ctrl+Shift+Space",
   openShortcut: "Ctrl+Alt+Shift+L",
   newSessionShortcut: "Ctrl+Alt+Shift+N",
@@ -799,9 +806,84 @@ export async function revealExtensionPath(path: string, project?: string): Promi
   return invoke<void>("reveal_extension_path", { path, project: project ?? null });
 }
 
-/** The agent's MCP servers; `probe` also asks Claude Code for their live health, which is slow. */
+/** The agent's MCP servers; `probe` also asks Claude Code / Codex for their live health and auth status. */
 export async function listSessionMcpServers(sessionId: string, probe: boolean): Promise<McpServer[]> {
   return invoke<McpServer[]>("list_session_mcp_servers", { sessionId, probe });
+}
+
+export type McpLoginEvent = {
+  loginId: string;
+  agent: string;
+  serverName: string;
+  status: "starting" | "waiting_browser" | "succeeded" | "failed" | "cancelled";
+  authUrl?: string | null;
+  message?: string | null;
+};
+
+export type McpAddRequest = {
+  agent: string;
+  name: string;
+  transport: "http" | "sse" | "stdio";
+  url?: string | null;
+  command?: string | null;
+  args?: string[];
+  scope?: "local" | "user" | "project" | null;
+  headers?: string[];
+  env?: string[];
+  cwd?: string | null;
+};
+
+export type McpActionResult = {
+  ok: boolean;
+  message: string;
+};
+
+export async function listAgentMcpServers(agent: string, cwd?: string | null, probe = true): Promise<McpServer[]> {
+  return invoke<McpServer[]>("list_agent_mcp_servers", { agent, cwd: cwd ?? null, probe });
+}
+
+export async function startMcpLogin(agent: string, serverName: string, cwd?: string | null): Promise<string> {
+  return invoke<string>("start_mcp_login", { agent, serverName, cwd: cwd ?? null });
+}
+
+export async function cancelMcpLogin(loginId: string): Promise<boolean> {
+  return invoke<boolean>("cancel_mcp_login", { loginId });
+}
+
+export async function logoutMcpServer(agent: string, serverName: string, cwd?: string | null): Promise<McpActionResult> {
+  return invoke<McpActionResult>("logout_mcp_server", { agent, serverName, cwd: cwd ?? null });
+}
+
+export async function addMcpServer(request: McpAddRequest): Promise<McpActionResult> {
+  return invoke<McpActionResult>("add_mcp_server", { request });
+}
+
+export async function removeMcpServer(
+  agent: string,
+  serverName: string,
+  scope?: string | null,
+  cwd?: string | null,
+): Promise<McpActionResult> {
+  return invoke<McpActionResult>("remove_mcp_server", {
+    agent,
+    serverName,
+    scope: scope ?? null,
+    cwd: cwd ?? null,
+  });
+}
+
+export async function toggleMcpServer(
+  agent: string,
+  serverName: string,
+  enabled: boolean,
+  cwd?: string | null,
+): Promise<McpActionResult> {
+  return invoke<McpActionResult>("toggle_mcp_server", {
+    agent,
+    serverName,
+    enabled,
+    cwd: cwd ?? null,
+  });
 }
 
 export async function listSessionSlashCommands(sessionId: string): Promise<AgentSlashCommand[]> {

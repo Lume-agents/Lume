@@ -13,6 +13,7 @@
   import { renderSafeMarkdown } from "$lib/markdown.js";
   import {
     listAgentExtensions,
+    listAgentMcpServers,
     listExtensionCatalog,
     getExtensionGithubStars,
     manageAgentPlugin,
@@ -22,7 +23,26 @@
     type CatalogPlugin,
     type ExtensionItem,
     type ExtensionKind,
+    type McpServer,
   } from "$lib/lume";
+  import McpAddDialog from "$lib/McpAddDialog.svelte";
+  import {
+    abortMcpLogin,
+    beginMcpLogin,
+    clearMcpLoginState,
+    getMcpLoginState,
+    openMcpAuthUrl,
+    performMcpLogout,
+    performMcpRemove,
+    performMcpToggle,
+    subscribeMcpChanged,
+  } from "$lib/mcpActions.svelte";
+  import {
+    canLoginMcpServer,
+    canLogoutMcpServer,
+    canRemoveMcpServer,
+    mcpAgentCapabilities,
+  } from "$lib/mcpHelpers";
 
   let { language = "en", project, onClose } = $props<{
     language?: Language;
@@ -55,14 +75,41 @@
   let notice = $state<{ tone: "ok" | "error"; text: string } | null>(null);
   let pending = $state<{ agent: string; plugin: string; command: string; sha256: string } | null>(null);
   let searchInput = $state<HTMLInputElement | null>(null);
+  let mcpAddOpen = $state(false);
+  let liveMcpByAgent = $state<Record<string, McpServer[]>>({});
+  let liveMcpProbing = $state<Record<string, boolean>>({});
+  let mcpConfirmRemove = $state("");
+  let copiedMcpUrl = $state(false);
 
   const pt = $derived(language === "pt-BR");
   const agent = $derived(agents.find((item) => item.agent === agentId) ?? agents[0] ?? null);
+  const agentMcpCaps = $derived(agent?.cli ? mcpAgentCapabilities(agent.agent) : null);
+  const liveMcpList = $derived(agent ? liveMcpByAgent[agent.agent] ?? [] : []);
+  const liveMcpByName = $derived(new Map(liveMcpList.map((server) => [server.name, server])));
+  const mergedItems = $derived.by(() => {
+    if (!agent) return [] as ExtensionItem[];
+    const base = [...agent.items];
+    for (const server of liveMcpList) {
+      const exists = base.some((item) => item.kind === "mcp" && item.name === server.name);
+      if (!exists) {
+        base.push({
+          id: `mcp:${server.scope}:${server.name}`,
+          kind: "mcp",
+          name: server.name,
+          description: server.target,
+          scope: server.scope,
+          enabled: server.status !== "disabled",
+          source: server.transport,
+        });
+      }
+    }
+    return base;
+  });
   const needle = $derived(query.trim().toLocaleLowerCase());
   const matches = (text: string) => !needle || text.toLocaleLowerCase().includes(needle);
-  const visibleItems = $derived((agent?.items ?? []).filter((item) => (kindFilter === "all" || item.kind === kindFilter) && matches(`${item.name} ${item.description} ${item.source ?? ""}`)));
+  const visibleItems = $derived(mergedItems.filter((item) => (kindFilter === "all" || item.kind === kindFilter) && matches(`${item.name} ${item.description} ${item.source ?? ""}`)));
   const sections = $derived(kinds.map((kind) => ({ kind, items: visibleItems.filter((item) => item.kind === kind) })).filter((section) => section.items.length));
-  const counts = $derived(Object.fromEntries(kinds.map((kind) => [kind, (agent?.items ?? []).filter((item) => item.kind === kind).length])) as Record<ExtensionKind, number>);
+  const counts = $derived(Object.fromEntries(kinds.map((kind) => [kind, mergedItems.filter((item) => item.kind === kind).length])) as Record<ExtensionKind, number>);
   const catalog = $derived(agent ? catalogs[agent.agent]?.map((plugin) => ({ ...plugin, githubStars: plugin.githubRepository ? repositoryStars[plugin.githubRepository] : undefined })) ?? null : null);
   const hasUsageCounts = $derived((catalog ?? []).some((plugin) => hasCatalogMetric(plugin.installs) || hasCatalogMetric(plugin.downloads)));
   const hasRepositories = $derived((catalog ?? []).some((plugin) => plugin.githubRepository));
@@ -114,13 +161,47 @@
     return item.id.replace(/^plugin:/, "");
   }
 
-  async function load() {
+  function mcpStatusForItem(item: ExtensionItem): string {
+    const live = liveMcpByName.get(item.name);
+    if (live) return live.status;
+    return item.enabled === false ? "disabled" : "unknown";
+  }
+
+  function mcpStatusLabel(status: string) {
+    return (
+      {
+        connected: tr("Connected", "Conectado"),
+        needs_auth: tr("Needs sign-in", "Precisa de login"),
+        failed: tr("Failed", "Falhou"),
+        disabled: tr("Disabled", "Desativado"),
+      } as Record<string, string>
+    )[status] ?? tr("Not checked", "Não verificado");
+  }
+
+  async function probeAgentMcp(targetAgent: string, force = false) {
+    const caps = mcpAgentCapabilities(targetAgent);
+    if (!caps?.supportsProbe) return;
+    if (!force && (liveMcpByAgent[targetAgent] || liveMcpProbing[targetAgent])) return;
+    liveMcpProbing = { ...liveMcpProbing, [targetAgent]: true };
+    try {
+      const live = await listAgentMcpServers(targetAgent, project, true);
+      liveMcpByAgent = { ...liveMcpByAgent, [targetAgent]: live };
+    } catch {
+      // Live probe is best-effort; configured items remain visible.
+    } finally {
+      liveMcpProbing = { ...liveMcpProbing, [targetAgent]: false };
+    }
+  }
+
+  async function load(refreshLiveMcp = false) {
     loading = true;
     loadError = "";
     try {
       agents = await listAgentExtensions(project);
       if (!agents.some((item) => item.agent === agentId)) agentId = agents[0]?.agent ?? "";
-      if (selected) selected = agents.flatMap((item) => item.items).find((item) => item.id === selected?.id) ?? null;
+      const active = agents.find((item) => item.agent === agentId) ?? agents[0];
+      if (active?.cli) void probeAgentMcp(active.agent, refreshLiveMcp);
+      if (selected) selected = mergedItems.find((item) => item.id === selected?.id) ?? agents.flatMap((item) => item.items).find((item) => item.id === selected?.id) ?? null;
     } catch (error) {
       loadError = String(error);
     } finally {
@@ -167,9 +248,12 @@
     catalogError = "";
     agentId = id;
     selected = null;
+    mcpConfirmRemove = "";
     kindFilter = "all";
     catalogLimit = catalogPage;
     catalogSort = "popular";
+    const found = agents.find((item) => item.agent === id);
+    if (found?.cli) void probeAgentMcp(id);
     if (tab === "catalog") void loadCatalog();
   }
 
@@ -185,6 +269,7 @@
   }
 
   async function select(item: ExtensionItem) {
+    mcpConfirmRemove = "";
     selected = selected?.id === item.id ? null : item;
     if (!selected?.path || preview?.id === selected.id) return;
     const id = selected.id;
@@ -194,6 +279,83 @@
       if (preview?.id === id) preview = { id, text };
     } catch (error) {
       if (preview?.id === id) preview = { id, text: "", error: String(error) };
+    }
+  }
+
+  async function mcpLogin(agentName: string, serverName: string, event?: Event) {
+    event?.stopPropagation();
+    notice = null;
+    try {
+      await beginMcpLogin(agentName, serverName, project);
+    } catch (error) {
+      notice = { tone: "error", text: String(error) };
+    }
+  }
+
+  async function mcpLogout(agentName: string, serverName: string) {
+    busy = `mcp-logout:${serverName}`;
+    notice = null;
+    try {
+      const res = await performMcpLogout(agentName, serverName, project);
+      notice = res.ok
+        ? { tone: "ok", text: tr(`Signed out of ${serverName}`, `Desconectado de ${serverName}`) }
+        : { tone: "error", text: res.message || tr("Could not sign out of this MCP server.", "Não foi possível sair deste servidor MCP.") };
+      if (res.ok) await load(true);
+    } catch (error) {
+      notice = { tone: "error", text: String(error) };
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function mcpToggle(agentName: string, item: ExtensionItem) {
+    busy = `mcp-toggle:${item.name}`;
+    notice = null;
+    const enable = item.enabled === false;
+    try {
+      const res = await performMcpToggle(agentName, item.name, enable, project);
+      notice = res.ok
+        ? { tone: "ok", text: `${enable ? tr("Enabled", "Ativado") : tr("Disabled", "Desativado")}: ${item.name}` }
+        : { tone: "error", text: res.message || tr("Could not update this MCP server.", "Não foi possível atualizar este servidor MCP.") };
+      if (res.ok) await load(true);
+    } catch (error) {
+      notice = { tone: "error", text: String(error) };
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function mcpRemove(agentName: string, item: ExtensionItem) {
+    if (mcpConfirmRemove !== item.id) {
+      mcpConfirmRemove = item.id;
+      return;
+    }
+    mcpConfirmRemove = "";
+    busy = `mcp-remove:${item.name}`;
+    notice = null;
+    try {
+      const res = await performMcpRemove(agentName, item.name, item.scope, project);
+      notice = res.ok
+        ? { tone: "ok", text: `${tr("Removed", "Removido")}: ${item.name}` }
+        : { tone: "error", text: res.message || tr("Could not remove this MCP server.", "Não foi possível remover este servidor MCP.") };
+      if (res.ok) {
+        selected = null;
+        await load(true);
+      }
+    } catch (error) {
+      notice = { tone: "error", text: String(error) };
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function copyMcpAuthUrl(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      copiedMcpUrl = true;
+      window.setTimeout(() => (copiedMcpUrl = false), 1800);
+    } catch {
+      // Clipboard unavailable.
     }
   }
 
@@ -236,7 +398,8 @@
 
   function keydown(event: KeyboardEvent) {
     if (event.key !== "Escape") return;
-    if (pending) pending = null;
+    if (mcpAddOpen) mcpAddOpen = false;
+    else if (pending) pending = null;
     else if (selected) selected = null;
     else if (query) query = "";
     else onClose();
@@ -245,6 +408,9 @@
   onMount(() => {
     void load();
     searchInput?.focus();
+    return subscribeMcpChanged(() => {
+      void load(true);
+    });
   });
 </script>
 
@@ -282,7 +448,7 @@
       <LumeIcon name="search" size={14} />
       <input bind:this={searchInput} bind:value={query} type="search" placeholder={tab === "catalog" ? tr("Search plugins", "Buscar plugins") : tr("Search extensions", "Buscar extensões")} aria-label={tr("Search", "Buscar")} />
     </label>
-    <button class="bar-icon" class:spinning={loading || catalogLoading} type="button" title={tr("Refresh", "Atualizar")} aria-label={tr("Refresh", "Atualizar")} disabled={loading || catalogLoading} onclick={() => { void load(); if (tab === "catalog") void loadCatalog(true); }}><LumeIcon name="refresh" size={15} /></button>
+    <button class="bar-icon" class:spinning={loading || catalogLoading || Boolean(agent && liveMcpProbing[agent.agent])} type="button" title={tr("Refresh", "Atualizar")} aria-label={tr("Refresh", "Atualizar")} disabled={loading || catalogLoading} onclick={() => { void load(true); if (tab === "catalog") void loadCatalog(true); }}><LumeIcon name="refresh" size={15} /></button>
     <button class="bar-icon" type="button" title={tr("Close", "Fechar")} aria-label={tr("Close extensions", "Fechar extensões")} onclick={onClose}><LumeIcon name="close" size={15} /></button>
   </header>
 
@@ -355,12 +521,18 @@
       {#key `installed:${agent.agent}`}
       <div class="tab-stage" in:fade={{ duration: 170 }}>
       <div class="kind-filter" role="group" aria-label={tr("Show", "Mostrar")}>
-        <button class:on={kindFilter === "all"} type="button" onclick={() => (kindFilter = "all")}>{tr("All", "Tudo")}<small>{agent.items.length}</small></button>
+        <button class:on={kindFilter === "all"} type="button" onclick={() => (kindFilter = "all")}>{tr("All", "Tudo")}<small>{mergedItems.length}</small></button>
         {#each kinds as kind (kind)}
           {#if counts[kind]}
             <button class:on={kindFilter === kind} type="button" onclick={() => (kindFilter = kindFilter === kind ? "all" : kind)}>{@render kindIcon(kind, 13)}{kindLabel(kind)}<small>{counts[kind]}</small></button>
           {/if}
         {/each}
+        {#if agentMcpCaps?.supportsAdd}
+          <button class="add-mcp-btn" type="button" onclick={() => (mcpAddOpen = true)}>
+            <LumeIcon name="plus" size={12} />
+            {tr("Connect MCP", "Conectar MCP")}
+          </button>
+        {/if}
       </div>
       {#if agent.problems.length}
         <p class="problems"><LumeIcon name="warning" size={13} />{agent.problems.join(" · ")}</p>
@@ -373,12 +545,22 @@
           <h3>{@render kindIcon(section.kind, 14)}{kindLabel(section.kind)}<small>{section.items.length}</small></h3>
           <div class="card-grid">
             {#each section.items as item (item.id)}
-              <button class:selected={selected?.id === item.id} class:off={item.enabled === false} class="ext-card kind-{item.kind}" type="button" onclick={() => void select(item)}>
+              {@const mcpStatus = item.kind === "mcp" ? mcpStatusForItem(item) : ""}
+              {@const mcpLoginState = item.kind === "mcp" ? getMcpLoginState(agent.agent, item.name) : null}
+              <button class:selected={selected?.id === item.id} class:off={item.enabled === false || mcpStatus === "disabled"} class="ext-card kind-{item.kind}" type="button" onclick={() => void select(item)}>
                 <span class="card-head">
                   <span class="card-icon"><PluginImage url={item.iconUrl} darkUrl={item.iconDarkUrl}>{@render kindIcon(item.kind)}</PluginImage></span>
                   <strong title={item.name}>{item.name}</strong>
                   {#if item.kind === "plugin" && isOfficialMarketplace(agent.agent, item.source)}{@render officialBadge(item.source!)}{/if}
-                  {#if item.enabled === false}<span class="chip muted">{tr("Off", "Desativado")}</span>{/if}
+                  {#if item.kind === "mcp" && mcpStatus === "needs_auth"}
+                    <span class="chip warn">{tr("Needs sign-in", "Precisa de login")}</span>
+                  {:else if item.kind === "mcp" && mcpStatus === "connected"}
+                    <span class="chip ok">{tr("Connected", "Conectado")}</span>
+                  {:else if item.kind === "mcp" && mcpStatus === "failed"}
+                    <span class="chip error">{tr("Failed", "Falhou")}</span>
+                  {:else if item.enabled === false}
+                    <span class="chip muted">{tr("Off", "Desativado")}</span>
+                  {/if}
                 </span>
                 <span class="card-text">{item.description || (item.kind === "plugin" ? item.source : "") || tr("No description", "Sem descrição")}</span>
                 <span class="card-meta">
@@ -386,11 +568,25 @@
                   {#if item.version}<span>v{item.version}</span>{/if}
                   {#if item.kind === "plugin" && item.source}<span title={item.source}>{item.source}</span>{/if}
                   {#if item.kind === "mcp" && item.source}<span>{item.source}</span>{/if}
+                  {#if item.kind === "mcp" && (mcpLoginState?.status === "starting" || mcpLoginState?.status === "waiting_browser")}
+                    <span class="mcp-card-status"><span class="spinner small" aria-hidden="true"></span>{tr("Signing in…", "Conectando…")}</span>
+                  {/if}
                 </span>
               </button>
             {/each}
           </div>
-        </section>
+          {#if agent && agentMcpCaps?.supportsAdd}
+    <McpAddDialog
+      open={mcpAddOpen}
+      agent={agent.agent}
+      agentLabel={agent.label}
+      cwd={project ?? null}
+      {language}
+      onClose={() => (mcpAddOpen = false)}
+      onAdded={() => void load(true)}
+    />
+  {/if}
+</section>
       {/each}
       </div>
       {/key}
@@ -497,7 +693,89 @@
       </header>
       {#if item.description}<p class="detail-description">{item.description}</p>{/if}
       {#if item.kind === "mcp"}
-        <dl class="detail-facts"><dt>{tr("Transport", "Transporte")}</dt><dd>{item.source}</dd><dt>{tr("Target", "Destino")}</dt><dd><code>{item.description}</code></dd></dl>
+        {@const liveMcp = liveMcpByName.get(item.name)}
+        {@const status = mcpStatusForItem(item)}
+        {@const loginState = getMcpLoginState(agent.agent, item.name)}
+        {@const loggingIn = loginState?.status === "starting" || loginState?.status === "waiting_browser"}
+        {@const canLogin = agent.cli && canLoginMcpServer(agent.agent, { transport: item.source, status })}
+        {@const canLogout = agent.cli && canLogoutMcpServer(agent.agent, { transport: item.source, status })}
+        {@const canRemove = agent.cli && canRemoveMcpServer(agent.agent, { scope: item.scope })}
+        <dl class="detail-facts">
+          <dt>{tr("Status", "Status")}</dt>
+          <dd><span class="mcp-status-tag status-{status}">{mcpStatusLabel(status)}</span></dd>
+          <dt>{tr("Transport", "Transporte")}</dt>
+          <dd>{item.source}</dd>
+          <dt>{tr("Target", "Destino")}</dt>
+          <dd><code>{item.description}</code></dd>
+        </dl>
+
+        {#if loginState}
+          <div class="detail-mcp-banner status-{loginState.status}" role="status">
+            {#if loggingIn}
+              <div class="detail-mcp-banner-head">
+                <span class="spinner small" aria-hidden="true"></span>
+                <strong>{tr("Waiting for sign-in in your browser…", "Aguardando login no navegador…")}</strong>
+              </div>
+              <p>{tr("Authorize access in the browser window that opened. Lume updates automatically once done.", "Autorize o acesso na janela do navegador que abriu. O Lume atualiza automaticamente quando terminar.")}</p>
+              <div class="detail-mcp-banner-actions">
+                {#if loginState.authUrl}
+                  <button type="button" onclick={() => void openMcpAuthUrl(loginState.authUrl!)}><LumeIcon name="external" size={12} />{tr("Open link", "Abrir link")}</button>
+                  <button type="button" onclick={() => void copyMcpAuthUrl(loginState.authUrl!)}><LumeIcon name="copy" size={12} />{copiedMcpUrl ? tr("Copied", "Copiado") : tr("Copy link", "Copiar link")}</button>
+                {/if}
+                <button type="button" onclick={() => void abortMcpLogin(agent.agent, item.name)}>{tr("Cancel", "Cancelar")}</button>
+              </div>
+            {:else if loginState.status === "succeeded"}
+              <div class="detail-mcp-banner-head"><LumeIcon name="check" size={14} /><strong>{tr("Connected!", "Conectado!")}</strong></div>
+            {:else if loginState.status === "failed"}
+              <div class="detail-mcp-banner-head"><LumeIcon name="warning" size={14} /><strong>{tr("Sign-in failed", "Falha no login")}</strong></div>
+              <p>{loginState.message || tr("Could not complete MCP sign-in.", "Não foi possível concluir o login do MCP.")}</p>
+              <div class="detail-mcp-banner-actions">
+                <button type="button" onclick={() => void mcpLogin(agent.agent, item.name)}>{tr("Try again", "Tentar de novo")}</button>
+                <button type="button" onclick={() => clearMcpLoginState(agent.agent, item.name)}>{tr("Dismiss", "Fechar")}</button>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="detail-actions">
+          {#if canLogin && !loggingIn}
+            <button class="primary" type="button" disabled={Boolean(busy)} onclick={() => void mcpLogin(agent.agent, item.name)}>
+              <LumeIcon name="external" size={13} />
+              {status === "connected" ? tr("Reconnect", "Reconectar") : tr("Sign in", "Fazer login")}
+            </button>
+          {/if}
+          {#if canLogout}
+            <button type="button" disabled={Boolean(busy)} onclick={() => void mcpLogout(agent.agent, item.name)}>
+              {busy === `mcp-logout:${item.name}` ? tr("Signing out…", "Saindo…") : tr("Sign out", "Sair")}
+            </button>
+          {/if}
+          {#if agentMcpCaps?.supportsToggle}
+            <button type="button" disabled={Boolean(busy)} onclick={() => void mcpToggle(agent.agent, item)}>
+              {item.enabled === false ? tr("Enable", "Ativar") : tr("Disable", "Desativar")}
+            </button>
+          {/if}
+          {#if canRemove}
+            <button class="danger" type="button" disabled={Boolean(busy)} onclick={() => void mcpRemove(agent.agent, item)}>
+              <LumeIcon name="trash" size={13} />
+              {busy === `mcp-remove:${item.name}`
+                ? tr("Removing…", "Removendo…")
+                : mcpConfirmRemove === item.id
+                  ? tr("Confirm remove?", "Confirmar remoção?")
+                  : tr("Remove", "Remover")}
+            </button>
+          {/if}
+        </div>
+
+        {#if liveMcp?.tools?.length}
+          <div class="detail-mcp-tools">
+            <h4>{tr("Tools", "Ferramentas")} <small>{liveMcp.tools.length}</small></h4>
+            <ul>
+              {#each liveMcp.tools as tool (tool.name)}
+                <li><code>{tool.name}</code>{#if tool.description}<span>{tool.description}</span>{/if}</li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
       {/if}
       {#if item.path}
         <code class="detail-path" title={item.path}><bdi>{item.path}</bdi></code>
@@ -548,6 +826,17 @@
         </footer>
       </div>
     </div>
+  {/if}
+  {#if agent && agentMcpCaps?.supportsAdd}
+    <McpAddDialog
+      open={mcpAddOpen}
+      agent={agent.agent}
+      agentLabel={agent.label}
+      cwd={project ?? null}
+      {language}
+      onClose={() => (mcpAddOpen = false)}
+      onAdded={() => void load(true)}
+    />
   {/if}
 </section>
 
@@ -600,6 +889,8 @@
   .kind-filter button:hover { color: var(--workspace-strong); background: var(--workspace-subtle); }
   .kind-filter button.on { border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .kind-filter small { color: var(--workspace-faint); font-size: 10px; font-variant-numeric: tabular-nums; }
+  .kind-filter button.add-mcp-btn { margin-left: auto; border-color: color-mix(in srgb, var(--workspace-accent) 42%, var(--workspace-line)); color: var(--workspace-accent); background: var(--workspace-accent-soft); font-weight: 700; }
+  .kind-filter button.add-mcp-btn:hover { background: color-mix(in srgb, var(--workspace-accent) 20%, transparent); }
   .kind-section { margin-bottom: 20px; }
   .kind-section h3 { margin: 0 0 9px; display: flex; align-items: center; gap: 7px; color: var(--workspace-muted); font: 700 11px/1 var(--lume-font-ui, Inter, sans-serif); letter-spacing: .02em; }
   .kind-section h3 small { color: var(--workspace-faint); font-weight: 650; }
@@ -622,6 +913,12 @@
   .card-meta > span:not(.chip):not(.installed-mark) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .chip { flex: 0 0 auto; padding: 3px 6px; border-radius: 5px; color: var(--workspace-muted); background: var(--workspace-subtle); font: 650 10px/1 var(--lume-font-ui, Inter, sans-serif); }
   .chip.muted { color: var(--workspace-faint); }
+  .chip.warn { color: #b57e1a; background: color-mix(in srgb, #d0a142 18%, transparent); }
+  .chip.ok { color: #358a5b; background: color-mix(in srgb, #3f9b69 16%, transparent); }
+  .chip.error { color: #b4574f; background: color-mix(in srgb, #c0554f 15%, transparent); }
+  :global(.workspace.dark) .chip.warn { color: #e8be63; }
+  :global(.workspace.dark) .chip.ok { color: #7ad0a0; }
+  .mcp-card-status { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; color: var(--workspace-accent); }
   .install, .installed-mark { margin-left: auto; flex: 0 0 auto; }
   .installs { display: inline-flex; align-items: center; gap: 4px; }
   .repo-stars { min-width: 0; padding: 2px 0; display: inline-flex; align-items: center; gap: 4px; border: 0; border-radius: 4px; color: var(--workspace-muted); background: transparent; font: inherit; line-height: 1.3; white-space: nowrap; cursor: pointer; }
@@ -664,9 +961,31 @@
   .detail-path { padding: 6px 8px; overflow: hidden; border-radius: 7px; color: var(--workspace-muted); background: var(--workspace-subtle); font: 10.5px/1.4 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); text-overflow: ellipsis; white-space: nowrap; }
   .detail-actions { display: flex; flex-wrap: wrap; gap: 6px; }
   .detail-actions button { height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-strong); background: var(--workspace-raised); font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: var(--lume-tactile); }
+  .detail-actions button.primary { border-color: transparent; color: #fff; background: var(--workspace-accent); }
+  .detail-actions button.primary:hover:not(:disabled) { color: #fff; filter: brightness(1.06); }
   .detail-actions button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--workspace-accent) 40%, var(--workspace-line)); color: var(--workspace-accent); }
   .detail-actions button.danger:hover:not(:disabled) { border-color: color-mix(in srgb, #b4574f 45%, var(--workspace-line)); color: #b4574f; }
   .detail-actions button:disabled { opacity: .5; cursor: default; }
+  .mcp-status-tag { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; color: var(--workspace-muted); background: var(--workspace-subtle); }
+  .mcp-status-tag.status-connected { color: #358a5b; background: color-mix(in srgb, #3f9b69 16%, transparent); }
+  .mcp-status-tag.status-needs_auth { color: #b57e1a; background: color-mix(in srgb, #d0a142 18%, transparent); }
+  .mcp-status-tag.status-failed { color: #b4574f; background: color-mix(in srgb, #c0554f 15%, transparent); }
+  :global(.workspace.dark) .mcp-status-tag.status-connected { color: #7ad0a0; }
+  :global(.workspace.dark) .mcp-status-tag.status-needs_auth { color: #e8be63; }
+  .detail-mcp-banner { padding: 10px 12px; display: grid; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 10px; background: var(--workspace-subtle); }
+  .detail-mcp-banner.status-succeeded { border-color: color-mix(in srgb, #3f9b69 35%, transparent); color: #358a5b; background: color-mix(in srgb, #3f9b69 10%, transparent); }
+  .detail-mcp-banner.status-failed { border-color: color-mix(in srgb, #c0554f 35%, transparent); color: #b4574f; background: color-mix(in srgb, #c0554f 10%, transparent); }
+  .detail-mcp-banner-head { display: flex; align-items: center; gap: 7px; font: 700 11.5px/1.3 var(--lume-font-ui, Inter, sans-serif); color: var(--workspace-strong); }
+  .detail-mcp-banner.status-succeeded .detail-mcp-banner-head, .detail-mcp-banner.status-failed .detail-mcp-banner-head { color: inherit; }
+  .detail-mcp-banner p { margin: 0; color: var(--workspace-muted); font: 500 11px/1.45 var(--lume-font-ui, Inter, sans-serif); overflow-wrap: anywhere; }
+  .detail-mcp-banner-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .detail-mcp-banner-actions button { height: 24px; padding: 0 8px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 6px; color: var(--workspace-strong); background: var(--workspace-raised); font: 650 10.5px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
+  .detail-mcp-tools { display: grid; gap: 7px; padding-top: 4px; border-top: 1px solid var(--workspace-line); }
+  .detail-mcp-tools h4 { margin: 0; display: flex; align-items: center; gap: 6px; color: var(--workspace-muted); font: 700 11px/1 var(--lume-font-ui, Inter, sans-serif); }
+  .detail-mcp-tools ul { margin: 0; padding: 0; display: grid; gap: 6px; list-style: none; }
+  .detail-mcp-tools li { display: grid; gap: 2px; }
+  .detail-mcp-tools code { color: var(--workspace-accent); font: 700 10.5px/1.3 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); overflow-wrap: anywhere; }
+  .detail-mcp-tools span { color: var(--workspace-muted); font: 500 10.5px/1.4 var(--lume-font-ui, Inter, sans-serif); }
   .detail-preview { min-height: 80px; padding: 12px 14px; border: 1px solid var(--workspace-line); border-radius: 11px; background: var(--workspace-raised); }
   .detail-preview pre { margin: 0; overflow-x: auto; color: var(--workspace-text); font: 10.5px/1.55 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
   .markdown { color: var(--workspace-text); font: 500 12px/1.6 var(--lume-font-ui, Inter, sans-serif); overflow-wrap: anywhere; }

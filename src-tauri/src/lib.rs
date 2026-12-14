@@ -1757,6 +1757,92 @@ async fn list_session_mcp_servers(
 }
 
 #[tauri::command]
+async fn list_agent_mcp_servers(
+    agent: String,
+    cwd: Option<String>,
+    probe: bool,
+) -> Result<Vec<agent_mcp::McpServer>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_mcp::servers_for_agent_id(&agent, cwd.as_deref(), probe)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn start_mcp_login(
+    app: AppHandle,
+    agent: String,
+    server_name: String,
+    cwd: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_mcp::start_mcp_login(app, agent, server_name, cwd)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn cancel_mcp_login(login_id: String) -> bool {
+    agent_mcp::cancel_mcp_login(&login_id)
+}
+
+#[tauri::command]
+async fn logout_mcp_server(
+    app: AppHandle,
+    agent: String,
+    server_name: String,
+    cwd: Option<String>,
+) -> Result<agent_mcp::McpActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_mcp::logout_mcp_server(&app, &agent, &server_name, cwd.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn add_mcp_server(
+    app: AppHandle,
+    request: agent_mcp::McpAddRequest,
+) -> Result<agent_mcp::McpActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || agent_mcp::add_mcp_server(&app, &request))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn remove_mcp_server(
+    app: AppHandle,
+    agent: String,
+    server_name: String,
+    scope: Option<String>,
+    cwd: Option<String>,
+) -> Result<agent_mcp::McpActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_mcp::remove_mcp_server(&app, &agent, &server_name, scope.as_deref(), cwd.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn toggle_mcp_server(
+    app: AppHandle,
+    agent: String,
+    server_name: String,
+    enabled: bool,
+    cwd: Option<String>,
+) -> Result<agent_mcp::McpActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_mcp::toggle_mcp_server(&app, &agent, &server_name, enabled, cwd.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn list_session_slash_commands(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1813,60 +1899,11 @@ async fn compact_session(
     browser: State<'_, browser_server::BrowserControl>,
     session_id: String,
 ) -> Result<(), String> {
-    let session = state.connected_session(&session_id)?;
-    if session.control_origin != domain::SessionControlOrigin::Lume
-        || matches!(
-            session.status,
-            domain::SessionStatus::Running | domain::SessionStatus::PermissionRequired
-        )
-        || session.activities.iter().any(|activity| {
-            matches!(
-                activity.kind.as_str(),
-                "queued_prompt" | "codex_queued_prompt"
-            ) && activity.status == "waiting"
-        })
-    {
-        return Err("This session is not ready to compact".into());
-    }
-    if session.agent == domain::AgentKind::Omp && session.status == domain::SessionStatus::Completed
-    {
-        app.state::<omp_rpc::OmpRpc>()
-            .command(&session_id, "compact", serde_json::json!({}))?;
-        protocol::emit_sessions_changed(&app);
-        return Ok(());
-    }
-    if session.agent == domain::AgentKind::Antigravity
-        && session.source == domain::SessionSource::Desktop
-    {
-        let state = state.inner().clone();
-        let bridge = bridge.inner().clone();
-        let browser = browser.inner().clone();
-        return tauri::async_runtime::spawn_blocking(move || {
-            control::submit_prompt(
-                &app,
-                &state,
-                &bridge,
-                &browser,
-                &session_id,
-                "/compact",
-                Vec::new(),
-                domain::PromptDelivery::NewTurn,
-                false,
-            )
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    }
-    if session.agent != domain::AgentKind::Codex || session.source == domain::SessionSource::Web {
-        return Err("This session is not ready to compact".into());
-    }
-    let thread_id = session
-        .native_session_id
-        .ok_or("Codex session has no thread ID")?;
-    let bridge = bridge.inner().clone();
     let state = state.inner().clone();
+    let bridge = bridge.inner().clone();
+    let browser = browser.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        bridge.compact_thread(&thread_id, session.permission_profile, &state, &app)
+        control::compact_session(&app, &state, &bridge, &browser, &session_id)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -3030,6 +3067,12 @@ fn is_valid_composer_trigger(value: &str) -> bool {
     }
 }
 
+pub(crate) fn normalize_context_compaction(settings: &mut domain::ContextCompactionSettings) {
+    settings.warning_tokens = settings.warning_tokens.clamp(20_000, 1_000_000);
+    settings.auto_compact_tokens = settings.auto_compact_tokens.clamp(20_000, 1_000_000);
+    settings.codex_auto_compact_percent = settings.codex_auto_compact_percent.clamp(50, 95);
+}
+
 pub(crate) fn validate_composer_triggers(triggers: &domain::ComposerTriggers) -> Result<(), String> {
     let values = [
         triggers.chats.as_str(),
@@ -3261,6 +3304,7 @@ fn set_preferences_sync(
         .clamp(35, 100);
     preferences.workspace_dark_background_opacity =
         preferences.workspace_dark_background_opacity.clamp(35, 100);
+    normalize_context_compaction(&mut preferences.context_compaction);
     validate_composer_triggers(&preferences.composer_triggers)?;
     validate_workflow_groups(&preferences)?;
     let previous = state.preferences()?;
@@ -4861,6 +4905,13 @@ pub fn run() {
             set_session_collaboration_mode,
             list_session_slash_commands,
             list_session_mcp_servers,
+            list_agent_mcp_servers,
+            start_mcp_login,
+            cancel_mcp_login,
+            logout_mcp_server,
+            add_mcp_server,
+            remove_mcp_server,
+            toggle_mcp_server,
             get_session_model_settings,
             set_session_model_settings,
             compact_session,
@@ -5086,6 +5137,33 @@ mod tests {
         preferences.open_shortcut = preferences.global_shortcut.clone();
 
         assert!(parsed_shortcut_bindings(&preferences).is_err());
+    }
+
+    #[test]
+    fn context_compaction_thresholds_are_clamped_to_safe_bounds() {
+        let mut low = domain::ContextCompactionSettings {
+            warning_tokens: 0,
+            auto_compact_enabled: true,
+            auto_compact_tokens: 5_000,
+            codex_auto_compact_enabled: true,
+            codex_auto_compact_percent: 10,
+        };
+        normalize_context_compaction(&mut low);
+        assert_eq!(low.warning_tokens, 20_000);
+        assert_eq!(low.auto_compact_tokens, 20_000);
+        assert_eq!(low.codex_auto_compact_percent, 50);
+
+        let mut high = domain::ContextCompactionSettings {
+            warning_tokens: 5_000_000,
+            auto_compact_enabled: false,
+            auto_compact_tokens: 2_500_000,
+            codex_auto_compact_enabled: false,
+            codex_auto_compact_percent: 100,
+        };
+        normalize_context_compaction(&mut high);
+        assert_eq!(high.warning_tokens, 1_000_000);
+        assert_eq!(high.auto_compact_tokens, 1_000_000);
+        assert_eq!(high.codex_auto_compact_percent, 95);
     }
 
     #[test]

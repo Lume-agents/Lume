@@ -22,6 +22,7 @@ export function sampleContextPercent(agent: AgentSession["agent"], sample: Promp
  */
 export function sessionContextUsage(
   session: Pick<AgentSession, "agent" | "promptTokenUsage"> & { activities?: Pick<SessionActivity, "kind" | "createdAt">[] } | null | undefined,
+  warningTokens?: number,
 ) {
   if (!session || !["claude_code", "codex", "antigravity"].includes(session.agent)) return null;
   const usage = session.promptTokenUsage?.findLast((sample) =>
@@ -35,5 +36,6 @@ export function sessionContextUsage(
   const window = contextWindowFor(session.agent, usage) ?? 0;
   if (!Number.isFinite(window) || window <= 0 || !Number.isFinite(tokens) || tokens < 0) return null;
   const percent = Math.min(100, Math.round(tokens / window * 100));
-  return { tokens, window, percent, level: percent >= 92 ? "danger" : percent >= 75 ? "warn" : "ok" };
+  const warnByTokens = warningTokens != null && Number.isFinite(warningTokens) && warningTokens > 0 && tokens >= warningTokens;
+  return { tokens, window, percent, level: percent >= 92 ? "danger" : percent >= 75 || warnByTokens ? "warn" : "ok" };
 }

@@ -2856,6 +2856,165 @@ pub fn execute_hub_command(
                 "darkMode": preferences.dark_mode,
             }))
         }),
+        protocol::HubCommand::GetDesktopComposerSettings {} => state.preferences().map(|preferences| {
+            Some(serde_json::json!({
+                "composerTriggers": preferences.composer_triggers,
+                "contextCompaction": preferences.context_compaction,
+            }))
+        }),
+        protocol::HubCommand::UpdateContextCompaction { mut settings } => {
+            crate::normalize_context_compaction(&mut settings);
+            state.preferences().and_then(|mut preferences| {
+                preferences.context_compaction = settings.clone();
+                state.save_preferences(&preferences)?;
+                let _ = app.emit("lume://preferences-changed", &preferences);
+                serde_json::to_value(&settings)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            })
+        }
+        protocol::HubCommand::CompactSession { session_id } => {
+            compact_session(app, state, bridge, browser, &session_id).map(|_| None)
+        }
+        protocol::HubCommand::ListMcpServers { session_id, probe } => {
+            session_mcp_context(state, &session_id).and_then(|(agent, cwd)| {
+                crate::agent_mcp::servers_for_agent_id(&agent, cwd.as_deref(), probe)
+                    .and_then(|servers| {
+                        serde_json::to_value(servers)
+                            .map(Some)
+                            .map_err(|error| error.to_string())
+                    })
+            })
+        }
+        protocol::HubCommand::StartMcpLogin {
+            session_id,
+            server_name,
+        } => session_mcp_context(state, &session_id).and_then(|(agent, cwd)| {
+            crate::agent_mcp::start_mcp_login(app.clone(), agent, server_name, cwd)
+                .map(|login_id| Some(serde_json::json!({ "loginId": login_id })))
+        }),
+        protocol::HubCommand::CancelMcpLogin { login_id } => {
+            let cancelled = crate::agent_mcp::cancel_mcp_login(&login_id);
+            Ok(Some(serde_json::json!({ "cancelled": cancelled })))
+        }
+        protocol::HubCommand::LogoutMcpServer {
+            session_id,
+            server_name,
+        } => session_mcp_context(state, &session_id).and_then(|(agent, cwd)| {
+            crate::agent_mcp::logout_mcp_server(app, &agent, &server_name, cwd.as_deref())
+                .and_then(|res| {
+                    serde_json::to_value(res)
+                        .map(Some)
+                        .map_err(|error| error.to_string())
+                })
+        }),
+        protocol::HubCommand::ToggleMcpServer {
+            session_id,
+            server_name,
+            enabled,
+        } => session_mcp_context(state, &session_id).and_then(|(agent, cwd)| {
+            crate::agent_mcp::toggle_mcp_server(app, &agent, &server_name, enabled, cwd.as_deref())
+                .and_then(|res| {
+                    serde_json::to_value(res)
+                        .map(Some)
+                        .map_err(|error| error.to_string())
+                })
+        }),
+        protocol::HubCommand::RemoveMcpServer {
+            session_id,
+            server_name,
+            scope,
+        } => session_mcp_context(state, &session_id).and_then(|(agent, cwd)| {
+            crate::agent_mcp::remove_mcp_server(
+                app,
+                &agent,
+                &server_name,
+                scope.as_deref(),
+                cwd.as_deref(),
+            )
+            .and_then(|res| {
+                serde_json::to_value(res)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            })
+        }),
+        protocol::HubCommand::AddMcpServer {
+            session_id,
+            name,
+            transport,
+            url,
+            command,
+            args,
+            scope,
+            headers,
+            env,
+        } => session_mcp_context(state, &session_id).and_then(|(agent, cwd)| {
+            let add_request = crate::agent_mcp::McpAddRequest {
+                agent,
+                name,
+                transport,
+                url,
+                command,
+                args,
+                scope,
+                headers,
+                env,
+                cwd,
+            };
+            crate::agent_mcp::add_mcp_server(app, &add_request).and_then(|res| {
+                serde_json::to_value(res)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            })
+        }),
+        protocol::HubCommand::PrepareChatMentions {
+            source_session_id,
+            mentions,
+            budget,
+        } => app
+            .state::<crate::chat_mentions::ChatHandoffRuntime>()
+            .prepare_mentions(state, &source_session_id, &mentions, budget.min(16 * 1024))
+            .and_then(|prepared| {
+                serde_json::to_value(prepared)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            }),
+        protocol::HubCommand::SendChatHandoff {
+            source_session_id,
+            target_session_id,
+            instruction,
+            include_context,
+        } => app
+            .state::<crate::chat_mentions::ChatHandoffRuntime>()
+            .send_direct(
+                app,
+                state,
+                bridge,
+                browser,
+                &source_session_id,
+                &target_session_id,
+                &instruction,
+                include_context,
+            )
+            .and_then(|record| {
+                serde_json::to_value(record)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            }),
+        protocol::HubCommand::ListNotes { session_id, query } => {
+            list_notes_for_session(state, session_id.as_deref(), &query).and_then(|notes| {
+                serde_json::to_value(notes)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            })
+        }
+        protocol::HubCommand::PrepareAttachedNotes { note_ids, budget } => state
+            .attached_notes_transport(&note_ids, budget.min(16 * 1024))
+            .and_then(|prepared| {
+                serde_json::to_value(prepared)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            }),
         protocol::HubCommand::ReportMobileVersion { version } => {
             if protocol::is_version_newer(&version, env!("CARGO_PKG_VERSION")) {
                 crate::reveal_main_window(app);
@@ -2880,6 +3039,111 @@ pub fn execute_hub_command(
     };
     let _ = state.cache_hub_command_response(response.clone());
     response
+}
+
+fn mcp_agent_id(agent: &AgentKind) -> Option<&'static str> {
+    match agent {
+        AgentKind::ClaudeCode => Some("claude"),
+        AgentKind::Codex => Some("codex"),
+        AgentKind::Antigravity => Some("antigravity"),
+        AgentKind::OpenCode => Some("opencode"),
+        AgentKind::Gemini => Some("gemini"),
+        _ => None,
+    }
+}
+
+fn session_mcp_context(state: &AppState, session_id: &str) -> Result<(String, Option<String>), String> {
+    let session = state.connected_session(session_id)?;
+    if session.source == SessionSource::Web {
+        return Err("Esta sessão web não possui servidores MCP gerenciáveis".into());
+    }
+    let agent = mcp_agent_id(&session.agent)
+        .ok_or_else(|| "Este agente não possui servidores MCP compatíveis".to_string())?;
+    Ok((agent.to_string(), session.working_directory))
+}
+
+fn list_notes_for_session(
+    state: &AppState,
+    session_id: Option<&str>,
+    query: &str,
+) -> Result<Vec<crate::domain::SessionNote>, String> {
+    let trimmed = query.trim();
+    let needle = (!trimmed.is_empty()).then_some(trimmed);
+    let project = session_id
+        .filter(|id| !id.trim().is_empty())
+        .and_then(|id| state.connected_session(id).ok())
+        .and_then(|session| session.working_directory);
+    let mut combined = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(project_dir) = project.as_deref() {
+        for note in state.list_notes(Some(project_dir), needle, None)? {
+            if seen.insert(note.id.clone()) {
+                combined.push(note);
+            }
+        }
+    }
+    for note in state.list_notes(None, needle, None)? {
+        if seen.insert(note.id.clone()) {
+            combined.push(note);
+        }
+        if combined.len() >= 40 {
+            break;
+        }
+    }
+    combined.truncate(40);
+    Ok(combined)
+}
+
+pub fn compact_session(
+    app: &AppHandle,
+    state: &AppState,
+    bridge: &CodexBridge,
+    browser: &BrowserControl,
+    session_id: &str,
+) -> Result<(), String> {
+    let session = state.connected_session(session_id)?;
+    if session.control_origin != SessionControlOrigin::Lume
+        || matches!(
+            session.status,
+            SessionStatus::Running | SessionStatus::PermissionRequired
+        )
+        || session.activities.iter().any(|activity| {
+            matches!(
+                activity.kind.as_str(),
+                "queued_prompt" | "codex_queued_prompt"
+            ) && activity.status == "waiting"
+        })
+    {
+        return Err("This session is not ready to compact".into());
+    }
+    if session.agent == AgentKind::Omp && session.status == SessionStatus::Completed {
+        app.state::<crate::omp_rpc::OmpRpc>()
+            .command(session_id, "compact", serde_json::json!({}))?;
+        protocol::emit_sessions_changed(app);
+        return Ok(());
+    }
+    if (session.agent == AgentKind::Antigravity && session.source == SessionSource::Desktop)
+        || (session.agent == AgentKind::ClaudeCode && session.source != SessionSource::Web)
+    {
+        return submit_prompt(
+            app,
+            state,
+            bridge,
+            browser,
+            session_id,
+            "/compact",
+            Vec::new(),
+            PromptDelivery::NewTurn,
+            false,
+        );
+    }
+    if session.agent != AgentKind::Codex || session.source == SessionSource::Web {
+        return Err("This session is not ready to compact".into());
+    }
+    let thread_id = session
+        .native_session_id
+        .ok_or("Codex session has no thread ID")?;
+    bridge.compact_thread(&thread_id, session.permission_profile, state, app)
 }
 
 #[cfg(test)]

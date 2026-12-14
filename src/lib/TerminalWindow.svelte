@@ -27,6 +27,10 @@
   import LumeLogo from "$lib/LumeLogo.svelte";
   import LumeMascot from "$lib/LumeMascot.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
+  import McpAddDialog from "$lib/McpAddDialog.svelte";
+  import McpPanelList from "$lib/McpPanelList.svelte";
+  import { subscribeMcpChanged } from "$lib/mcpActions.svelte";
+  import { mcpAgentCapabilities } from "$lib/mcpHelpers";
   import UsageBanner from "$lib/UsageBanner.svelte";
   import FileTypeIcon from "$lib/FileTypeIcon.svelte";
   import WorkflowRoleIcon from "$lib/WorkflowRoleIcon.svelte";
@@ -77,7 +81,7 @@
   import { requiresCodexCliTakeover, sessionCapabilities } from "$lib/sessionCapabilities";
   import { resolveTerminalSession } from "$lib/sessionIdentity";
   import { interruptNoticeText } from "$lib/interruptNotice";
-  import { parsePromptIntent, promptIntentHint, promptIntentLabel, promptIntents, promptWithIntent, type PromptIntent } from "$lib/promptIntent";
+  import { parsePromptIntent, promptWithIntent, type PromptIntent } from "$lib/promptIntent";
   import { agentSlashCommands, filterSlashCommands, findSlashCommand, loadAgentSlashCommands, slashCommandQuery, slashCommandText, type AgentSlashCommand, type SlashCommand } from "$lib/slashCommands";
   import {
     orderTerminalsByPosition,
@@ -151,6 +155,7 @@
   } from "$lib/lume";
   import { applyMention, mentionAtCaret, parentMention, type MentionQuery } from "$lib/promptMentions";
   import { defaultComposerTriggers, normalizeComposerTriggers } from "$lib/composerTriggers";
+  import { clampCodexCompactPercent, defaultContextCompactionSettings, mirrorLegacyContextCompaction, normalizeContextCompaction } from "$lib/contextCompaction";
   import { caretOnEdgeLine, emptyPromptHistory, historyEntries, stepPromptHistory } from "$lib/promptHistory";
   import { linkAtIndex, splitLinks } from "$lib/links";
 
@@ -292,6 +297,7 @@
   let language = $state<Language>("en");
   let darkMode = $state<boolean | undefined>(undefined);
   let composerTriggers = $state<ComposerTriggers>({ ...defaultComposerTriggers });
+  let contextCompaction = $state<Preferences["contextCompaction"]>({ ...defaultContextCompactionSettings });
   let availableSessions = $state<HubSession[]>([]);
   let workflowGroups = $state<WorkflowGroupDefinition[]>([]);
   let workflowTerminals = $state<TerminalWindowState[]>([]);
@@ -1037,12 +1043,11 @@
 
   // /mcp and the "+" menu: the agent's MCP servers and what they offer.
   let mcpOpen = $state(false);
+  let mcpAddOpen = $state(false);
   let mcpServers = $state<McpServer[]>([]);
   let mcpLoading = $state(false);
-  let mcpExpanded = $state<string[]>([]);
   let mcpRequest = 0;
-  const mcpStatusOrder = ["connected", "needs_auth", "failed", "unknown", "disabled"];
-  const sortedMcpServers = $derived([...mcpServers].sort((a, b) => mcpStatusOrder.indexOf(a.status) - mcpStatusOrder.indexOf(b.status)));
+  const mcpCaps = $derived(mcpAgentCapabilities(session?.agent));
   const supportsMcp = $derived(Boolean(session && ["codex", "claude_code", "opencode", "antigravity"].includes(session.agent) && session.source !== "web"));
   async function loadMcpPanel() {
     if (!session) return;
@@ -1063,17 +1068,16 @@
   }
   function openMcpPanel() {
     mcpOpen = true;
-    mcpExpanded = [];
     void loadMcpPanel();
   }
-  function toggleMcpServer(key: string) {
-    mcpExpanded = mcpExpanded.includes(key) ? mcpExpanded.filter((item) => item !== key) : [...mcpExpanded, key];
-  }
-  function mcpStatusLabel(status: string) {
-    return ({ connected: tr("Connected", "Conectado"), needs_auth: tr("Needs sign-in", "Precisa de login"), failed: tr("Failed", "Falhou"), disabled: tr("Disabled", "Desativado") } as Record<string, string>)[status] ?? tr("Not checked", "Não verificado");
-  }
+  $effect(() => {
+    if (!mcpOpen) return;
+    return subscribeMcpChanged(() => {
+      void loadMcpPanel();
+    });
+  });
 
-  const contextUsage = $derived(sessionContextUsage(session));
+  const contextUsage = $derived(sessionContextUsage(session, contextCompaction.warningTokens));
   const contextTokens = $derived(contextUsage?.tokens ?? 0);
   const contextWindow = $derived(contextUsage?.window ?? 0);
   const contextPercent = $derived(contextUsage?.percent ?? 0);
@@ -1085,22 +1089,31 @@
     ? tr(`Context: ${compactTokens(contextTokens)} of ${compactTokens(contextWindow)} (${contextPercent}%)`, `Contexto: ${compactTokens(contextTokens)} de ${compactTokens(contextWindow)} (${contextPercent}%)`)
     : "");
   let compacting = $state(false);
-  let codexAutoCompact = $state(typeof localStorage !== "undefined" && localStorage.getItem("lume-codex-auto-compact") === "1");
-  let codexCompactThreshold = $state(typeof localStorage !== "undefined" ? Math.min(95, Math.max(50, Number(localStorage.getItem("lume-codex-compact-threshold")) || 85)) : 85);
+  const codexAutoCompact = $derived(contextCompaction.codexAutoCompactEnabled);
+  const codexCompactThreshold = $derived(contextCompaction.codexAutoCompactPercent);
   const autoCompactAttempts = new Map<string, number>();
+  async function updateContextCompaction(next: Preferences["contextCompaction"]) {
+    const normalized = normalizeContextCompaction(next);
+    contextCompaction = normalized;
+    mirrorLegacyContextCompaction(normalized, typeof localStorage !== "undefined" ? localStorage : null);
+    try {
+      const preferences = await loadPreferences();
+      preferences.contextCompaction = normalized;
+      await savePreferences(preferences);
+      await emit("lume://preferences-changed", preferences);
+    } catch {
+      /* keep local update */
+    }
+  }
   function toggleCodexAutoCompact() {
-    codexAutoCompact = !codexAutoCompact;
-    try { localStorage.setItem("lume-codex-auto-compact", codexAutoCompact ? "1" : "0"); window.dispatchEvent(new Event("lume-codex-compact-settings")); } catch { /* keep the current choice */ }
+    void updateContextCompaction({ ...contextCompaction, codexAutoCompactEnabled: !contextCompaction.codexAutoCompactEnabled });
   }
   function setCodexCompactThreshold(event: Event) {
-    codexCompactThreshold = Math.min(95, Math.max(50, Number((event.currentTarget as HTMLInputElement).value) || 85));
-    try { localStorage.setItem("lume-codex-compact-threshold", String(codexCompactThreshold)); window.dispatchEvent(new Event("lume-codex-compact-settings")); } catch { /* keep the current choice */ }
+    void updateContextCompaction({
+      ...contextCompaction,
+      codexAutoCompactPercent: clampCodexCompactPercent((event.currentTarget as HTMLInputElement).value, contextCompaction.codexAutoCompactPercent),
+    });
   }
-  $effect(() => {
-    const sync = () => { codexAutoCompact = localStorage.getItem("lume-codex-auto-compact") === "1"; codexCompactThreshold = Math.min(95, Math.max(50, Number(localStorage.getItem("lume-codex-compact-threshold")) || 85)); };
-    window.addEventListener("storage", sync); window.addEventListener("lume-codex-compact-settings", sync);
-    return () => { window.removeEventListener("storage", sync); window.removeEventListener("lume-codex-compact-settings", sync); };
-  });
   const canCompact = $derived(Boolean(
     session?.controlOrigin === "lume"
     && !compacting && queuedPrompts.length === 0
@@ -1597,6 +1610,7 @@
       void applyInterfaceScale(nextPreferences.interfaceScale);
       workflowGroups = nextPreferences.workflowGroups;
       composerTriggers = normalizeComposerTriggers(nextPreferences.composerTriggers);
+      contextCompaction = normalizeContextCompaction(nextPreferences.contextCompaction);
       void loadHubSnapshot().then((snapshot) => { availableSessions = snapshot.sessions; }).catch(() => undefined);
       workflowTerminals = nextWorkflowTerminals;
       displayBackend = nextDisplayBackend;
@@ -1698,6 +1712,7 @@
         void applyInterfaceScale(payload.interfaceScale);
         workflowGroups = payload.workflowGroups;
         composerTriggers = normalizeComposerTriggers(payload.composerTriggers);
+        contextCompaction = normalizeContextCompaction(payload.contextCompaction);
       });
       stopDockPreview = await listen<DockPreviewEvent>("lume://terminal-dock-preview", ({ payload }) => {
         const relevant = payload.preview &&
@@ -3689,7 +3704,7 @@
       >
         {#if activeTab === "chat"}
           <div class="terminal-pane workspace-tokens" class:dark={effectiveDark}>
-            <WorkspaceSessionPane {session} {language} header={false} focused visible {availableSessions} {composerTriggers} onOpenReview={() => void selectTab("changes")} />
+            <WorkspaceSessionPane {session} {language} header={false} focused visible {availableSessions} {composerTriggers} {contextCompaction} onUpdateContextCompaction={updateContextCompaction} onOpenReview={() => void selectTab("changes")} />
           </div>
         {:else if activeTab === "changes"}
           <section class="changes-panel">
@@ -4076,6 +4091,12 @@
               <strong>MCP</strong>
               <small>{mcpLoading ? tr("Checking connections…", "Verificando conexões…") : tr(`${mcpServers.length} server${mcpServers.length === 1 ? "" : "s"}`, `${mcpServers.length} servidor${mcpServers.length === 1 ? "" : "es"}`)}</small>
               <span class="mcp-actions">
+                {#if mcpCaps?.supportsAdd}
+                  <button class="mcp-add-btn" type="button" title={tr("Connect new MCP server", "Conectar novo servidor MCP")} aria-label={tr("Connect new MCP server", "Conectar novo servidor MCP")} onclick={() => (mcpAddOpen = true)}>
+                    <LumeIcon name="plus" size={12} />
+                    <span>{tr("Add", "Adicionar")}</span>
+                  </button>
+                {/if}
                 <button type="button" disabled={mcpLoading} title={tr("Check again", "Verificar de novo")} aria-label={tr("Check again", "Verificar de novo")} onclick={() => void loadMcpPanel()}><LumeIcon name="refresh" size={13} /></button>
                 <button type="button" title={tr("Close", "Fechar")} aria-label={tr("Close", "Fechar")} onclick={() => (mcpOpen = false)}><LumeIcon name="close" size={13} /></button>
               </span>
@@ -4083,26 +4104,17 @@
             {#if !mcpServers.length && !mcpLoading}
               <p class="slash-command-loading">{tr("No MCP servers are configured for this agent.", "Nenhum servidor MCP está configurado para este agente.")}</p>
             {/if}
-            {#each sortedMcpServers as item (`${item.scope}:${item.name}`)}
-              {@const key = `${item.scope}:${item.name}`}
-              <div class:open={mcpExpanded.includes(key)} class="mcp-item">
-                <button class="mcp-row" type="button" aria-expanded={mcpExpanded.includes(key)} onclick={() => toggleMcpServer(key)}>
-                  <i class="mcp-dot status-{item.status}" class:checking={mcpLoading && item.status === "unknown"} title={mcpStatusLabel(item.status)}></i>
-                  <span class="mcp-main"><strong>{item.name}</strong><small title={item.target}>{item.target || item.transport}</small></span>
-                  <span class="mcp-side"><b>{item.tools.length ? tr(`${item.tools.length} tools`, `${item.tools.length} ferramentas`) : mcpStatusLabel(item.status)}</b><em>{item.transport === "stdio" ? "stdio" : "HTTP"} · {item.scope}</em></span>
-                  <LumeIcon name="chevron-down" size={12} />
-                </button>
-                {#if mcpExpanded.includes(key)}
-                  <ul class="mcp-tools">
-                    {#each item.tools as tool (tool.name)}
-                      <li><code>{tool.name}</code>{#if tool.description}<span>{tool.description}</span>{/if}</li>
-                    {:else}
-                      <li class="mcp-no-tools">{item.status === "connected" ? tr("This server did not list its tools.", "Este servidor não listou suas ferramentas.") : item.status === "needs_auth" ? tr("Sign in to this server in the agent's CLI to use it.", "Entre neste servidor pela CLI do agente para usá-lo.") : tr("Tools appear once the server is connected.", "As ferramentas aparecem quando o servidor estiver conectado.")}</li>
-                    {/each}
-                  </ul>
-                {/if}
-              </div>
-            {/each}
+            {#if session}
+              <McpPanelList
+                servers={mcpServers}
+                agent={session.agent}
+                cwd={session.workingDirectory}
+                loading={mcpLoading}
+                {language}
+                onRefresh={() => void loadMcpPanel()}
+                onError={(msg) => (message = msg)}
+              />
+            {/if}
           </section>
         {:else if activeMention && mentionResults.length}
           <div bind:this={mentionMenu} class="slash-command-menu mention-menu" aria-label={tr("Files and folders", "Arquivos e pastas")} in:fly={{ y: reducedMotion ? 0 : 6, duration: reducedMotion ? 70 : 160, easing: cubicOut }} out:fly={{ y: reducedMotion ? 0 : 6, duration: reducedMotion ? 60 : 110, easing: cubicOut }}>
@@ -4214,13 +4226,6 @@
                       <span><strong>{tr("Attach file", "Anexar arquivo")}</strong><small>{promptAttachments.length}/4</small></span>
                     </button>
                   {/if}
-                  {#each promptIntents as option (option)}
-                    <button type="button" role="menuitemcheckbox" aria-checked={promptIntent === option} class:active={promptIntent === option} disabled={!canCompose || sending}
-                      onclick={() => (promptIntent = promptIntent === option ? null : option)}>
-                      <span class="tool-icon"><LumeIcon name={option === "todo" ? "task-list" : option === "goal" ? "goal" : "mode-plan"} size={15} /></span>
-                      <span><strong>{promptIntentLabel(option, language === "pt-BR")}</strong><small>{promptIntent === option ? tr("On for the next prompt", "Ligado no próximo prompt") : promptIntentHint(option, language === "pt-BR")}</small></span>
-                    </button>
-                  {/each}
                   {#if session.agent === "claude_code" || session.agent === "omp" || session.agent === "codex"}
                     <button disabled={!canCompact} type="button" role="menuitem" onclick={() => void compactContext()}>
                       <span class="tool-icon"><LumeIcon name="compact" size={15} /></span>
@@ -4366,6 +4371,17 @@
       message={connectionRequired ?? (session.agent === "omp" && /no models available/i.test(session.statusLabel) ? tr("No models are available. Configure omp, then retry this session.", "Nenhum modelo está disponível. Configure o omp e tente esta sessão novamente.") : agentConnectionMessage(session.statusLabel) ?? "")} {language}
       onSetup={session.agent === "omp" && /no models available/i.test(session.statusLabel) ? () => void setupOmp() : undefined}
       onClose={() => { dismissedConnectionError = session?.statusLabel ?? ""; connectionRequired = null; }} />
+  {/if}
+  {#if session}
+    <McpAddDialog
+      open={mcpAddOpen}
+      agent={session.agent}
+      agentLabel={session.agentLabel}
+      cwd={session.workingDirectory}
+      {language}
+      onClose={() => (mcpAddOpen = false)}
+      onAdded={() => void loadMcpPanel()}
+    />
   {/if}
 </main>
 
@@ -4871,33 +4887,12 @@
   .terminal-window.dark .prompt-link { background: rgba(141, 206, 176, 0.18); text-decoration-color: #8dceb0; }
   .terminal-composer .mention-menu > button { grid-template-columns: 16px minmax(0, 1fr); }
   .mention-menu button > span { font-family: var(--lume-font-code, "SFMono-Regular", Consolas, "Liberation Mono", monospace); }
-  .mcp-actions { margin-left: auto; display: flex; gap: 2px; }
+  .mcp-actions { margin-left: auto; display: flex; align-items: center; gap: 3px; }
   .terminal-composer .mcp-actions button { width: 22px; height: 22px; min-height: 0; padding: 0; display: grid; place-items: center; border: 0; border-radius: 6px; color: #7d8e85; background: transparent; cursor: pointer; }
+  .terminal-composer .mcp-actions button.mcp-add-btn { width: auto; padding: 0 7px; display: inline-flex; align-items: center; gap: 4px; color: #2e7657; background: rgba(54, 143, 97, 0.11); font: 700 10px/1 var(--lume-font-ui, Inter, sans-serif); }
+  .terminal-window.dark .terminal-composer .mcp-actions button.mcp-add-btn { color: #8dceb0; background: rgba(141, 206, 176, 0.13); }
   .terminal-composer .mcp-actions button:hover:not(:disabled) { color: #2e7657; background: rgba(54, 143, 97, 0.08); }
   .mcp-actions button:disabled { opacity: .4; }
-  .mcp-item + .mcp-item { border-top: 1px solid rgba(80, 105, 94, 0.08); }
-  .terminal-composer .slash-command-menu .mcp-row { width: 100%; min-height: 40px; height: auto; padding: 6px 8px; display: flex; align-items: center; gap: 9px; border-radius: 8px; color: #53665d; background: transparent; text-align: left; cursor: pointer; }
-  .terminal-composer .slash-command-menu .mcp-row:hover { background: rgba(54, 143, 97, 0.08); }
-  .mcp-row > :global(.lume-icon) { flex: 0 0 auto; color: #8b9892; transition: transform 160ms ease; }
-  .mcp-item.open .mcp-row > :global(.lume-icon) { transform: rotate(180deg); }
-  .mcp-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: #aab6b0; }
-  .mcp-dot.status-connected { background: #3f9b69; box-shadow: 0 0 0 3px rgba(63, 155, 105, 0.22); }
-  .mcp-dot.status-failed { background: #c0554f; }
-  .mcp-dot.status-needs_auth { background: #d0a142; }
-  .mcp-main { min-width: 0; flex: 1; display: grid; gap: 1px; }
-  .mcp-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #3f5249; font: 700 var(--chat-small-font-size) var(--lume-font-ui, Inter, sans-serif); }
-  .mcp-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8b9892; font: 650 var(--chat-tiny-font-size) var(--lume-font-ui, Inter, sans-serif); }
-  .mcp-side { flex: 0 0 auto; display: grid; justify-items: end; gap: 1px; }
-  .mcp-side b { color: #718079; font: 700 var(--chat-tiny-font-size) var(--lume-font-ui, Inter, sans-serif); }
-  .mcp-side em { color: #8b9892; font: 650 var(--chat-tiny-font-size) var(--lume-font-ui, Inter, sans-serif); font-style: normal; }
-  .mcp-tools { margin: 0 6px 6px 25px; padding: 0; display: grid; gap: 5px; list-style: none; }
-  .mcp-tools li { min-width: 0; display: grid; gap: 1px; }
-  .mcp-tools code { overflow: hidden; text-overflow: ellipsis; color: #397d5d; font: 700 var(--chat-tiny-font-size) "SFMono-Regular", Consolas, monospace; }
-  .mcp-tools span, .mcp-no-tools { color: #718079; font: 650 var(--chat-tiny-font-size) var(--lume-font-ui, Inter, sans-serif); line-height: 1.4; }
-  .terminal-window.dark .mcp-main strong { color: #d3e0d9; }
-  .terminal-window.dark .terminal-composer .slash-command-menu .mcp-row { color: #b7c8bf; }
-  .terminal-window.dark .terminal-composer .slash-command-menu .mcp-row:hover { background: rgba(141, 206, 176, 0.09); }
-  .terminal-window.dark .mcp-tools code { color: #8dceb0; }
   .context-meter { height: 27px; padding: 0 4px; display: inline-flex; align-items: center; gap: 4px; color: #718079; font: 700 var(--chat-tiny-font-size) var(--lume-font-ui, Inter, sans-serif); font-variant-numeric: tabular-nums; cursor: default; }
   .context-meter svg { width: 17px; height: 17px; transform: rotate(-90deg); }
   .context-meter circle { fill: none; stroke-width: 2.4; }

@@ -7,6 +7,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use sysinfo::System;
 
 use crate::{
     domain::{MobileScope, PairedDevice},
@@ -67,10 +68,21 @@ pub struct PairingOffer {
 pub struct PairingCredentials {
     pub protocol_version: u16,
     pub desktop_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop_name: Option<String>,
     pub token: String,
     pub device: PairedDevice,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay: Option<MobileRelayConfig>,
+}
+
+pub fn local_desktop_name() -> Option<String> {
+    let raw = System::host_name()?;
+    let trimmed = raw.trim().trim_end_matches(".local").trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") || trimmed.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    Some(trimmed.chars().take(64).collect())
 }
 
 impl MobileGateway {
@@ -304,6 +316,7 @@ impl MobileGateway {
         Ok(PairingCredentials {
             protocol_version: PROTOCOL_VERSION,
             desktop_id: self.desktop_id(),
+            desktop_name: local_desktop_name(),
             token,
             device,
             relay: self.relay_config(),

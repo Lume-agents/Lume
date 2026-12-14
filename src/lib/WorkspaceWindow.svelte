@@ -34,6 +34,8 @@
   import { codeFonts, ensureCustomFonts, importCustomFont, listCustomFonts, removeCustomFont, uiFonts, type CustomFont } from "$lib/fonts";
   import { appearanceAttributes, appearanceThemes, backdropBackground, backdropEffects, normalizeBackdrop, workspaceCanvas } from "$lib/appearance";
   import AppearanceSettings from "$lib/AppearanceSettings.svelte";
+  import ContextCompactionSettings from "$lib/ContextCompactionSettings.svelte";
+  import { isContextCompactionCustomized, mirrorLegacyContextCompaction, normalizeContextCompaction, readLegacyContextCompaction } from "$lib/contextCompaction";
   import { applyInterfaceScale, interfaceScaleOptions } from "$lib/interfaceScale";
   import LumeSelect from "$lib/LumeSelect.svelte";
   import RemoteComputers from "$lib/RemoteComputers.svelte";
@@ -65,7 +67,7 @@
   import type { PromptJumpRequest, PromptJumpTarget } from "$lib/tokenUsage";
   import WorkspaceNotes from "$lib/WorkspaceNotes.svelte";
   import type { SessionNote } from "$lib/domain";
-  import type { AgentKind, CompanionStatus, ExternalAgentPlugin, IntegrationDiagnostic, IntegrationStatus, InternalService, MobileGatewayStatus, MobilePairingOffer, MobileScope, PairedDevice, PendingPairRequest, Preferences, ResumableSession, WorkflowGroupDefinition, WorkflowRole, WorkflowRoleContract, WorkflowRun } from "$lib/domain";
+  import type { AgentKind, CompanionStatus, ContextCompactionSettings as ContextCompactionConfig, ExternalAgentPlugin, IntegrationDiagnostic, IntegrationStatus, InternalService, MobileGatewayStatus, MobilePairingOffer, MobileScope, PairedDevice, PendingPairRequest, Preferences, ResumableSession, WorkflowGroupDefinition, WorkflowRole, WorkflowRoleContract, WorkflowRun } from "$lib/domain";
   import type { ExternalWriterConflict, HubSession } from "$lib/hubProtocol";
   import type { Language } from "$lib/i18n";
   import { displayText } from "$lib/i18n";
@@ -1580,6 +1582,7 @@
   let dragOverComposer = $state(false);
   let composerTriggerError = $state("");
   const resolvedComposerTriggers = $derived(normalizeComposerTriggers(preferences.composerTriggers));
+  const resolvedContextCompaction = $derived(normalizeContextCompaction(preferences.contextCompaction));
   const composerTriggersCustomized = $derived(
     resolvedComposerTriggers.chats !== defaultComposerTriggers.chats
     || resolvedComposerTriggers.files !== defaultComposerTriggers.files
@@ -1621,6 +1624,12 @@
   async function resetComposerTriggers() {
     composerTriggerError = "";
     await savePreferencePatch({ composerTriggers: { ...defaultComposerTriggers } });
+  }
+
+  async function updateContextCompaction(next: ContextCompactionConfig) {
+    const normalized = normalizeContextCompaction(next);
+    mirrorLegacyContextCompaction(normalized, typeof localStorage !== "undefined" ? localStorage : null);
+    await savePreferencePatch({ contextCompaction: normalized });
   }
 
   function trackWorkspaceDrop(event: DragEvent) {
@@ -3143,6 +3152,12 @@
         if (startup.active && preferenceEventRevision === preferenceRevisionAtRequest) {
           preferences = loadedPreferences;
           language = loadedPreferences.language;
+          const legacyCompaction = !isContextCompactionCustomized(normalizeContextCompaction(loadedPreferences.contextCompaction))
+            ? readLegacyContextCompaction(typeof localStorage !== "undefined" ? localStorage : null)
+            : null;
+          if (legacyCompaction) {
+            void updateContextCompaction(normalizeContextCompaction({ ...loadedPreferences.contextCompaction, ...legacyCompaction }));
+          }
         }
         return loadedPreferences;
       });
@@ -3775,6 +3790,13 @@
               <span><strong>{tr("Confirm chat handoffs", "Confirmar handoffs entre chats")}</strong><small>{tr("Review delegated tasks before sending to another chat", "Revisar tarefas delegadas antes de enviar ao outro chat")}</small></span>
               <input class="workspace-switch" type="checkbox" checked={preferences.confirmChatHandoffs} disabled={settingsSaving} onchange={(event) => void updatePreference("confirmChatHandoffs", event.currentTarget.checked)} />
             </label>
+            <ContextCompactionSettings
+              settings={resolvedContextCompaction}
+              {language}
+              dark={darkMode}
+              disabled={settingsSaving}
+              onChange={updateContextCompaction}
+            />
             {/if}
             </div>
           </details>
@@ -4076,6 +4098,9 @@
           workflow={activeWorkflowStep(maximizedSession)}
           onWorkflowAction={runWorkflowStripAction}
           onOpenWorkflow={(groupId) => openWorkflowOnBoard(groupId)}
+          composerTriggers={resolvedComposerTriggers}
+          contextCompaction={resolvedContextCompaction}
+          onUpdateContextCompaction={updateContextCompaction}
         />
       {/key}
     {:else if primary}
@@ -4101,6 +4126,8 @@
           onOpenWorkflow={(groupId) => openWorkflowOnBoard(groupId)}
           availableSessions={sessions}
           composerTriggers={resolvedComposerTriggers}
+          contextCompaction={resolvedContextCompaction}
+          onUpdateContextCompaction={updateContextCompaction}
           {draggingSessionId}
           onComposerDragOver={handleComposerDragOver}
           onDropSessionMention={finishSidebarSessionDrag}
@@ -4150,6 +4177,8 @@
           onOpenWorkflow={(groupId) => openWorkflowOnBoard(groupId)}
           availableSessions={sessions}
           composerTriggers={resolvedComposerTriggers}
+          contextCompaction={resolvedContextCompaction}
+          onUpdateContextCompaction={updateContextCompaction}
           {draggingSessionId}
           onComposerDragOver={handleComposerDragOver}
           onDropSessionMention={finishSidebarSessionDrag}
@@ -4199,6 +4228,8 @@
           onOpenWorkflow={(groupId) => openWorkflowOnBoard(groupId)}
           availableSessions={sessions}
           composerTriggers={resolvedComposerTriggers}
+          contextCompaction={resolvedContextCompaction}
+          onUpdateContextCompaction={updateContextCompaction}
           {draggingSessionId}
           onComposerDragOver={handleComposerDragOver}
           onDropSessionMention={finishSidebarSessionDrag}

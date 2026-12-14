@@ -28,6 +28,10 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import BrandIcon from "$lib/BrandIcon.svelte";
   import LumeMascot from "$lib/LumeMascot.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
+  import McpAddDialog from "$lib/McpAddDialog.svelte";
+  import McpPanelList from "$lib/McpPanelList.svelte";
+  import { subscribeMcpChanged } from "$lib/mcpActions.svelte";
+  import { mcpAgentCapabilities } from "$lib/mcpHelpers";
   import RollingNumber from "$lib/RollingNumber.svelte";
   import ChatUsageButton from "$lib/ChatUsageButton.svelte";
   import { promptJumpNeedsOlder, resolvePromptJump, type PromptJumpRequest } from "$lib/tokenUsage";
@@ -36,13 +40,25 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import WorkspaceChatIcon from "$lib/WorkspaceChatIcon.svelte";
   import SendPlaneIcon from "$lib/SendPlaneIcon.svelte";
   import LumeSelect from "$lib/LumeSelect.svelte";
-  import { parsePromptIntent, promptIntentHint, promptIntentLabel, promptIntents, promptWithIntent, type PromptIntent } from "$lib/promptIntent";
+  import { parsePromptIntent, promptWithIntent, type PromptIntent } from "$lib/promptIntent";
   import QuestionAnswerCard from "$lib/QuestionAnswerCard.svelte";
   import { isQuestionAnswerId } from "$lib/questionAnswers";
   import { agentSlashCommands, displayCommandPrefix, filterSlashCommands, findSlashCommand, loadAgentSlashCommands, normalizeCommandForCli, slashCommandQuery, slashCommandText, type AgentSlashCommand, type SlashCommand } from "$lib/slashCommands";
   import { caretOnEdgeLine, dedupePromptEntries, emptyPromptHistory, historyEntries, stepPromptHistory } from "$lib/promptHistory";
   import { chatMentionHandle, mentionAtCaret, normalizeFileTriggerForCli, noteMentionQuery, parentMention, type MentionQuery } from "$lib/promptMentions";
   import { defaultComposerTriggers, normalizeComposerTriggers } from "$lib/composerTriggers";
+  import {
+    MAX_CONTEXT_TOKEN_THRESHOLD,
+    MIN_CONTEXT_TOKEN_THRESHOLD,
+    clampCodexCompactPercent,
+    defaultContextCompactionSettings,
+    formatTokenThreshold,
+    mirrorLegacyContextCompaction,
+    normalizeContextCompaction,
+    parseTokenThresholdK,
+    shouldShowHeavyContextWarning,
+    shouldTriggerAutoCompaction,
+  } from "$lib/contextCompaction";
   import RichPromptEditor from "$lib/RichPromptEditor.svelte";
   import ComposerFeatureTip from "$lib/ComposerFeatureTip.svelte";
   import { markComposerTipSeen, readSeenComposerTips, type ComposerFeatureTipKind } from "$lib/composerFeatureTips";
@@ -53,7 +69,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     type InlinePromptChip,
     type KnownMessageChat,
   } from "$lib/richPromptModel";
-  import type { SessionNote } from "$lib/domain";
+  import type { ContextCompactionSettings, SessionNote } from "$lib/domain";
   import { attachedNoteMimeType } from "$lib/chatAttachments";
   import { linkAtIndex, splitLinks } from "$lib/links";
   import { claudeEffortForModel, claudeEffortValues, claudeModelOptions } from "$lib/claudeModels";
@@ -168,6 +184,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     promptJump = null,
     availableSessions = [],
     composerTriggers = defaultComposerTriggers,
+    contextCompaction = defaultContextCompactionSettings,
+    onUpdateContextCompaction,
     draggingSessionId = null,
     onComposerDragOver,
     onDropSessionMention,
@@ -204,6 +222,9 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     availableSessions?: HubSession[];
     /** Configurable triggers for chats (`@`), files (`#`), and commands (`/`). */
     composerTriggers?: ComposerTriggers;
+    /** Token and percentage thresholds for context warnings and auto-compaction. */
+    contextCompaction?: ContextCompactionSettings;
+    onUpdateContextCompaction?: (next: ContextCompactionSettings) => void | Promise<void>;
     /** Currently dragged sidebar session id, when dragging a chat across the workspace. */
     draggingSessionId?: string | null;
     onComposerDragOver?: (active: boolean) => void;
@@ -450,12 +471,11 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
 
   // /mcp: the agent's MCP servers and what they offer.
   let mcpOpen = $state(false);
+  let mcpAddOpen = $state(false);
   let mcpServers = $state<McpServer[]>([]);
   let mcpLoading = $state(false);
-  let mcpExpanded = $state<string[]>([]);
   let mcpRequest = 0;
-  const mcpStatusOrder = ["connected", "needs_auth", "failed", "unknown", "disabled"];
-  const sortedMcpServers = $derived([...mcpServers].sort((a, b) => mcpStatusOrder.indexOf(a.status) - mcpStatusOrder.indexOf(b.status)));
+  const mcpCaps = $derived(mcpAgentCapabilities(session.agent));
   async function loadMcpPanel() {
     const request = ++mcpRequest;
     const id = session.id;
@@ -474,16 +494,15 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   }
   function openMcpPanel() {
     mcpOpen = true;
-    mcpExpanded = [];
     void loadMcpPanel();
   }
-  function toggleMcpServer(key: string) {
-    mcpExpanded = mcpExpanded.includes(key) ? mcpExpanded.filter((item) => item !== key) : [...mcpExpanded, key];
-  }
-  function mcpStatusLabel(status: string) {
-    return ({ connected: tr("Connected", "Conectado"), needs_auth: tr("Needs sign-in", "Precisa de login"), failed: tr("Failed", "Falhou"), disabled: tr("Disabled", "Desativado") } as Record<string, string>)[status] ?? tr("Not checked", "Não verificado");
-  }
-  $effect(() => { session.id; untrack(() => { mcpOpen = false; mcpServers = []; mcpRequest++; }); });
+  $effect(() => { session.id; untrack(() => { mcpOpen = false; mcpAddOpen = false; mcpServers = []; mcpRequest++; }); });
+  $effect(() => {
+    if (!mcpOpen) return;
+    return subscribeMcpChanged(() => {
+      void loadMcpPanel();
+    });
+  });
 
   // Ctrl/Cmd+F: find text inside this conversation.
   let findOpen = $state(false);
@@ -800,7 +819,18 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   let plusMenuOpen = $state(false);
   let plusMenuElement = $state<HTMLElement | null>(null);
   const supportsMcp = $derived(["codex", "claude_code", "opencode", "antigravity"].includes(session.agent) && session.source !== "web");
-  const contextUsage = $derived(sessionContextUsage(session));
+  let localCompactionOverride = $state<ContextCompactionSettings | null>(null);
+  const compaction = $derived(normalizeContextCompaction(onUpdateContextCompaction ? contextCompaction : (localCompactionOverride ?? contextCompaction)));
+  function updateCompaction(partial: Partial<ContextCompactionSettings>) {
+    const next = normalizeContextCompaction({ ...compaction, ...partial });
+    mirrorLegacyContextCompaction(next, typeof localStorage !== "undefined" ? localStorage : null);
+    if (onUpdateContextCompaction) {
+      void onUpdateContextCompaction(next);
+    } else {
+      localCompactionOverride = next;
+    }
+  }
+  const contextUsage = $derived(sessionContextUsage(session, compaction.warningTokens));
   const contextTokens = $derived(contextUsage?.tokens ?? 0);
   const contextWindow = $derived(contextUsage?.window ?? 0);
   const contextPercent = $derived(contextUsage?.percent ?? 0);
@@ -809,36 +839,45 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     return value >= 1_000_000 ? `${(value / 1_000_000).toFixed(1)}M` : value >= 1_000 ? `${Math.round(value / 1_000)}k` : String(value);
   }
   // Every request re-reads the whole context, so a long chat costs more with each message.
-  const HEAVY_CONTEXT = 150_000;
   let heavyDismissed = $state<Record<string, number>>({});
   // Antigravity compacts through `/compact` only when Lume drives it over `agy acp`.
   const antigravityCompacts = $derived(session.agent === "antigravity" && session.controlOrigin === "lume" && session.source === "desktop");
   const compactsHeavyChats = $derived(session.agent === "claude_code" || antigravityCompacts);
-  const heavyContext = $derived(compactsHeavyChats && !compacting && contextTokens >= HEAVY_CONTEXT && contextTokens >= (heavyDismissed[session.id] ?? 0) + 100_000);
+  const warnsHeavyChats = $derived(compactsHeavyChats || (session.agent === "codex" && session.source !== "web" && !session.remote));
+  const heavyContext = $derived(shouldShowHeavyContextWarning({
+    eligible: warnsHeavyChats,
+    compacting,
+    contextTokens,
+    warningTokens: compaction.warningTokens,
+    dismissedAtTokens: heavyDismissed[session.id],
+  }));
   // Optionally compacts a heavy chat by itself once it is idle and has no draft to clobber.
-  let autoCompact = $state(typeof localStorage !== "undefined" && localStorage.getItem("lume-auto-compact-v1") === "1");
-  let codexAutoCompact = $state(typeof localStorage !== "undefined" && localStorage.getItem("lume-codex-auto-compact") === "1");
-  let codexCompactThreshold = $state(typeof localStorage !== "undefined" ? Math.min(95, Math.max(50, Number(localStorage.getItem("lume-codex-compact-threshold")) || 85)) : 85);
   function toggleCodexAutoCompact() {
-    codexAutoCompact = !codexAutoCompact;
-    try { localStorage.setItem("lume-codex-auto-compact", codexAutoCompact ? "1" : "0"); window.dispatchEvent(new Event("lume-codex-compact-settings")); } catch { /* keep the current choice */ }
+    updateCompaction({ codexAutoCompactEnabled: !compaction.codexAutoCompactEnabled });
   }
   function setCodexCompactThreshold(event: Event) {
-    codexCompactThreshold = Math.min(95, Math.max(50, Number((event.currentTarget as HTMLInputElement).value) || 85));
-    try { localStorage.setItem("lume-codex-compact-threshold", String(codexCompactThreshold)); window.dispatchEvent(new Event("lume-codex-compact-settings")); } catch { /* keep the current choice */ }
+    updateCompaction({
+      codexAutoCompactPercent: clampCodexCompactPercent((event.currentTarget as HTMLInputElement).value, compaction.codexAutoCompactPercent),
+    });
   }
-  $effect(() => {
-    const sync = () => { codexAutoCompact = localStorage.getItem("lume-codex-auto-compact") === "1"; codexCompactThreshold = Math.min(95, Math.max(50, Number(localStorage.getItem("lume-codex-compact-threshold")) || 85)); };
-    window.addEventListener("storage", sync); window.addEventListener("lume-codex-compact-settings", sync);
-    return () => { window.removeEventListener("storage", sync); window.removeEventListener("lume-codex-compact-settings", sync); };
-  });
   function toggleAutoCompact() {
-    autoCompact = !autoCompact;
-    try { localStorage.setItem("lume-auto-compact-v1", autoCompact ? "1" : "0"); } catch { /* the choice lasts for this window */ }
+    updateCompaction({ autoCompactEnabled: !compaction.autoCompactEnabled });
+  }
+  function setAutoCompactTokensK(event: Event) {
+    updateCompaction({
+      autoCompactTokens: parseTokenThresholdK((event.currentTarget as HTMLInputElement).value, compaction.autoCompactTokens),
+    });
   }
   const autoCompactAttempts = new Map<string, number>();
   $effect(() => {
-    const eligible = compactsHeavyChats ? autoCompact && contextTokens >= HEAVY_CONTEXT : session.agent === "codex" && codexAutoCompact && contextWindow > 0 && contextPercent >= codexCompactThreshold;
+    const eligible = shouldTriggerAutoCompaction({
+      agent: session.agent,
+      compactsHeavyChats,
+      contextTokens,
+      contextWindow,
+      contextPercent,
+      settings: compaction,
+    });
     if (!eligible || !canCompact || nativeCompacting || queuedPrompts.length || prompt.trim() || promptAttachments.length || attachedNotes.length) return;
     const key = `lume-compact-attempt:${session.id}`;
     let last = autoCompactAttempts.get(session.id) ?? 0;
@@ -3902,32 +3941,37 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
                 <LumeIcon name="note" size={15} />
                 <span><strong>{tr("Attach note", "Anexar nota")}</strong><small>{triggers.files}note:</small></span>
               </button>
-              {#each promptIntents as option (option)}
-                <button type="button" role="menuitemcheckbox" aria-checked={promptIntent === option} class="auto-compact" disabled={!canCompose || sending}
-                  onclick={() => (promptIntent = promptIntent === option ? null : option)}>
-                  <LumeIcon name={option === "todo" ? "task-list" : option === "goal" ? "goal" : "mode-plan"} size={15} />
-                  <span><strong>{promptIntentLabel(option, language === "pt-BR")}</strong><small>{promptIntentHint(option, language === "pt-BR")}</small></span>
-                  <i class="switch" class:on={promptIntent === option} aria-hidden="true"></i>
-                </button>
-              {/each}
-              {#if session.agent === "claude_code" || session.agent === "omp" || session.agent === "codex"}
+              {#if session.agent === "claude_code" || session.agent === "omp" || session.agent === "codex" || antigravityCompacts}
                 <button type="button" role="menuitem" disabled={!canCompact} onclick={() => void compactContext()}>
                   <LumeIcon name="compact" size={15} />
                   <span><strong>{compactStarting ? tr("Compacting…", "Compactando…") : tr("Compact context", "Compactar contexto")}</strong><small>{contextTokens ? `${contextPercent}% ${tr("used", "usado")}` : canCompact ? tr("Summarize the conversation", "Resumir a conversa") : tr("Available when idle", "Disponível quando parado")}</small></span>
                 </button>
               {/if}
               {#if session.agent === "codex" && session.controlOrigin === "lume"}
-                <button type="button" role="menuitemcheckbox" aria-checked={codexAutoCompact} class="auto-compact" onclick={toggleCodexAutoCompact}>
-                  <LumeIcon name="compact" size={15} /><span><strong>{tr("Compact early", "Compactar antecipadamente")}</strong><small>{tr(`When idle at ${codexCompactThreshold}% context`, `Quando parado com ${codexCompactThreshold}% do contexto`)}</small></span><i class="switch" class:on={codexAutoCompact} aria-hidden="true"></i>
+                <button type="button" role="menuitemcheckbox" aria-checked={compaction.codexAutoCompactEnabled} class="auto-compact" onclick={toggleCodexAutoCompact}>
+                  <LumeIcon name="compact" size={15} /><span><strong>{tr("Compact early", "Compactar antecipadamente")}</strong><small>{tr(`When idle at ${compaction.codexAutoCompactPercent}% context`, `Quando parado com ${compaction.codexAutoCompactPercent}% do contexto`)}</small></span><i class="switch" class:on={compaction.codexAutoCompactEnabled} aria-hidden="true"></i>
                 </button>
-                {#if codexAutoCompact}<label class="codex-compact-threshold">{tr("Threshold (%)", "Limite (%)")}<input type="number" min="50" max="95" step="5" value={codexCompactThreshold} onchange={setCodexCompactThreshold} /></label>{/if}
+                {#if compaction.codexAutoCompactEnabled}<label class="codex-compact-threshold">{tr("Threshold (%)", "Limite (%)")}<input type="number" min="50" max="95" step="5" value={compaction.codexAutoCompactPercent} onchange={setCodexCompactThreshold} /></label>{/if}
               {/if}
               {#if compactsHeavyChats}
-                <button type="button" role="menuitemcheckbox" aria-checked={autoCompact} class="auto-compact" onclick={toggleAutoCompact}>
+                <button type="button" role="menuitemcheckbox" aria-checked={compaction.autoCompactEnabled} class="auto-compact" onclick={toggleAutoCompact}>
                   <LumeIcon name="compact" size={15} />
-                  <span><strong>{tr("Compact heavy chats", "Compactar chats pesados")}</strong><small>{tr(`Automatically, above ${compactTokens(HEAVY_CONTEXT)} tokens, when idle`, `Sozinho, acima de ${compactTokens(HEAVY_CONTEXT)} tokens, quando parado`)}</small></span>
-                  <i class="switch" class:on={autoCompact} aria-hidden="true"></i>
+                  <span><strong>{tr("Compact heavy chats", "Compactar chats pesados")}</strong><small>{tr(`Automatically, above ${formatTokenThreshold(compaction.autoCompactTokens)} tokens, when idle`, `Sozinho, acima de ${formatTokenThreshold(compaction.autoCompactTokens)} tokens, quando parado`)}</small></span>
+                  <i class="switch" class:on={compaction.autoCompactEnabled} aria-hidden="true"></i>
                 </button>
+                {#if compaction.autoCompactEnabled}
+                  <label class="codex-compact-threshold">
+                    {tr("Threshold (k tokens)", "Limite (k tokens)")}
+                    <input
+                      type="number"
+                      min={MIN_CONTEXT_TOKEN_THRESHOLD / 1_000}
+                      max={MAX_CONTEXT_TOKEN_THRESHOLD / 1_000}
+                      step="10"
+                      value={Math.round(compaction.autoCompactTokens / 1_000)}
+                      onchange={setAutoCompactTokensK}
+                    />
+                  </label>
+                {/if}
               {/if}
               {#if supportsMcp}
                 <button type="button" role="menuitem" onclick={() => { plusMenuOpen = false; openMcpPanel(); }}>
@@ -3945,6 +3989,12 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
             <strong>MCP</strong>
             <small>{mcpLoading ? tr("Checking connections…", "Verificando conexões…") : tr(`${mcpServers.length} server${mcpServers.length === 1 ? "" : "s"}`, `${mcpServers.length} servidor${mcpServers.length === 1 ? "" : "es"}`)}</small>
             <span class="mcp-actions">
+              {#if mcpCaps?.supportsAdd}
+                <button class="mcp-add-btn" type="button" title={tr("Connect new MCP server", "Conectar novo servidor MCP")} aria-label={tr("Connect new MCP server", "Conectar novo servidor MCP")} onclick={() => (mcpAddOpen = true)}>
+                  <LumeIcon name="plus" size={13} />
+                  <span>{tr("Add", "Adicionar")}</span>
+                </button>
+              {/if}
               <button type="button" disabled={mcpLoading} title={tr("Check again", "Verificar de novo")} aria-label={tr("Check again", "Verificar de novo")} onclick={() => void loadMcpPanel()}><LumeIcon name="refresh" size={13} /></button>
               <button type="button" title={tr("Close", "Fechar")} aria-label={tr("Close", "Fechar")} onclick={() => (mcpOpen = false)}><LumeIcon name="close" size={13} /></button>
             </span>
@@ -3965,26 +4015,15 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           {:else if !mcpServers.length}
             <p class="slash-command-loading">{tr("No MCP servers are configured for this agent.", "Nenhum servidor MCP está configurado para este agente.")}</p>
           {/if}
-          {#each sortedMcpServers as item (`${item.scope}:${item.name}`)}
-            {@const key = `${item.scope}:${item.name}`}
-            <div class:open={mcpExpanded.includes(key)} class="mcp-item">
-              <button class="mcp-row" type="button" aria-expanded={mcpExpanded.includes(key)} onclick={() => toggleMcpServer(key)}>
-                <i class="mcp-dot status-{item.status}" class:checking={mcpLoading && item.status === "unknown"} title={mcpStatusLabel(item.status)}></i>
-                <span class="mcp-main"><strong>{item.name}</strong><small title={item.target}>{item.target || item.transport}</small></span>
-                <span class="mcp-side"><b>{item.tools.length ? tr(`${item.tools.length} tools`, `${item.tools.length} ferramentas`) : mcpStatusLabel(item.status)}</b><em>{item.transport === "stdio" ? "stdio" : "HTTP"} · {item.scope}</em></span>
-                <LumeIcon name="chevron-down" size={12} />
-              </button>
-              {#if mcpExpanded.includes(key)}
-                <ul class="mcp-tools" transition:slide={{ duration: 120, easing: cubicOut }}>
-                  {#each item.tools as tool (tool.name)}
-                    <li><code>{tool.name}</code>{#if tool.description}<span>{tool.description}</span>{/if}</li>
-                  {:else}
-                    <li class="mcp-no-tools">{item.status === "connected" ? tr("This server did not list its tools.", "Este servidor não listou suas ferramentas.") : item.status === "needs_auth" ? tr("Sign in to this server in the agent's CLI to use it.", "Entre neste servidor pela CLI do agente para usá-lo.") : tr("Tools appear once the server is connected.", "As ferramentas aparecem quando o servidor estiver conectado.")}</li>
-                  {/each}
-                </ul>
-              {/if}
-            </div>
-          {/each}
+          <McpPanelList
+            servers={mcpServers}
+            agent={session.agent}
+            cwd={session.workingDirectory}
+            loading={mcpLoading}
+            {language}
+            onRefresh={() => void loadMcpPanel()}
+            onError={(msg) => (sendError = msg)}
+          />
         </section>
       {:else if slashMenuVisible}
         <div bind:this={slashCommandMenu} class="slash-command-menu" class:has-tip={!seenFeatureTips.has("commands")} aria-label={tr("Slash commands", "Comandos com barra")} transition:slide={{ duration: 140, easing: cubicOut }}>
@@ -4275,6 +4314,16 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   </form>
 </article>
 
+<McpAddDialog
+  open={mcpAddOpen}
+  agent={session.agent}
+  agentLabel={session.agentLabel}
+  cwd={session.workingDirectory}
+  {language}
+  onClose={() => (mcpAddOpen = false)}
+  onAdded={() => void loadMcpPanel()}
+/>
+
 {#if (connectionRequired || (session.status === "failed" && session.statusLabel !== dismissedConnectionError && agentConnectionMessage(session.statusLabel)) || (session.agent === "omp" && session.status === "failed" && /no models available/i.test(session.statusLabel))) && ["claude_code", "opencode", "grok", "antigravity", "deepseek", "codex", "gemini", "omp"].includes(session.agent)}
   <AgentConnectionDialog
     agent={(session.agent === "claude_code" ? "claude" : session.agent) as ConnectableAgent}
@@ -4320,28 +4369,9 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .composer .mcp-heading small { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; color: var(--workspace-muted); font-size: 11px; font-weight: 600; }
   .mcp-actions { margin-left: auto; display: flex; gap: 4px; }
   .composer .mcp-actions button { width: 28px; height: 28px; padding: 0; display: grid; place-items: center; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-muted); background: var(--workspace-subtle); cursor: pointer; transition: color 120ms ease, border-color 120ms ease, background 120ms ease; }
+  .composer .mcp-actions button.mcp-add-btn { width: auto; padding: 0 9px; display: inline-flex; align-items: center; gap: 4px; color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 32%, var(--workspace-line)); background: var(--workspace-accent-soft); font: 700 10.5px/1 var(--lume-font-ui, Inter, sans-serif); }
   .composer .mcp-actions button:hover:not(:disabled) { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); background: var(--workspace-accent-soft); transform: none; }
   .composer .mcp-actions button:disabled { opacity: .4; cursor: default; }
-  .mcp-item + .mcp-item { border-top: 1px solid color-mix(in srgb, var(--workspace-line) 70%, transparent); }
-  .composer .mcp-row { width: 100%; height: auto; min-height: 40px; padding: 6px 8px; display: flex; align-items: center; gap: 9px; border-radius: 8px; color: var(--workspace-text); background: transparent; text-align: left; }
-  .composer .mcp-row:hover:not(:disabled) { transform: none; background: var(--workspace-accent-soft); }
-  .mcp-row > :global(.lume-icon) { flex: 0 0 auto; color: var(--workspace-muted); transition: transform 160ms ease; }
-  .mcp-item.open .mcp-row > :global(.lume-icon) { transform: rotate(180deg); }
-  .mcp-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--workspace-faint); }
-  .mcp-dot.status-connected { background: #3f9b69; box-shadow: 0 0 0 3px color-mix(in srgb, #3f9b69 22%, transparent); }
-  .mcp-dot.status-failed { background: #c0554f; }
-  .mcp-dot.status-needs_auth { background: #d0a142; }
-  .mcp-dot.checking { animation: controls-arrive 1s ease-in-out infinite alternate; }
-  .mcp-main { min-width: 0; flex: 1; display: grid; gap: 1px; }
-  .mcp-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--workspace-strong); font-size: var(--workspace-chat-small-size); font-weight: 700; }
-  .mcp-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--workspace-faint); font-size: var(--workspace-chat-small-size); }
-  .mcp-side { flex: 0 0 auto; display: grid; justify-items: end; gap: 1px; }
-  .mcp-side b { color: var(--workspace-muted); font-size: var(--workspace-chat-small-size); font-weight: 700; }
-  .mcp-side em { color: var(--workspace-faint); font-size: var(--workspace-chat-small-size); font-style: normal; }
-  .mcp-tools { margin: 0 6px 6px 25px; padding: 0; display: grid; gap: 5px; list-style: none; }
-  .mcp-tools li { min-width: 0; display: grid; gap: 1px; }
-  .mcp-tools code { overflow: hidden; text-overflow: ellipsis; color: var(--workspace-accent); font: 700 var(--workspace-chat-tiny-size) "SFMono-Regular", Consolas, monospace; }
-  .mcp-tools span, .mcp-no-tools { color: var(--workspace-muted); font-size: var(--workspace-chat-tiny-size); line-height: 1.4; }
   .mcp-skel-list { padding: 4px 2px 6px; display: grid; gap: 4px; }
   .mcp-skel-row { min-height: 40px; padding: 6px 8px; display: flex; align-items: center; gap: 9px; }
   .mcp-skel-row .lume-skel { animation-delay: var(--skel-delay, 0ms); }

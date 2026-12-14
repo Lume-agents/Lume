@@ -864,6 +864,29 @@ impl Default for Backdrop {
     }
 }
 
+/// Token and percentage thresholds for context warnings and automatic compaction.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ContextCompactionSettings {
+    pub warning_tokens: u32,
+    pub auto_compact_enabled: bool,
+    pub auto_compact_tokens: u32,
+    pub codex_auto_compact_enabled: bool,
+    pub codex_auto_compact_percent: u8,
+}
+
+impl Default for ContextCompactionSettings {
+    fn default() -> Self {
+        Self {
+            warning_tokens: 150_000,
+            auto_compact_enabled: false,
+            auto_compact_tokens: 150_000,
+            codex_auto_compact_enabled: false,
+            codex_auto_compact_percent: 85,
+        }
+    }
+}
+
 /// Single-character composer triggers for mentioning chats, files and slash commands.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -935,6 +958,7 @@ pub struct Preferences {
     pub workflow_settings: WorkflowSettings,
     pub composer_triggers: ComposerTriggers,
     pub confirm_chat_handoffs: bool,
+    pub context_compaction: ContextCompactionSettings,
     pub global_shortcut: String,
     pub open_shortcut: String,
     pub new_session_shortcut: String,
@@ -987,6 +1011,7 @@ impl Default for Preferences {
             workflow_settings: WorkflowSettings::default(),
             composer_triggers: ComposerTriggers::default(),
             confirm_chat_handoffs: false,
+            context_compaction: ContextCompactionSettings::default(),
             global_shortcut: "Ctrl+Shift+Space".into(),
             open_shortcut: "Ctrl+Alt+Shift+L".into(),
             new_session_shortcut: "Ctrl+Alt+Shift+N".into(),

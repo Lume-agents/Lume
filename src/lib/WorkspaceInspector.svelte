@@ -13,6 +13,16 @@
   import InspectorNotes from "$lib/InspectorNotes.svelte";
   import type { PromptJumpTarget } from "$lib/tokenUsage";
   import LumeIcon from "$lib/LumeIcon.svelte";
+  import McpAddDialog from "$lib/McpAddDialog.svelte";
+  import {
+    abortMcpLogin,
+    beginMcpLogin,
+    clearMcpLoginState,
+    getMcpLoginState,
+    openMcpAuthUrl,
+    subscribeMcpChanged,
+  } from "$lib/mcpActions.svelte";
+  import { canLoginMcpServer, mcpAgentCapabilities } from "$lib/mcpHelpers";
   import LumeSelect, { type LumeSelectOption } from "$lib/LumeSelect.svelte";
   import RepositoryPanel from "$lib/RepositoryPanel.svelte";
   import ChatConfiguration from "$lib/ChatConfiguration.svelte";
@@ -64,9 +74,11 @@
   let mcpServers = $state<McpServer[]>([]);
   let mcpProbing = $state(false);
   let mcpLoading = $state(false);
+  let mcpAddOpen = $state(false);
   let mcpKey = "";
   const mcpAgents = ["codex", "claude_code", "opencode", "antigravity"];
-  const mcpOrder = ["connected", "needs_auth", "failed", "unknown", "disabled"];
+  const mcpOrder = ["needs_auth", "connected", "failed", "unknown", "disabled"];
+  const mcpCaps = $derived(mcpAgentCapabilities(session?.agent));
   $effect(() => {
     const id = session?.id;
     const agent = session?.agent;
@@ -78,6 +90,14 @@
     mcpServers = [];
     mcpLoading = true;
     void loadMcp(id, agent);
+  });
+  $effect(() => {
+    return subscribeMcpChanged(() => {
+      mcpCache.clear();
+      if (session?.id && mcpAgents.includes(session.agent)) {
+        void loadMcp(session.id, session.agent);
+      }
+    });
   });
   /** Reads the servers again, ignoring what was read once for this session. */
   function reloadMcp() {
@@ -96,7 +116,7 @@
       if (mcpKey !== id) return;
       mcpServers = configured;
       mcpLoading = false;
-      if (agent !== "claude_code") { mcpCache.set(id, configured); return; }
+      if (!mcpAgentCapabilities(agent)?.supportsProbe) { mcpCache.set(id, configured); return; }
       mcpProbing = true;
       const live = await listSessionMcpServers(id, true);
       mcpCache.set(id, live);
@@ -105,6 +125,7 @@
     finally { if (mcpKey === id) { mcpProbing = false; mcpLoading = false; } }
   }
   const sortedMcp = $derived([...mcpServers].sort((a, b) => mcpOrder.indexOf(a.status) - mcpOrder.indexOf(b.status)));
+  const mcpNeedsAuthCount = $derived(mcpServers.filter((item) => item.status === "needs_auth").length);
   function mcpStatusLabel(status: string) {
     return ({
       connected: tr("Connected", "Conectado"),
@@ -336,19 +357,80 @@
             {/each}
           </div>
         </section>
-      {:else if mcpAgents.includes(session.agent) && (mcpServers.length || mcpProbing)}
-        <details class="inspector-section mcp-section">
-          <summary><LumeIcon name="server" size={14} /><span>MCP</span><em>{mcpServers.length}</em></summary>
-          <p class="section-description">{mcpProbing ? tr("Checking connections…", "Verificando conexões…") : tr("Tool servers this agent can use", "Servidores de ferramentas que este agente pode usar")}</p>
-          <ul class="mcp-list">
-            {#each sortedMcp as item (`${item.scope}:${item.name}`)}
-              <li class:disabled={item.status === "disabled"}>
-                <i class="mcp-dot status-{item.status}" class:checking={mcpProbing && item.status === "unknown"} title={mcpStatusLabel(item.status)}></i>
-                <span class="mcp-copy"><strong>{item.name}</strong><small title={item.target}>{item.target || item.transport}</small></span>
-                <span class="mcp-meta"><b>{item.transport === "stdio" ? "stdio" : "HTTP"}</b><em>{mcpScopeLabel(item.scope)}</em></span>
-              </li>
-            {/each}
-          </ul>
+      {:else if mcpAgents.includes(session.agent) && (mcpServers.length || mcpProbing || mcpCaps?.supportsAdd)}
+        <details class="inspector-section mcp-section" open={mcpNeedsAuthCount > 0}>
+          <summary>
+            <LumeIcon name="server" size={14} />
+            <span>MCP</span>
+            {#if mcpNeedsAuthCount > 0}
+              <span class="mcp-auth-pill" title={tr(`${mcpNeedsAuthCount} needing sign-in`, `${mcpNeedsAuthCount} precisando de login`)}>{mcpNeedsAuthCount} {tr("login", "login")}</span>
+            {/if}
+            <em>{mcpServers.length}</em>
+          </summary>
+          <div class="mcp-section-bar">
+            <p class="section-description">{mcpProbing ? tr("Checking connections…", "Verificando conexões…") : tr("Tool servers this agent can use", "Servidores de ferramentas que este agente pode usar")}</p>
+            {#if mcpCaps?.supportsAdd}
+              <button class="mcp-add-inline" type="button" title={tr("Connect new MCP server", "Conectar novo servidor MCP")} onclick={() => (mcpAddOpen = true)}>
+                <LumeIcon name="plus" size={11} />
+                <span>{tr("Add", "Novo")}</span>
+              </button>
+            {/if}
+          </div>
+          {#if sortedMcp.length}
+            <ul class="mcp-list">
+              {#each sortedMcp as item (`${item.scope}:${item.name}`)}
+                {@const loginState = getMcpLoginState(session.agent, item.name)}
+                {@const loggingIn = loginState?.status === "starting" || loginState?.status === "waiting_browser"}
+                {@const canLogin = canLoginMcpServer(session.agent, item)}
+                <li class:disabled={item.status === "disabled"}>
+                  <div class="mcp-li-row">
+                    <i class="mcp-dot status-{item.status}" class:checking={mcpProbing && item.status === "unknown"} title={mcpStatusLabel(item.status)}></i>
+                    <span class="mcp-copy"><strong>{item.name}</strong><small title={item.target}>{item.target || item.transport}</small></span>
+                    {#if item.status === "needs_auth" && canLogin && !loggingIn}
+                      <button
+                        class="mcp-login-pill"
+                        type="button"
+                        title={tr(`Sign in to ${item.name}`, `Fazer login em ${item.name}`)}
+                        onclick={() => void beginMcpLogin(session.agent, item.name, session.workingDirectory)}
+                      >
+                        {tr("Sign in", "Conectar")}
+                      </button>
+                    {:else if loggingIn}
+                      <button
+                        class="mcp-login-pill waiting"
+                        type="button"
+                        title={tr("Cancel sign-in", "Cancelar login")}
+                        onclick={() => void abortMcpLogin(session.agent, item.name)}
+                      >
+                        <span class="mcp-inline-spin" aria-hidden="true"></span>
+                        {tr("Cancel", "Cancelar")}
+                      </button>
+                    {:else}
+                      <span class="mcp-meta"><b>{item.transport === "stdio" ? "stdio" : "HTTP"}</b><em>{mcpScopeLabel(item.scope)}</em></span>
+                    {/if}
+                  </div>
+                  {#if loginState}
+                    <div class="mcp-inline-status status-{loginState.status}" role="status">
+                      {#if loginState.status === "starting" || loginState.status === "waiting_browser"}
+                        <span>{tr("Finish sign-in in your browser…", "Conclua o login no navegador…")}</span>
+                        {#if loginState.authUrl}
+                          <button type="button" onclick={() => void openMcpAuthUrl(loginState.authUrl!)}>{tr("Open link", "Abrir link")}</button>
+                        {/if}
+                      {:else if loginState.status === "succeeded"}
+                        <span>{tr("Connected!", "Conectado!")}</span>
+                      {:else if loginState.status === "failed"}
+                        <span>{loginState.message || tr("Sign-in failed.", "Falha no login.")}</span>
+                        <button type="button" onclick={() => void beginMcpLogin(session.agent, item.name, session.workingDirectory)}>{tr("Retry", "Tentar")}</button>
+                        <button type="button" aria-label={tr("Dismiss", "Fechar")} onclick={() => clearMcpLoginState(session.agent, item.name)}>×</button>
+                      {/if}
+                    </div>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {:else if !mcpProbing}
+            <p class="empty-section">{tr("No MCP servers configured yet.", "Nenhum servidor MCP configurado ainda.")}</p>
+          {/if}
         </details>
       {/if}
 
@@ -425,6 +507,18 @@
   {/if}
 </aside>
 
+{#if session}
+  <McpAddDialog
+    open={mcpAddOpen}
+    agent={session.agent}
+    agentLabel={session.agentLabel}
+    cwd={session.workingDirectory}
+    {language}
+    onClose={() => (mcpAddOpen = false)}
+    onAdded={() => reloadMcp()}
+  />
+{/if}
+
 <style>
   .workspace-inspector { min-width: 0; height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; border-left: 1px solid var(--workspace-line); color: var(--workspace-text); background: var(--workspace-sidebar); }
   .workspace-inspector.has-session { grid-template-rows: auto auto minmax(0, 1fr); }
@@ -469,14 +563,21 @@
   .subagent-list { display: grid; gap: 3px; }.subagent-list > div { min-width: 0; min-height: 36px; padding: 4px 5px; display: flex; align-items: center; gap: 8px; border-radius: 8px; }.subagent-list > div:hover { background: var(--workspace-subtle); }.subagent-list > div > span { min-width: 0; display: grid; gap: 2px; }.subagent-list strong { overflow: hidden; color: var(--workspace-text); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }.subagent-list small { color: var(--workspace-faint); font-size: 10px; }.subagent-list small.status-running { color: #4e98ca; }.subagent-list small.status-failed { color: #c66762; }.subagent-list small.status-completed { color: #50aa79; }
   .files-toolbar { min-height: 40px; margin-bottom: 4px; padding-bottom: 8px; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid color-mix(in srgb, var(--workspace-line) 65%, transparent); }.files-toolbar > span { min-width: 0; display: grid; gap: 2px; flex: 1; }.files-toolbar > span > strong { color: var(--workspace-text); font-size: 10px; }.files-toolbar > span small { display: flex; gap: 5px; font-size: 10px; }.files-toolbar b, .inspector-files b { color: #43a873; }.files-toolbar i, .inspector-files i { color: #c16660; font-style: normal; }.files-toolbar button { min-height: 28px; padding: 0 8px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 28%, var(--workspace-line)); border-radius: 7px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font-size: 10px; font-weight: 740; cursor: pointer; }.files-toolbar button:hover { border-color: color-mix(in srgb, var(--workspace-accent) 52%, var(--workspace-line)); }
   .inspector-files { display: grid; gap: 1px; }.inspector-files > button, .inspector-files > .inspector-file-entry { width: 100%; min-width: 0; min-height: 31px; padding: 0 5px; display: flex; align-items: center; gap: 7px; border: 0; border-radius: 7px; color: var(--workspace-text); background: transparent; font-size: 10px; text-align: left; }.inspector-files > button { cursor: pointer; }.inspector-files > button:hover { background: var(--workspace-subtle); }.inspector-files > button > span, .inspector-file-entry > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.inspector-files > button > small, .inspector-file-entry > small { display: flex; gap: 4px; flex: 0 0 auto; font-size: 10px; }.review-more { margin: 5px 0 0 4px; padding: 3px 0; border: 0; color: var(--workspace-accent); background: transparent; font-size: 10px; font-weight: 720; cursor: pointer; }
+  .mcp-auth-pill { padding: 2px 6px; border-radius: 999px; color: #b57e1a; background: color-mix(in srgb, #d0a142 16%, transparent); font-size: 9.5px; font-weight: 740; line-height: 1.2; }
+  :global(.workspace.dark) .mcp-auth-pill { color: #e8be63; }
+  .mcp-section-bar { margin: -1px 0 4px; display: flex; align-items: center; gap: 8px; }
+  .mcp-section-bar .section-description { margin: 0; flex: 1; }
+  .mcp-add-inline { height: 22px; padding: 0 7px; display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; border: 1px solid color-mix(in srgb, var(--workspace-accent) 30%, var(--workspace-line)); border-radius: 6px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font: 700 10px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
+  .mcp-add-inline:hover { border-color: color-mix(in srgb, var(--workspace-accent) 55%, var(--workspace-line)); }
   .mcp-list { margin: 0; padding: 0; display: grid; gap: 1px; list-style: none; }
-  .mcp-list li { min-width: 0; padding: 7px 0; display: flex; align-items: center; gap: 9px; }
+  .mcp-list li { min-width: 0; padding: 7px 0; display: grid; gap: 5px; }
   .mcp-list li + li { border-top: 1px solid var(--workspace-line); }
   .mcp-list li.disabled { opacity: .55; }
+  .mcp-li-row { min-width: 0; display: flex; align-items: center; gap: 9px; }
   .mcp-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--workspace-faint); }
   .mcp-dot.status-connected { background: #3f9b69; box-shadow: 0 0 0 3px color-mix(in srgb, #3f9b69 22%, transparent); }
   .mcp-dot.status-failed { background: #c0554f; }
-  .mcp-dot.status-needs_auth { background: #d0a142; }
+  .mcp-dot.status-needs_auth { background: #d0a142; box-shadow: 0 0 0 3px color-mix(in srgb, #d0a142 22%, transparent); }
   .mcp-dot.checking { animation: usage-pulse 1.1s ease-in-out infinite alternate; }
   .mcp-copy { min-width: 0; flex: 1; display: grid; gap: 1px; }
   .mcp-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--workspace-strong); font-size: 11px; font-weight: 650; }
@@ -484,6 +585,16 @@
   .mcp-meta { flex: 0 0 auto; display: grid; justify-items: end; gap: 1px; }
   .mcp-meta b { color: var(--workspace-muted); font-size: 10px; font-weight: 700; }
   .mcp-meta em { color: var(--workspace-faint); font-size: 10px; font-style: normal; }
+  .mcp-login-pill { height: 22px; padding: 0 8px; display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; border: 1px solid color-mix(in srgb, #d0a142 46%, transparent); border-radius: 7px; color: #b57e1a; background: color-mix(in srgb, #d0a142 14%, transparent); font: 700 10px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
+  .mcp-login-pill:hover { background: color-mix(in srgb, #d0a142 22%, transparent); }
+  .mcp-login-pill.waiting { border-color: var(--workspace-line); color: var(--workspace-muted); background: var(--workspace-subtle); }
+  :global(.workspace.dark) .mcp-login-pill:not(.waiting) { color: #e8be63; }
+  .mcp-inline-spin { width: 9px; height: 9px; border: 1.5px solid color-mix(in srgb, currentColor 25%, transparent); border-top-color: currentColor; border-radius: 50%; animation: spin 720ms linear infinite; }
+  .mcp-inline-status { margin-left: 17px; padding: 5px 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-radius: 7px; background: var(--workspace-subtle); color: var(--workspace-muted); font: 600 10px/1.35 var(--lume-font-ui, Inter, sans-serif); }
+  .mcp-inline-status.status-succeeded { color: #3f9b69; background: color-mix(in srgb, #3f9b69 12%, transparent); }
+  .mcp-inline-status.status-failed { color: #c66762; background: color-mix(in srgb, #c66762 12%, transparent); }
+  .mcp-inline-status span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .mcp-inline-status button { padding: 1px 6px; border: 1px solid currentColor; border-radius: 5px; color: inherit; background: transparent; font: 700 9.5px/1.3 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
   .section-description { margin: -1px 0 3px; color: var(--workspace-muted); font-size: 10px; line-height: 1.45; }
   .empty-section { margin: 0; padding: 0 0 5px; color: var(--workspace-faint); font-size: 10px; line-height: 1.45; }
   .inspector-empty { margin: auto; padding: 24px; display: grid; justify-items: center; gap: 10px; color: var(--workspace-faint); font-size: 10px; text-align: center; }

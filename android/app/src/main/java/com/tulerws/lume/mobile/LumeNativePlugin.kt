@@ -1,8 +1,14 @@
 package com.tulerws.lume.mobile
 
+import android.Manifest
+import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
+import androidx.core.content.ContextCompat
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -23,10 +29,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
 import java.net.URI
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -35,6 +43,9 @@ import kotlin.math.min
 @CapacitorPlugin(name = "LumeNative")
 class LumeNativePlugin : Plugin() {
     private data class ConnectionConfig(
+        val id: String,
+        val name: String? = null,
+        val deviceName: String? = null,
         val gateway: String,
         val desktopId: String?,
         val deviceId: String,
@@ -42,6 +53,7 @@ class LumeNativePlugin : Plugin() {
         val relayUrl: String? = null,
         val relayRoom: String? = null,
         val relaySeed: String? = null,
+        val lastConnectedAt: Long = 0L,
     ) {
         val hasGateway: Boolean
             get() = gateway.startsWith("http")
@@ -84,6 +96,9 @@ class LumeNativePlugin : Plugin() {
     @Volatile
     private var appInForeground = true
 
+    @Volatile
+    private var lastLiveNotificationFingerprint = ""
+
     private var connectionGeneration = 0L
     private var reconnectAttempt = 0
     private var reconnectFuture: ScheduledFuture<*>? = null
@@ -109,6 +124,8 @@ class LumeNativePlugin : Plugin() {
     fun connect(call: PluginCall) {
         val gateway = call.getString("gateway")?.trim()?.trimEnd('/') ?: ""
         val desktopId = call.getString("desktopId")?.trim()?.takeIf(String::isNotEmpty)
+        val desktopName = call.getString("desktopName")?.trim()?.takeIf(String::isNotEmpty)
+        val deviceName = call.getString("deviceName")?.trim()?.takeIf(String::isNotEmpty)
         val deviceId = call.getString("deviceId")?.trim()
         val token = call.getString("token")?.trim()
         val relayUrl = call.getString("relayUrl")?.trim()?.trimEnd('/')?.takeIf(String::isNotEmpty)
@@ -135,17 +152,20 @@ class LumeNativePlugin : Plugin() {
                         relayUrl = relayUrl,
                         relayRoom = relayRoom,
                         relaySeed = relaySeed ?: existing?.relaySeed,
+                        name = desktopName,
+                        deviceName = deviceName,
+                        lastConnectedAt = System.currentTimeMillis(),
                     )
                     val (withSeed, _) = LumeRelayProtocol.ensureSeed(baseStored)
-                    val supplied = withSeed.toConnectionConfig()
-                    credentialStore.save(withSeed)
-                    supplied
+                    withSeed.toConnectionConfig()
+                    val saved = credentialStore.upsert(withSeed, setActive = true)
+                    saved.toConnectionConfig()
                 } else {
                     val stored = credentialStore.read()
                         ?: throw IllegalStateException("This phone is not paired with Lume.")
                     val (withSeed, _) = LumeRelayProtocol.ensureSeed(stored)
                     if (withSeed != stored) {
-                        runCatching { credentialStore.save(withSeed) }
+                        runCatching { credentialStore.upsert(withSeed, setActive = true) }
                     }
                     withSeed.toConnectionConfig()
                 }
@@ -164,6 +184,137 @@ class LumeNativePlugin : Plugin() {
                     error,
                 )
             }
+        }
+    }
+
+    @PluginMethod
+    fun connectSaved(call: PluginCall) {
+        val id = call.getString("id")?.trim()?.takeIf(String::isNotEmpty)
+        if (id == null) {
+            call.reject("A saved computer ID is required.", "INVALID_CONNECTION")
+            return
+        }
+        storageScope.launch {
+            try {
+                val selected = credentialStore.selectActive(id)
+                    ?: throw IllegalStateException("This saved computer is no longer stored on this phone.")
+                val (withSeed, _) = LumeRelayProtocol.ensureSeed(selected)
+                if (withSeed != selected) {
+                    runCatching { credentialStore.upsert(withSeed, setActive = true) }
+                }
+                val config = withSeed.toConnectionConfig()
+                restoreCachedSnapshot(config)
+                if (appInForeground) {
+                    LumeRealtimeService.stop(context)
+                    beginConnection(config, call)
+                } else {
+                    prepareBackgroundConnection(config, call)
+                }
+            } catch (error: Exception) {
+                rejectOnMain(
+                    call,
+                    error.message ?: "The saved Lume connection is unavailable.",
+                    "CREDENTIALS_UNAVAILABLE",
+                    error,
+                )
+            }
+        }
+    }
+
+    @PluginMethod
+    fun listSavedConnections(call: PluginCall) {
+        storageScope.launch {
+            try {
+                val store = credentialStore.readStore()
+                val connections = JSONArray()
+                for (item in store.profiles) {
+                    connections.put(savedConnectionJson(item))
+                }
+                val result = JSObject()
+                result.put("activeId", store.activeId ?: JSONObject.NULL)
+                result.put("autoConnect", store.autoConnect)
+                result.put("connections", connections)
+                resolveOnMain(call, result)
+            } catch (error: Exception) {
+                rejectOnMain(
+                    call,
+                    "Saved computers could not be read.",
+                    "CREDENTIALS_UNAVAILABLE",
+                    error,
+                )
+            }
+        }
+    }
+
+    @PluginMethod
+    fun renameSavedConnection(call: PluginCall) {
+        val id = call.getString("id")?.trim()?.takeIf(String::isNotEmpty)
+        val name = call.getString("name")?.trim()?.takeIf(String::isNotEmpty)
+        if (id == null || name == null) {
+            call.reject("A valid computer ID and name are required.", "INVALID_REQUEST")
+            return
+        }
+        storageScope.launch {
+            try {
+                val updated = credentialStore.rename(id, name)
+                val result = JSObject()
+                result.put("updated", updated)
+                resolveOnMain(call, result)
+            } catch (error: Exception) {
+                rejectOnMain(call, "Could not rename the saved computer.", "CREDENTIALS_UNAVAILABLE", error)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun removeSavedConnection(call: PluginCall) {
+        val id = call.getString("id")?.trim()?.takeIf(String::isNotEmpty)
+        if (id == null) {
+            call.reject("A saved computer ID is required.", "INVALID_REQUEST")
+            return
+        }
+        storageScope.launch {
+            try {
+                val wasActive = synchronized(lock) { desiredConfig?.id == id }
+                if (wasActive) disconnectInternal()
+                val removedDeviceId = credentialStore.remove(id)
+                if (wasActive && removedDeviceId != null) {
+                    runCatching { snapshotCache.clear() }
+                    runCatching { notifier.clear() }
+                }
+                val result = JSObject()
+                result.put("removed", removedDeviceId != null)
+                resolveOnMain(call, result)
+            } catch (error: Exception) {
+                rejectOnMain(call, "Could not remove the saved computer.", "CREDENTIALS_UNAVAILABLE", error)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun updateConnectionMetadata(call: PluginCall) {
+        val deviceId = call.getString("deviceId")?.trim()?.takeIf(String::isNotEmpty)
+        if (deviceId == null) {
+            call.resolve(JSObject().put("updated", false))
+            return
+        }
+        val desktopName = call.getString("desktopName")?.trim()?.takeIf(String::isNotEmpty)
+        val desktopId = call.getString("desktopId")?.trim()?.takeIf(String::isNotEmpty)
+        val deviceName = call.getString("deviceName")?.trim()?.takeIf(String::isNotEmpty)
+        storageScope.launch {
+            val updated = runCatching {
+                credentialStore.updateMetadata(deviceId, desktopName, desktopId, deviceName)
+            }.getOrDefault(false)
+            resolveOnMain(call, JSObject().put("updated", updated))
+        }
+    }
+
+    @PluginMethod
+    fun setAutoConnect(call: PluginCall) {
+        val enabled = call.getBoolean("enabled") ?: true
+        storageScope.launch {
+            runCatching { credentialStore.setAutoConnect(enabled) }
+            resolveOnMain(call, JSObject().put("autoConnect", enabled))
         }
     }
 
@@ -238,7 +389,10 @@ class LumeNativePlugin : Plugin() {
     @PluginMethod
     fun disconnect(call: PluginCall) {
         disconnectInternal()
-        call.resolve(statusPayload())
+        storageScope.launch {
+            runCatching { credentialStore.selectActive(null) }
+            resolveOnMain(call, statusPayload())
+        }
     }
 
     @PluginMethod
@@ -258,17 +412,99 @@ class LumeNativePlugin : Plugin() {
         if (appInForeground || !notificationsEnabled || !backgroundEnabled || desiredConfig == null) {
             LumeRealtimeService.stop(context)
         }
+        syncForegroundLiveNotification(force = true)
         call.resolve(statusPayload())
+    }
+
+    @PluginMethod
+    fun consumePendingSession(call: PluginCall) {
+        val sessionId = extractSessionIdFromIntent(activity?.intent)
+        val result = JSObject()
+        if (sessionId != null) {
+            result.put("sessionId", sessionId)
+        }
+        call.resolve(result)
+    }
+
+    override fun handleOnNewIntent(intent: Intent) {
+        super.handleOnNewIntent(intent)
+        val sessionId = extractSessionIdFromIntent(intent) ?: return
+        emit("openSession", JSONObject().put("sessionId", sessionId))
+    }
+
+    private fun extractSessionIdFromIntent(intent: Intent?): String? {
+        if (intent == null || intent.action != MainActivity.ACTION_OPEN_SESSION) return null
+        val sessionId = intent.getStringExtra(MainActivity.EXTRA_SESSION_ID)
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+        intent.action = null
+        intent.removeExtra(MainActivity.EXTRA_SESSION_ID)
+        return sessionId
+    }
+
+    private fun syncForegroundLiveNotification(force: Boolean = false) {
+        val enabled = LumeNativePreferences.notificationsEnabled(context) &&
+            LumeNativePreferences.backgroundEnabled(context) &&
+            desiredConfig != null
+        if (!enabled) {
+            if (lastLiveNotificationFingerprint.isNotEmpty() || force) {
+                lastLiveNotificationFingerprint = ""
+                LumeRealtimeService.cancelLiveNotification(context)
+            }
+            return
+        }
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val online = connectionState == "connected"
+        val badge = when {
+            !online -> if (Locale.getDefault().language.lowercase().startsWith("pt")) "Reconectando" else "Reconnecting"
+            activeTransport == "relay" -> "Relay"
+            else -> "LAN"
+        }
+        val model = LumeLiveNotificationParser.build(
+            snapshot = if (online) latestSnapshot else null,
+            connectionDetail = if (online) "" else badge,
+            connectionBadge = badge,
+            isOnline = online,
+            language = Locale.getDefault().language,
+        )
+        if (!force && model.fingerprint == lastLiveNotificationFingerprint) return
+        lastLiveNotificationFingerprint = model.fingerprint
+        runCatching {
+            LumeRealtimeService.ensureServiceChannel(context)
+            val notification = LumeLiveNotificationBuilder.build(
+                context = context.applicationContext,
+                channelId = LumeRealtimeService.SERVICE_CHANNEL_ID,
+                notificationId = LumeRealtimeService.NOTIFICATION_ID,
+                model = model,
+            )
+            context.applicationContext
+                .getSystemService(NotificationManager::class.java)
+                ?.notify(LumeRealtimeService.NOTIFICATION_ID, notification)
+        }
     }
 
     @PluginMethod
     fun getStoredConnection(call: PluginCall) {
         storageScope.launch {
             try {
-                val credentials = credentialStore.read()
+                val store = credentialStore.readStore()
+                val credentials = store.activeProfile()
                 val result = JSObject()
                 result.put("paired", credentials != null)
+                result.put("autoConnect", store.autoConnect)
+                result.put("hasSaved", store.profiles.isNotEmpty())
                 if (credentials != null) {
+                    result.put("id", credentials.id)
+                    if (credentials.name != null) result.put("desktopName", credentials.name)
+                    if (credentials.deviceName != null) result.put("deviceName", credentials.deviceName)
                     result.put("gateway", credentials.gateway)
                     if (credentials.desktopId != null) {
                         result.put("desktopId", credentials.desktopId)
@@ -427,6 +663,10 @@ class LumeNativePlugin : Plugin() {
                     try {
                         val outer = JSONObject(response.body.string())
                         if (!response.isSuccessful) {
+                            val outerCode = outer.optJSONObject("error")?.optString("code")
+                            if (response.code == 401 && outerCode in PERMANENT_AUTH_ERROR_CODES) {
+                                markDeviceRevoked(config)
+                            }
                             val message = outer.optJSONObject("error")?.optString("message")
                                 ?: "Lume returned ${response.code}."
                             rejectOnMain(pluginCall, message, "REQUEST_FAILED")
@@ -444,7 +684,10 @@ class LumeNativePlugin : Plugin() {
                         val status = secureResponse.optInt("status", 500)
                         val responseBody = secureResponse.optJSONObject("body") ?: JSONObject()
                         if (status !in 200..299) {
-                            if (status == 401) invalidateCredentials()
+                            val innerCode = responseBody.optJSONObject("error")?.optString("code")
+                            if (status == 401 && innerCode in PERMANENT_AUTH_ERROR_CODES) {
+                                markDeviceRevoked(config)
+                            }
                             val message = responseBody.optJSONObject("error")?.optString("message")
                                 ?: "Lume returned $status."
                             rejectOnMain(pluginCall, message, "REQUEST_FAILED")
@@ -474,7 +717,7 @@ class LumeNativePlugin : Plugin() {
                 resolveOnMain(pluginCall, JSObject(responseBody.toString()))
             },
             onFailure = { status, message, code ->
-                if (status == 401 && code != "relay_unauthorized") invalidateCredentials()
+                if (status == 401 && code in PERMANENT_AUTH_ERROR_CODES) markDeviceRevoked()
                 rejectOnMain(pluginCall, message, "REQUEST_FAILED")
             },
         )
@@ -488,6 +731,7 @@ class LumeNativePlugin : Plugin() {
             resumeForegroundConnection(config)
             maybeReturnToLan(config)
         }
+        syncForegroundLiveNotification(force = true)
     }
 
     private fun maybeReturnToLan(config: ConnectionConfig) {
@@ -710,6 +954,7 @@ class LumeNativePlugin : Plugin() {
                     if (!isCurrent(config, generation)) return
                     latestSnapshot = snapshot
                     notifier.observe(snapshot)
+                    syncForegroundLiveNotification()
                     persistSnapshot(config.deviceId, snapshot)
                     emit(
                         "sessionSnapshot",
@@ -725,6 +970,7 @@ class LumeNativePlugin : Plugin() {
                     latestSnapshot = snapshot
                     notifier.observeEvents(events)
                     notifier.observe(snapshot)
+                    syncForegroundLiveNotification()
                     persistSnapshot(config.deviceId, snapshot)
                     emit(
                         "sessionDelta",
@@ -742,8 +988,8 @@ class LumeNativePlugin : Plugin() {
                     fromRelay: Boolean,
                 ) {
                     if (!isCurrent(config, generation)) return
-                    if (unauthorized && !fromRelay) {
-                        invalidateCredentials(config, generation)
+                    if (unauthorized && !fromRelay && code == "unauthorized") {
+                        markDeviceRevoked(config, generation)
                     } else {
                         emit(
                             "streamError",
@@ -861,8 +1107,8 @@ class LumeNativePlugin : Plugin() {
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            if (code == 1008 && reason == "authentication_failed") {
-                invalidateCredentials(config, generation)
+            if (code == 1008 && reason == "device_revoked") {
+                markDeviceRevoked(config, generation)
             }
             webSocket.close(1000, null)
         }
@@ -872,11 +1118,7 @@ class LumeNativePlugin : Plugin() {
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (response?.code == 401 || response?.code == 403) {
-                invalidateCredentials(config, generation)
-            } else {
-                scheduleReconnect(config, generation, t.message, fromRelay = false)
-            }
+            scheduleReconnect(config, generation, t.message, fromRelay = false)
         }
     }
 
@@ -924,6 +1166,7 @@ class LumeNativePlugin : Plugin() {
                 val snapshot = message.getJSONObject("snapshot")
                 latestSnapshot = snapshot
                 notifier.observe(snapshot)
+                syncForegroundLiveNotification()
                 persistSnapshot(config.deviceId, snapshot)
                 emit(
                     "sessionSnapshot",
@@ -939,6 +1182,7 @@ class LumeNativePlugin : Plugin() {
                 latestSnapshot = snapshot
                 notifier.observeEvents(message.optJSONArray("events"))
                 notifier.observe(snapshot)
+                syncForegroundLiveNotification()
                 persistSnapshot(config.deviceId, snapshot)
                 emit(
                     "sessionDelta",
@@ -1087,35 +1331,57 @@ class LumeNativePlugin : Plugin() {
             lastDiscoveryAt = 0
             connectionState = "disconnected"
         }
-        if (stopBackgroundService) LumeRealtimeService.stop(context)
+        if (stopBackgroundService) {
+            LumeRealtimeService.stop(context)
+            lastLiveNotificationFingerprint = ""
+            LumeRealtimeService.cancelLiveNotification(context)
+        }
         emitConnectionState()
     }
 
-    private fun invalidateCredentials(
+    private fun markDeviceRevoked(
         config: ConnectionConfig? = desiredConfig,
         generation: Long = connectionGeneration,
     ) {
         if (config != null && !isCurrent(config, generation)) return
+        val active = config ?: desiredConfig
         disconnectInternal()
-        storageScope.launch {
-            runCatching { credentialStore.clear() }
-            runCatching { snapshotCache.clear() }
-            runCatching { notifier.clear() }
+        if (active != null) {
+            storageScope.launch {
+                runCatching { credentialStore.markRevoked(active.deviceId) }
+                runCatching { snapshotCache.clear() }
+                runCatching { notifier.clear() }
+            }
         }
         emit(
             "streamError",
             JSONObject()
                 .put("code", "authentication_failed")
-                .put("message", "Pair this phone with Lume again.")
+                .put("profileId", active?.id ?: JSONObject.NULL)
+                .put("deviceId", active?.deviceId ?: JSONObject.NULL)
+                .put("message", "This device was revoked on your computer. Scan a new QR code to pair again.")
                 .put("retryable", false),
         )
     }
+
+    private fun savedConnectionJson(credentials: LumeStoredCredentials): JSONObject = JSONObject()
+        .put("id", credentials.id)
+        .put("name", credentials.name ?: JSONObject.NULL)
+        .put("deviceName", credentials.deviceName ?: JSONObject.NULL)
+        .put("gateway", credentials.gateway)
+        .put("desktopId", credentials.desktopId ?: JSONObject.NULL)
+        .put("deviceId", credentials.deviceId)
+        .put("relayUrl", credentials.relayUrl ?: JSONObject.NULL)
+        .put("relayRoom", credentials.relayRoom ?: JSONObject.NULL)
+        .put("lastConnectedAt", credentials.lastConnectedAt)
+        .put("revoked", credentials.revoked)
 
     private fun setConnectionState(value: String) {
         synchronized(lock) {
             connectionState = value
         }
         emitConnectionState()
+        if (appInForeground) syncForegroundLiveNotification()
     }
 
     private suspend fun restoreCachedSnapshot(config: ConnectionConfig) {
@@ -1260,9 +1526,16 @@ class LumeNativePlugin : Plugin() {
         relayUrl = relayUrl,
         relayRoom = relayRoom,
         relaySeed = relaySeed,
+        id = id,
+        name = name,
+        deviceName = deviceName,
+        lastConnectedAt = lastConnectedAt,
     )
 
     private fun LumeStoredCredentials.toConnectionConfig() = ConnectionConfig(
+        id = id,
+        name = name,
+        deviceName = deviceName,
         gateway = gateway,
         desktopId = desktopId,
         deviceId = deviceId,
@@ -1270,6 +1543,7 @@ class LumeNativePlugin : Plugin() {
         relayUrl = relayUrl,
         relayRoom = relayRoom,
         relaySeed = relaySeed,
+        lastConnectedAt = lastConnectedAt,
     ).also(::validateConfig)
 
     private fun isAllowedApiPath(path: String): Boolean {
@@ -1311,6 +1585,7 @@ class LumeNativePlugin : Plugin() {
         const val REALTIME_PATH = "/api/v1/ws"
         const val REALTIME_SUBPROTOCOL = "lume.hub.v1"
         const val DISCOVERY_INTERVAL_MS = 15_000L
+        val PERMANENT_AUTH_ERROR_CODES = setOf("invalid_device", "invalid_token")
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

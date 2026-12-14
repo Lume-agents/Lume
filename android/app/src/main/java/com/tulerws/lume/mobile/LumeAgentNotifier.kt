@@ -114,11 +114,16 @@ internal class LumeAgentNotifier(context: Context) {
 
     private fun notifyTransition(session: JSONObject, status: String, questionId: String?) {
         if (!LumeNativePreferences.notificationsEnabled(applicationContext)) return
+        val pt = Locale.getDefault().language.lowercase().startsWith("pt")
         val body = when (status) {
-            "permission_required" -> "Needs a permission decision."
-            "waiting_for_input" -> if (questionId != null) "Is waiting for your answer." else return
-            "completed" -> "Finished a task."
-            "failed" -> "Reported an error."
+            "permission_required" -> if (pt) "Precisa de uma decisão de permissão." else "Needs a permission decision."
+            "waiting_for_input" -> if (questionId != null) {
+                if (pt) "Está esperando a sua resposta." else "Is waiting for your answer."
+            } else {
+                return
+            }
+            "completed" -> if (pt) "Terminou uma tarefa." else "Finished a task."
+            "failed" -> if (pt) "Relatou um erro." else "Reported an error."
             else -> return
         }
         if (
@@ -132,11 +137,29 @@ internal class LumeAgentNotifier(context: Context) {
         }
         ensureChannel()
         val sessionId = session.optString("id")
-        val agent = session.optString("agentLabel", "AI agent")
-        val project = session.optString("project")
-        val detail = if (project.isBlank()) body else "$body · $project"
+        val title = LumeLiveNotificationParser.sessionDisplayName(session)
+        val subtitle = LumeLiveNotificationParser.sessionSubtitle(session)
+        val detail = if (subtitle.isBlank() || subtitle.equals(title, ignoreCase = true)) {
+            body
+        } else {
+            "$body · $subtitle"
+        }
+        val avatarSeed = LumeLiveNotificationParser.sessionAvatarSeed(session, sessionId)
+        val badgeColor = when (status) {
+            "permission_required", "waiting_for_input" -> Color.rgb(229, 155, 58)
+            "completed" -> Color.rgb(79, 179, 127)
+            "failed" -> Color.rgb(216, 110, 102)
+            else -> Color.rgb(91, 166, 232)
+        }
+        val avatarPx = (48f * applicationContext.resources.displayMetrics.density.coerceAtLeast(1f))
+            .toInt()
+            .coerceIn(72, 160)
+        val avatarBitmap = LumeThreadAvatar.renderBitmap(avatarSeed, avatarPx, badgeColor)
+
         val notificationKey = "$sessionId:$status:${questionId.orEmpty()}"
         val intent = Intent(applicationContext, MainActivity::class.java)
+            .setAction(MainActivity.ACTION_OPEN_SESSION)
+            .putExtra(MainActivity.EXTRA_SESSION_ID, sessionId)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val pendingIntent = PendingIntent.getActivity(
             applicationContext,
@@ -146,8 +169,9 @@ internal class LumeAgentNotifier(context: Context) {
         )
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_lume_notification)
+            .setLargeIcon(avatarBitmap)
             .setColor(Color.rgb(104, 184, 135))
-            .setContentTitle(agent)
+            .setContentTitle(title)
             .setContentText(detail)
             .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
             .setContentIntent(pendingIntent)

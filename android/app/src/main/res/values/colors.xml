@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="notif_ink">#122019</color>
+    <color name="notif_muted">#54685E</color>
+    <color name="notif_accent">#359A66</color>
+    <color name="notif_row_bg">#12122019</color>
+    <color name="notif_row_stroke">#1A122019</color>
+    <color name="notif_pill_conn_bg">#16122019</color>
+    <color name="notif_pill_running_bg">#1F2E7AC9</color>
+    <color name="notif_pill_running_text">#1D65B3</color>
+    <color name="notif_pill_attention_bg">#24D4841C</color>
+    <color name="notif_pill_attention_text">#A8620B</color>
+    <color name="notif_overflow_bg">#1F359A66</color>
+    <color name="notif_overflow_text">#1F6B44</color>
+    <color name="notif_dot_live">#37A86E</color>
+    <color name="notif_dot_attention">#D9861C</color>
+    <color name="notif_dot_offline">#8C9992</color>
+</resources>

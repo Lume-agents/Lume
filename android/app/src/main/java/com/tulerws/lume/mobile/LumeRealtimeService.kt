@@ -26,6 +26,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.net.URI
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -58,6 +59,11 @@ internal class LumeRealtimeService : Service() {
     private var receivedSequence = 0L
     private var discoveryInProgress = false
     private var lastDiscoveryAt = 0L
+    @Volatile private var latestSnapshot: JSONObject? = null
+    @Volatile private var connectionDetail: String = ""
+    @Volatile private var connectionBadge: String = "Lume"
+    @Volatile private var connectionOnline: Boolean = false
+    @Volatile private var lastNotificationFingerprint: String = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -65,7 +71,14 @@ internal class LumeRealtimeService : Service() {
         snapshotCache = LumeSnapshotCache(applicationContext)
         discovery = LumeDiscovery(applicationContext)
         notifier = LumeAgentNotifier(applicationContext)
-        startForeground(NOTIFICATION_ID, serviceNotification("Starting secure monitoring…"))
+        startForeground(
+            NOTIFICATION_ID,
+            buildLiveNotification(
+                detail = tr("Starting secure monitoring…", "Iniciando monitoramento seguro…"),
+                badge = tr("Connecting", "Conectando"),
+                online = false,
+            ),
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -78,6 +91,15 @@ internal class LumeRealtimeService : Service() {
             if (stored == null) {
                 stopSelf()
             } else {
+                // Seed the custom live notification immediately from the last cached snapshot
+                // so running agents and avatars appear with zero blank flash on background transition.
+                runCatching { snapshotCache.read(stored.deviceId) }.getOrNull()?.let { restored ->
+                    runCatching { JSONObject(restored.json) }.getOrNull()?.let { cached ->
+                        latestSnapshot = cached
+                        val initialBadge = if (stored.hasRelay && !stored.hasGateway) "Relay" else "LAN"
+                        refreshLiveNotification(badge = initialBadge, online = true)
+                    }
+                }
                 beginConnection(stored)
             }
         }
@@ -122,7 +144,11 @@ internal class LumeRealtimeService : Service() {
             receivedSequence = 0
             discoveryInProgress = false
         }
-        updateForeground("Connecting to Lume…")
+        updateForeground(
+            detail = tr("Connecting to Lume…", "Conectando ao Lume…"),
+            badge = tr("Connecting", "Conectando"),
+            online = false,
+        )
         openConnection(next, nextGeneration, preferRelay = !next.hasGateway)
     }
 
@@ -186,12 +212,18 @@ internal class LumeRealtimeService : Service() {
                         reconnectFuture = null
                         discoveryInProgress = false
                     }
-                    updateForeground("Monitoring your Lume agents (Relay)")
+                    updateForeground(
+                        detail = tr("Monitoring your Lume agents (Relay)", "Monitorando seus agentes (Relay)"),
+                        badge = "Relay",
+                        online = true,
+                    )
                 }
 
                 override fun onSnapshot(snapshot: JSONObject, sequence: Long) {
                     if (!isCurrent(config, activeGeneration)) return
+                    latestSnapshot = snapshot
                     notifier.observe(snapshot)
+                    refreshLiveNotification(badge = "Relay", online = true)
                     val serialized = snapshot.toString()
                     scope.launch {
                         runCatching { snapshotCache.save(config.deviceId, serialized) }
@@ -200,8 +232,10 @@ internal class LumeRealtimeService : Service() {
 
                 override fun onUpdate(snapshot: JSONObject, events: org.json.JSONArray?) {
                     if (!isCurrent(config, activeGeneration)) return
+                    latestSnapshot = snapshot
                     notifier.observeEvents(events)
                     notifier.observe(snapshot)
+                    refreshLiveNotification(badge = "Relay", online = true)
                     val serialized = snapshot.toString()
                     scope.launch {
                         runCatching { snapshotCache.save(config.deviceId, serialized) }
@@ -216,7 +250,11 @@ internal class LumeRealtimeService : Service() {
                 ) {
                     if (!isCurrent(config, activeGeneration)) return
                     if (unauthorized && !fromRelay) {
-                        updateForeground("Pair this phone with Lume again.")
+                        updateForeground(
+                            detail = tr("Pair this phone with Lume again.", "Pareie este celular com o Lume novamente."),
+                            badge = tr("Offline", "Offline"),
+                            online = false,
+                        )
                         stopSelf()
                     }
                 }
@@ -232,7 +270,14 @@ internal class LumeRealtimeService : Service() {
                 override fun onNodePresence(online: Boolean) {
                     if (!isCurrent(config, activeGeneration)) return
                     if (!online) {
-                        updateForeground("Computer offline on Relay…")
+                        latestSnapshot = null
+                        updateForeground(
+                            detail = tr("Computer offline on Relay…", "Computador offline no Relay…"),
+                            badge = "Offline",
+                            online = false,
+                        )
+                    } else {
+                        refreshLiveNotification(badge = "Relay", online = true)
                     }
                 }
             },
@@ -293,7 +338,7 @@ internal class LumeRealtimeService : Service() {
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            if (code == 1008 && reason == "authentication_failed") {
+            if (code == 1008 && reason == "device_revoked") {
                 updateForeground("Pair this phone with Lume again.")
                 stopSelf()
             }
@@ -347,13 +392,19 @@ internal class LumeRealtimeService : Service() {
                     reconnectFuture = null
                     discoveryInProgress = false
                 }
-                updateForeground("Monitoring your Lume agents")
+                updateForeground(
+                    detail = tr("Monitoring your Lume agents", "Monitorando seus agentes"),
+                    badge = "LAN",
+                    online = true,
+                )
             }
 
             "snapshot", "update" -> {
                 val snapshot = message.getJSONObject("snapshot")
+                latestSnapshot = snapshot
                 if (message.optString("type") == "update") notifier.observeEvents(message.optJSONArray("events"))
                 notifier.observe(snapshot)
+                refreshLiveNotification(badge = "LAN", online = true)
                 scope.launch {
                     runCatching { snapshotCache.save(config.deviceId, snapshot.toString()) }
                 }
@@ -400,12 +451,22 @@ internal class LumeRealtimeService : Service() {
             }
         }
         if (immediateRelayFallback) {
-            updateForeground("Connecting via Relay…")
+            updateForeground(
+                detail = tr("Connecting via Relay…", "Conectando via Relay…"),
+                badge = "Relay",
+                online = false,
+            )
             openConnection(config, activeGeneration, preferRelay = true)
             return
         }
         updateForeground(
-            if (shouldDiscover) "Finding this Lume desktop…" else "Reconnecting to Lume…",
+            detail = if (shouldDiscover) {
+                tr("Finding this Lume desktop…", "Procurando este computador…")
+            } else {
+                tr("Reconnecting to Lume…", "Reconectando ao Lume…")
+            },
+            badge = tr("Reconnecting", "Reconectando"),
+            online = false,
         )
         if (shouldDiscover) discoverGateway(config, activeGeneration)
     }
@@ -460,45 +521,55 @@ internal class LumeRealtimeService : Service() {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }.getOrDefault(true)
 
-    private fun updateForeground(detail: String) {
+    private fun tr(english: String, portuguese: String): String =
+        if (Locale.getDefault().language.lowercase().startsWith("pt")) portuguese else english
+
+    private fun updateForeground(
+        detail: String,
+        badge: String = connectionBadge,
+        online: Boolean = connectionOnline,
+    ) {
+        val notification = buildLiveNotification(detail, badge, online, force = false) ?: return
         val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, serviceNotification(detail))
+        manager.notify(NOTIFICATION_ID, notification)
     }
 
-    private fun serviceNotification(detail: String): Notification {
-        ensureServiceChannel()
-        val intent = Intent(this, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val pendingIntent = PendingIntent.getActivity(
-            this,
-            NOTIFICATION_ID,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        return NotificationCompat.Builder(this, SERVICE_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_lume_notification)
-            .setColor(Color.rgb(104, 184, 135))
-            .setContentTitle("Lume background monitoring")
-            .setContentText(detail)
-            .setContentIntent(pendingIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
+    private fun refreshLiveNotification(badge: String, online: Boolean) {
+        val notification = buildLiveNotification(connectionDetail, badge, online, force = false) ?: return
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, notification)
     }
+
+    private fun buildLiveNotification(
+        detail: String,
+        badge: String,
+        online: Boolean,
+        force: Boolean,
+    ): Notification? {
+        ensureServiceChannel()
+        connectionDetail = detail
+        connectionBadge = badge
+        connectionOnline = online
+        val model = LumeLiveNotificationParser.build(
+            snapshot = if (online) latestSnapshot else null,
+            connectionDetail = detail,
+            connectionBadge = badge,
+            isOnline = online,
+            language = Locale.getDefault().language,
+        )
+        if (!force && model.fingerprint == lastNotificationFingerprint) return null
+        lastNotificationFingerprint = model.fingerprint
+        return LumeLiveNotificationBuilder.build(this, SERVICE_CHANNEL_ID, NOTIFICATION_ID, model)
+    }
+
+    private fun buildLiveNotification(
+        detail: String,
+        badge: String,
+        online: Boolean,
+    ): Notification = buildLiveNotification(detail, badge, online, force = true)!!
 
     private fun ensureServiceChannel() {
-        val manager = getSystemService(NotificationManager::class.java)
-        val channel = NotificationChannel(
-            SERVICE_CHANNEL_ID,
-            "Background monitoring",
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = "Keeps the secure local connection active when Lume is closed"
-            setShowBadge(false)
-        }
-        manager.createNotificationChannel(channel)
+        ensureServiceChannel(this)
     }
 
     private fun realtimeUrl(gateway: String): String {
@@ -514,11 +585,32 @@ internal class LumeRealtimeService : Service() {
     }
 
     companion object {
-        private const val NOTIFICATION_ID = 6200
-        private const val SERVICE_CHANNEL_ID = "lume-background-monitoring"
+        internal const val NOTIFICATION_ID = 6200
+        internal const val SERVICE_CHANNEL_ID = "lume-background-monitoring"
         private const val REALTIME_PATH = "/api/v1/ws"
         private const val REALTIME_SUBPROTOCOL = "lume.hub.v1"
         private const val DISCOVERY_INTERVAL_MS = 15_000L
+
+        internal fun ensureServiceChannel(context: Context) {
+            val manager = context.applicationContext.getSystemService(NotificationManager::class.java)
+            val channel = NotificationChannel(
+                SERVICE_CHANNEL_ID,
+                "Background monitoring",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Live status of your running Lume agents"
+                setShowBadge(false)
+            }
+            manager.createNotificationChannel(channel)
+        }
+
+        internal fun cancelLiveNotification(context: Context) {
+            runCatching {
+                context.applicationContext
+                    .getSystemService(NotificationManager::class.java)
+                    ?.cancel(NOTIFICATION_ID)
+            }
+        }
 
         fun start(context: Context): Result<Unit> = runCatching {
             ContextCompat.startForegroundService(

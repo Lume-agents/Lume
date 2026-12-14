@@ -7,6 +7,10 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     public static final String ACTION_OPEN_UPDATE =
         "com.tulerws.lume.mobile.action.OPEN_UPDATE";
+    public static final String ACTION_OPEN_SESSION =
+        "com.tulerws.lume.mobile.action.OPEN_SESSION";
+    public static final String EXTRA_SESSION_ID =
+        "com.tulerws.lume.mobile.extra.SESSION_ID";
 
     @Override
     public void onCreate(Bundle savedInstanceState) {

@@ -1,29 +1,92 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { fade, fly, slide } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import type { HubSession } from "$lib/hubProtocol";
+  import type { ContextCompactionSettings, SessionNote } from "$lib/domain";
   import { displayText } from "$lib/i18n";
   import LumeIcon from "$lib/LumeIcon.svelte";
+  import BrandIcon from "$lib/BrandIcon.svelte";
   import FileTypeIcon from "$lib/FileTypeIcon.svelte";
-  import { agentSlashCommands, filterSlashCommands, slashCommandQuery, slashCommandText, type SlashCommand } from "$lib/slashCommands";
+  import ThreadAvatar from "$lib/ThreadAvatar.svelte";
+  import RichPromptEditor from "$lib/RichPromptEditor.svelte";
+  import {
+    extractFilePaths,
+    extractMentionedChats,
+    type InlineChatChip,
+    type InlinePromptChip,
+  } from "$lib/richPromptModel";
+  import {
+    agentSlashCommands,
+    displayCommandPrefix,
+    filterSlashCommands,
+    findSlashCommand,
+    normalizeCommandForCli,
+    slashCommandQuery,
+    slashCommandText,
+    type SlashCommand,
+  } from "$lib/slashCommands";
+  import {
+    chatMentionHandle,
+    mentionAtCaret,
+    normalizeFileTriggerForCli,
+    noteMentionQuery,
+    parentMention,
+    type MentionQuery,
+  } from "$lib/promptMentions";
+  import {
+    parsePromptIntent,
+    promptIntentLabel,
+    promptWithIntent,
+    type PromptIntent,
+  } from "$lib/promptIntent";
+  import { sessionContextUsage } from "$lib/contextUsage";
+  import {
+    clampCodexCompactPercent,
+    clampTokenThreshold,
+    formatTokenThreshold,
+    MAX_CONTEXT_TOKEN_THRESHOLD,
+    MIN_CONTEXT_TOKEN_THRESHOLD,
+    normalizeContextCompaction,
+    shouldShowHeavyContextWarning,
+  } from "$lib/contextCompaction";
   import type { CodexThreadModelSettings, PathMention } from "$lib/lume";
-  import type { MobileClient } from "./client.svelte";
+  import { sessionName, type MobileClient } from "./client.svelte";
   import { MAX_IMAGES, clipboardImageFiles, prepareImage, readNativeClipboardImage, type PreparedImage } from "./images";
+  import MobileMcpSheet from "./MobileMcpSheet.svelte";
 
   let { client, session }: { client: MobileClient; session: HubSession } = $props();
 
-  let textarea = $state<HTMLTextAreaElement | null>(null);
+  let editor = $state<RichPromptEditor | null>(null);
   let fileInput = $state<HTMLInputElement | null>(null);
+  let plusMenuWrap = $state<HTMLElement | null>(null);
   let takeover = $state(false);
   let selections = $state<Record<string, string>>({});
   let answering = $state(false);
   let deciding = $state<string | null>(null);
+
+  // Menus, sheets & composer tools
+  let plusMenuOpen = $state(false);
+  let mcpSheetOpen = $state(false);
+  let compactStarting = $state(false);
+  let heavyDismissed = $state<Record<string, number>>({});
+  let promptIntent = $state<PromptIntent | null>(null);
+
+  // Commands
   let commands = $state<SlashCommand[]>([]);
   let commandsFor = "";
-  let mentions = $state<PathMention[]>([]);
-  // Raw, so the debounced search can tell whether its token is still the current one.
-  let mention = $state.raw<{ start: number; end: number; query: string } | null>(null);
+  let slashMenuDismissed = $state(false);
+
+  // Inline chips & mentions (`@` chats, `#` files, `#note:` notes)
+  let mentionedChats = $state<InlineChatChip[]>([]);
+  let selectedFileMentions = $state<string[]>([]);
+  let activeMention = $state.raw<MentionQuery | null>(null);
+  let pathResults = $state<PathMention[]>([]);
+  let noteResults = $state<SessionNote[]>([]);
   let mentionTimer: ReturnType<typeof setTimeout> | undefined;
+  let mentionRequest = 0;
+
+  // Model & effort picker
   let models = $state<CodexThreadModelSettings | null>(null);
   let modelSheet = $state(false);
   let pickedModel = $state("");
@@ -33,7 +96,11 @@
   const id = $derived(session.id);
   const draft = $derived(client.drafts[id] ?? "");
   const attached = $derived(client.attachments[id] ?? []);
+  const attachedNotes = $derived(client.attachedNotes[id] ?? []);
   const sending = $derived(Boolean(client.sending[id]));
+  const triggers = $derived(client.desktopComposerTriggers);
+  const compaction = $derived(normalizeContextCompaction(client.desktopContextCompaction));
+
   const canPrompt = $derived(Boolean(client.canPrompt(session)));
   const canTakeControl = $derived(client.scopes.includes("prompt") && Boolean(session.capabilities?.canTakeControl));
   const canAttach = $derived(canPrompt && Boolean(session.capabilities?.canAttachImages));
@@ -42,24 +109,155 @@
   const delivery = $derived(client.deliveries[id] ?? "queue");
   const question = $derived(session.pendingQuestion);
   const permission = $derived(session.pendingPermission);
-  const canSend = $derived(!sending && (draft.trim().length > 0 || attached.length > 0) && (!running || deliveries.length > 0 || canTakeControl));
+  const supportsMcp = $derived(["codex", "claude_code", "opencode", "antigravity"].includes(session.agent) && session.source !== "web");
+  const antigravityCompacts = $derived(session.agent === "antigravity" && session.controlOrigin === "lume" && session.source === "desktop");
+  const compactsHeavyChats = $derived(session.agent === "claude_code" || antigravityCompacts);
+  const warnsHeavyChats = $derived(compactsHeavyChats || (session.agent === "codex" && session.source !== "web" && !session.remote));
+  const supportsCompact = $derived(
+    session.agent === "claude_code" || session.agent === "omp" || session.agent === "codex" || antigravityCompacts,
+  );
+  const hasQueuedPrompts = $derived(
+    (session.activities ?? []).some((activity) => ["queued_prompt", "codex_queued_prompt"].includes(activity.kind) && activity.status === "waiting"),
+  );
+  const isCompactPrompt = (text?: string | null) => /^\/compact(?:\s|$)/i.test((text ?? "").trim());
+  const compacting = $derived(
+    compactStarting || (running && isCompactPrompt((session.activities ?? []).findLast((activity) => activity.kind === "prompt")?.detail)),
+  );
+  const canCompact = $derived(Boolean(
+    session.controlOrigin === "lume"
+    && !compactStarting
+    && !hasQueuedPrompts
+    && client.scopes.includes("prompt")
+    && (session.agent === "omp"
+      ? session.status === "completed" && session.capabilities?.canPrompt
+      : session.agent === "claude_code" || antigravityCompacts || (session.agent === "codex" && session.source !== "web" && !session.remote))
+    && (session.agent === "omp" || (canPrompt && !running && !sending)),
+  ));
+
+  const contextUsage = $derived(sessionContextUsage(session, compaction.warningTokens));
+  const contextTokens = $derived(contextUsage?.tokens ?? 0);
+  const contextPercent = $derived(contextUsage?.percent ?? 0);
+  const contextLevel = $derived(contextUsage?.level ?? "ok");
+  const heavyContext = $derived(shouldShowHeavyContextWarning({
+    eligible: warnsHeavyChats,
+    compacting,
+    contextTokens,
+    warningTokens: compaction.warningTokens,
+    dismissedAtTokens: heavyDismissed[session.id],
+  }));
+
+  const directMentionTargets = $derived(mentionedChats.filter((chat) => chat.mode === "direct"));
+  const canSend = $derived(
+    !sending
+    && (draft.trim().length > 0 || attached.length > 0 || attachedNotes.length > 0)
+    && (directMentionTargets.length > 0 || !running || deliveries.length > 0 || canTakeControl),
+  );
   const placeholder = $derived(question
     ? client.tr("Answer or option number", "Resposta ou número da opção")
-    : canTakeControl ? client.tr("Take control and continue", "Assumir e continuar")
-    : running ? (delivery === "steer" ? client.tr("Steer this turn", "Direcionar este turno") : client.tr("Next prompt", "Próximo prompt"))
-    : client.tr("Message", "Mensagem"));
+    : directMentionTargets.length > 0
+      ? client.tr(`Send directly to ${directMentionTargets.map((item) => item.name).join(", ")}…`, `Enviar direto para ${directMentionTargets.map((item) => item.name).join(", ")}…`)
+      : canTakeControl ? client.tr("Take control and continue", "Assumir e continuar")
+      : running ? (delivery === "steer" ? client.tr("Steer this turn", "Direcionar este turno") : client.tr("Next prompt", "Próximo prompt"))
+      : client.tr("Message", "Mensagem"));
 
-  const slashQuery = $derived(slashCommandQuery(draft));
-  const shownCommands = $derived(filterSlashCommands(commands, slashQuery).slice(0, 30));
+  const knownInlineChats = $derived<Omit<InlineChatChip, "id">[]>(
+    client.orderedSessions
+      .filter((candidate) => candidate.id !== id)
+      .map((candidate) => {
+        const name = sessionName(candidate);
+        return {
+          kind: "chat",
+          sessionId: candidate.id,
+          name,
+          seed: candidate.nativeSessionId || candidate.sessionName || candidate.id,
+          handle: chatMentionHandle(name),
+          agent: candidate.agent,
+          mode: "auto",
+        };
+      }),
+  );
+
+  const availableCommands = $derived.by(() => {
+    const list = [...commands];
+    if (running && client.scopes.includes("terminate") && session.capabilities?.canInterrupt) {
+      list.push({
+        name: "lume-interrupt",
+        description: client.tr("Interrupt the current prompt", "Interromper o prompt atual"),
+        source: "lume",
+        prefix: "/",
+        action: "interrupt",
+      });
+    }
+    return list;
+  });
+
+  const slashQuery = $derived(slashMenuDismissed ? null : slashCommandQuery(draft, triggers.commands));
+  const shownCommands = $derived(filterSlashCommands(availableCommands, slashQuery, triggers.commands).slice(0, 30));
+
+  const activeNoteQuery = $derived(noteMentionQuery(activeMention));
+  const chatMentionCandidates = $derived.by(() => {
+    if (!activeMention || activeMention.kind !== "chat" || activeNoteQuery !== null) return [];
+    const needle = activeMention.query.trim().toLowerCase();
+    return client.orderedSessions
+      .filter((candidate) => candidate.id !== id)
+      .map((candidate) => {
+        const name = sessionName(candidate);
+        const handle = chatMentionHandle(name);
+        const seed = candidate.nativeSessionId || candidate.sessionName || candidate.id;
+        return { candidate, name, handle, seed };
+      })
+      .filter((entry) => !needle
+        || entry.name.toLowerCase().includes(needle)
+        || entry.handle.toLowerCase().includes(needle)
+        || (entry.candidate.project ?? "").toLowerCase().includes(needle))
+      .slice(0, 16);
+  });
+
+  const hasParentFolder = $derived(
+    Boolean(activeMention && activeMention.kind === "file" && activeNoteQuery === null && activeMention.query.includes("/")),
+  );
   const currentModel = $derived(models?.models.find((option) => option.model === models?.model));
   const pickedOption = $derived(models?.models.find((option) => option.model === pickedModel));
 
-  // The agent's commands load the first time `/` is typed in this chat; only the ones that need no desktop panel stay.
+  const mobileAllowedActions = new Set(["model", "mcp", "intent-todo", "intent-goal", "intent-planning", "interrupt"]);
+
+  // Reset per-chat ephemeral composer menus when switching chats.
+  $effect(() => {
+    void id;
+    plusMenuOpen = false;
+    mcpSheetOpen = false;
+    slashMenuDismissed = false;
+    promptIntent = null;
+    closeMention();
+  });
+
+  // Close the `+` menu on outside tap.
+  $effect(() => {
+    if (!plusMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!plusMenuWrap?.contains(event.target as Node)) plusMenuOpen = false;
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") plusMenuOpen = false;
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  });
+
+  // Load agent slash commands the first time the command trigger is typed (or when opening composer).
   $effect(() => {
     if (!slashQuery || !canPrompt || commandsFor === id) return;
     commandsFor = id;
     void client.slashCommands(id)
-      .then((list) => { commands = agentSlashCommands(list, session.agent).filter((command) => !command.action || command.action === "model"); })
+      .then((list) => {
+        commands = agentSlashCommands(list, session.agent).filter(
+          (command) => !command.action || mobileAllowedActions.has(command.action),
+        );
+      })
       .catch(() => { commandsFor = ""; });
   });
 
@@ -69,6 +267,10 @@
     if (!canPrompt) return;
     void client.modelSettings(sessionId).then((value) => { if (sessionId === id) models = value; });
   });
+
+  function compactTokensLabel(value: number) {
+    return value >= 1_000_000 ? `${(value / 1_000_000).toFixed(1)}M` : value >= 1_000 ? `${Math.round(value / 1_000)}k` : String(value);
+  }
 
   function effortLabel(value: string) {
     return ({ minimal: client.tr("Minimal", "Mínimo"), low: client.tr("Low", "Baixo"), medium: client.tr("Medium", "Médio"), high: client.tr("High", "Alto"), xhigh: client.tr("Extra high", "Muito alto"), max: client.tr("Max", "Máximo") } as Record<string, string>)[value] ?? value;
@@ -85,46 +287,229 @@
     }
   }
 
-  function pickCommand(command: SlashCommand) {
+  function setDraft(value: string) {
+    client.drafts = { ...client.drafts, [id]: value };
+  }
+
+  function closeMention() {
+    clearTimeout(mentionTimer);
+    mentionRequest += 1;
+    activeMention = null;
+    pathResults = [];
+    noteResults = [];
+  }
+
+  function handleChipsChange(chips: InlinePromptChip[]) {
+    mentionedChats = extractMentionedChats(chips);
+    selectedFileMentions = extractFilePaths(chips);
+  }
+
+  function trackMention(text = draft, caret = editor?.getCaretOffset() ?? text.length) {
+    clearTimeout(mentionTimer);
+    if (!canPrompt) {
+      closeMention();
+      return;
+    }
+    const found = mentionAtCaret(text, caret, triggers);
+    if (!found) {
+      if (activeMention) closeMention();
+      return;
+    }
+    activeMention = found;
+    const req = ++mentionRequest;
+    const noteQ = noteMentionQuery(found);
+    if (noteQ !== null) {
+      pathResults = [];
+      mentionTimer = setTimeout(async () => {
+        try {
+          const results = await client.listNotes(id, noteQ);
+          if (req === mentionRequest) {
+            const attachedIds = new Set(attachedNotes.map((item) => item.id));
+            noteResults = results.filter((item) => !attachedIds.has(item.id)).slice(0, 16);
+          }
+        } catch {
+          if (req === mentionRequest) noteResults = [];
+        }
+      }, 150);
+      return;
+    }
+    if (found.kind === "chat") {
+      pathResults = [];
+      noteResults = [];
+      return;
+    }
+    noteResults = [];
+    mentionTimer = setTimeout(async () => {
+      try {
+        const results = await client.searchPaths(id, found.query);
+        if (req === mentionRequest) pathResults = results.slice(0, 24);
+      } catch {
+        if (req === mentionRequest) pathResults = [];
+      }
+    }, 150);
+  }
+
+  function mentionTokenEnd(text: string, caret: number): number {
+    const rest = text.slice(caret);
+    const trailing = /^[^\s]*/.exec(rest)?.[0] ?? "";
+    return caret + trailing.length;
+  }
+
+  async function pickCommand(command: SlashCommand) {
     if (command.action === "model") {
       setDraft("");
+      slashMenuDismissed = false;
       openModels();
       return;
     }
-    setDraft(slashCommandText(command));
-    textarea?.focus();
-  }
-
-  /** An `@` right before the caret searches the project's files and folders. */
-  function trackMention() {
-    const caret = textarea?.selectionStart ?? draft.length;
-    const match = draft.slice(0, caret).match(/(^|\s)@([^\s@]*)$/);
-    clearTimeout(mentionTimer);
-    if (!match || !canPrompt) {
-      mention = null;
-      mentions = [];
+    if (command.action === "mcp") {
+      setDraft("");
+      slashMenuDismissed = false;
+      mcpSheetOpen = true;
       return;
     }
-    const token = { start: caret - match[2].length - 1, end: caret, query: match[2] };
-    mention = token;
-    mentionTimer = setTimeout(async () => {
-      try {
-        const results = await client.searchPaths(id, token.query);
-        if (mention === token) mentions = results.slice(0, 20);
-      } catch {
-        mentions = [];
-      }
-    }, 160);
+    if (command.action === "interrupt") {
+      setDraft("");
+      slashMenuDismissed = false;
+      await client.stop(session);
+      return;
+    }
+    if (command.action === "intent-todo" || command.action === "intent-goal" || command.action === "intent-planning") {
+      const nextText = slashCommandText(command, triggers.commands);
+      setDraft(nextText);
+      slashMenuDismissed = true;
+      await tick();
+      editor?.focus();
+      editor?.setCaretOffset(nextText.length);
+      return;
+    }
+    if (command.name === "compact" && command.prefix === "/") {
+      setDraft("");
+      slashMenuDismissed = false;
+      await compactContext();
+      return;
+    }
+    const nextText = slashCommandText(command, triggers.commands);
+    setDraft(nextText);
+    slashMenuDismissed = true;
+    await tick();
+    editor?.focus();
+    editor?.setCaretOffset(nextText.length);
   }
 
-  function pickMention(item: PathMention) {
-    if (!mention) return;
-    const text = `@${item.path}${item.isDirectory && !item.path.endsWith("/") ? "/" : ""} `;
-    const caret = mention.start + text.length;
-    setDraft(draft.slice(0, mention.start) + text + draft.slice(mention.end));
-    mention = null;
-    mentions = [];
-    requestAnimationFrame(() => { textarea?.focus(); textarea?.setSelectionRange(caret, caret); grow(); });
+  async function pickChatMention(entry: { candidate: HubSession; name: string; handle: string; seed: string }) {
+    if (!activeMention || !editor) return;
+    const caret = editor.getCaretOffset();
+    const end = mentionTokenEnd(draft, caret);
+    editor.insertChipAtRange(activeMention.start, end, {
+      kind: "chat",
+      sessionId: entry.candidate.id,
+      name: entry.name,
+      seed: entry.seed,
+      handle: entry.handle,
+      agent: entry.candidate.agent,
+      mode: "auto",
+    });
+    closeMention();
+    await tick();
+    editor.focus();
+  }
+
+  async function pickPathMention(item: PathMention) {
+    if (!activeMention || !editor) return;
+    const caret = editor.getCaretOffset();
+    const end = mentionTokenEnd(draft, caret);
+    if (item.isDirectory) {
+      const folderPath = item.path.endsWith("/") ? item.path : `${item.path}/`;
+      const result = editor.replaceRange(activeMention.start, end, `${activeMention.trigger}${folderPath}`);
+      await tick();
+      editor.focus();
+      trackMention(result.text, result.caret);
+      return;
+    }
+    editor.insertChipAtRange(activeMention.start, end, {
+      kind: "file",
+      path: item.path,
+      isDirectory: false,
+    });
+    closeMention();
+    await tick();
+    editor.focus();
+  }
+
+  async function goToParentFolder() {
+    if (!activeMention || !editor) return;
+    const caret = editor.getCaretOffset();
+    const up = parentMention(draft, caret, activeMention);
+    if (!up) return;
+    const tokenEnd = mentionTokenEnd(draft, caret);
+    const parentPath = up.text.slice(activeMention.start, up.caret);
+    const result = editor.replaceRange(activeMention.start, tokenEnd, parentPath);
+    await tick();
+    editor.focus();
+    trackMention(result.text, result.caret);
+  }
+
+  async function pickNoteMention(note: SessionNote) {
+    if (!activeMention || !editor) return;
+    const caret = editor.getCaretOffset();
+    const end = mentionTokenEnd(draft, caret);
+    editor.replaceRange(activeMention.start, end, "");
+    if (attachedNotes.length < 4 && !attachedNotes.some((existing) => existing.id === note.id)) {
+      client.attachedNotes = { ...client.attachedNotes, [id]: [...attachedNotes, note] };
+    }
+    closeMention();
+    await tick();
+    editor.focus();
+  }
+
+  function removeNote(noteId: string) {
+    client.attachedNotes = {
+      ...client.attachedNotes,
+      [id]: attachedNotes.filter((item) => item.id !== noteId),
+    };
+  }
+
+  async function insertTriggerFromMenu(token: string) {
+    plusMenuOpen = false;
+    await tick();
+    const caret = editor?.getCaretOffset() ?? draft.length;
+    const spacer = caret > 0 && !/\s$/.test(draft.slice(0, caret)) ? " " : "";
+    const result = editor?.replaceRange(caret, caret, `${spacer}${token}`);
+    await tick();
+    editor?.focus();
+    if (result) {
+      trackMention(result.text, result.caret);
+    }
+  }
+
+  async function compactContext() {
+    if (!canCompact) return;
+    plusMenuOpen = false;
+    compactStarting = true;
+    const tokensBefore = contextTokens;
+    try {
+      const ok = await client.compactSession(session);
+      if (ok && tokensBefore > 0) {
+        heavyDismissed = { ...heavyDismissed, [session.id]: tokensBefore };
+      }
+    } finally {
+      compactStarting = false;
+    }
+  }
+
+  function updateCompaction(patch: Partial<ContextCompactionSettings>) {
+    void client.updateContextCompaction(patch);
+  }
+
+  function stepAutoCompactTokens(deltaK: number) {
+    const next = clampTokenThreshold(compaction.autoCompactTokens + deltaK * 1_000, compaction.autoCompactTokens);
+    updateCompaction({ autoCompactTokens: next });
+  }
+
+  function stepCodexCompactPercent(delta: number) {
+    const next = clampCodexCompactPercent(compaction.codexAutoCompactPercent + delta, compaction.codexAutoCompactPercent);
+    updateCompaction({ codexAutoCompactPercent: next });
   }
 
   function openModels() {
@@ -142,16 +527,6 @@
       models = next;
       modelSheet = false;
     }
-  }
-
-  function setDraft(value: string) {
-    client.drafts = { ...client.drafts, [id]: value };
-  }
-
-  function grow() {
-    if (!textarea) return;
-    textarea.style.height = "auto";
-    textarea.style.height = `${Math.min(textarea.scrollHeight, 168)}px`;
   }
 
   function attach(prepared: PreparedImage[]) {
@@ -222,14 +597,143 @@
     deciding = null;
   }
 
+  async function tryRunSlashAction(value: string): Promise<boolean> {
+    const matched = findSlashCommand(availableCommands, value, triggers.commands);
+    if (matched?.action) {
+      switch (matched.action) {
+        case "model":
+          setDraft("");
+          openModels();
+          return true;
+        case "mcp":
+          setDraft("");
+          mcpSheetOpen = true;
+          return true;
+        case "interrupt":
+          setDraft("");
+          await client.stop(session);
+          return true;
+        case "intent-todo":
+        case "intent-goal":
+        case "intent-planning": {
+          const chosen = matched.action.slice("intent-".length) as PromptIntent;
+          promptIntent = promptIntent === chosen ? null : chosen;
+          setDraft("");
+          return true;
+        }
+        default:
+          return false;
+      }
+    }
+    if (value.trim().toLowerCase() === `${triggers.commands.toLowerCase()}compact` && supportsCompact) {
+      setDraft("");
+      await compactContext();
+      return true;
+    }
+    return false;
+  }
+
   async function send(confirmed = false) {
     const text = draft.trim();
-    if (question && text && !attached.length && await answerWithText(text)) return;
-    const result = await client.sendPrompt(session, confirmed);
+    const directTargets = mentionedChats.filter((chat) => chat.mode === "direct");
+    const mentionSnapshot = [...mentionedChats];
+    const fileSnapshot = [...selectedFileMentions];
+    const notesSnapshot = [...attachedNotes];
+
+    if (question && text && !attached.length && !notesSnapshot.length && await answerWithText(text)) return;
+
+    // Handle Lume slash commands directly.
+    if (
+      !attached.length
+      && !notesSnapshot.length
+      && !directTargets.length
+      && (text.startsWith(triggers.commands) || text.startsWith("$"))
+      && await tryRunSlashAction(text)
+    ) {
+      closeMention();
+      return;
+    }
+
+    // Direct @chat handoff mode.
+    if (directTargets.length > 0 && text) {
+      closeMention();
+      client.sending = { ...client.sending, [id]: true };
+      try {
+        const cleanInstruction = normalizeFileTriggerForCli(text, triggers.files, fileSnapshot);
+        for (const target of directTargets) {
+          await client.sendChatHandoff(id, target.sessionId, cleanInstruction, true);
+        }
+        setDraft("");
+        client.attachments = { ...client.attachments, [id]: [] };
+        client.attachedNotes = { ...client.attachedNotes, [id]: [] };
+        mentionedChats = [];
+        selectedFileMentions = [];
+        promptIntent = null;
+        client.showBanner(
+          directTargets.length === 1
+            ? client.tr(`Sent handoff to ${directTargets[0].name}.`, `Handoff enviado para ${directTargets[0].name}.`)
+            : client.tr(`Sent handoff to ${directTargets.length} chats.`, `Handoff enviado para ${directTargets.length} chats.`),
+          "success",
+        );
+      } catch (error) {
+        client.showBanner((error as Error)?.message || client.tr("Could not send handoff.", "Não foi possível enviar o handoff."), "error");
+      } finally {
+        client.sending = { ...client.sending, [id]: false };
+      }
+      return;
+    }
+
+    // Parse `/todo`, `/goal`, `/planning` inline or active intent chip.
+    const requested = parsePromptIntent(text, triggers.commands);
+    const intent = requested?.intent ?? promptIntent;
+    const shown = requested ? requested.body : text;
+    if (requested && !shown && !attached.length && !notesSnapshot.length) {
+      promptIntent = requested.intent;
+      setDraft("");
+      closeMention();
+      return;
+    }
+
+    const cliReady = normalizeCommandForCli(
+      normalizeFileTriggerForCli(shown, triggers.files, fileSnapshot),
+      triggers.commands,
+    );
+    let transported = intent && cliReady ? promptWithIntent(cliReady, intent, session.agent) : cliReady;
+
+    closeMention();
+    const activeMentions = mentionSnapshot.filter((chat) => chat.mode !== "direct");
+    if (notesSnapshot.length || activeMentions.length) {
+      client.sending = { ...client.sending, [id]: true };
+      try {
+        if (notesSnapshot.length) {
+          const budget = Math.max(512, 16 * 1024 - new TextEncoder().encode(transported).length - 64);
+          const preparedNotes = await client.prepareAttachedNotes(notesSnapshot.map((item) => item.id), budget);
+          transported += preparedNotes.transport;
+        }
+        if (activeMentions.length) {
+          const budget = Math.max(512, 16 * 1024 - new TextEncoder().encode(transported).length - 64);
+          const preparedMentions = await client.prepareChatMentions(
+            id,
+            activeMentions.map((chat) => ({ sessionId: chat.sessionId, mode: chat.mode })),
+            budget,
+          );
+          transported += preparedMentions.transport;
+        }
+      } catch (error) {
+        client.sending = { ...client.sending, [id]: false };
+        client.showBanner((error as Error)?.message || client.tr("Could not prepare prompt context.", "Não foi possível preparar o contexto do prompt."), "error");
+        return;
+      }
+      client.sending = { ...client.sending, [id]: false };
+    }
+
+    const result = await client.sendPrompt(session, confirmed, { promptOverride: transported });
     if (result === "takeover") takeover = true;
     else if (result === "sent") {
       takeover = false;
-      requestAnimationFrame(grow);
+      mentionedChats = [];
+      selectedFileMentions = [];
+      promptIntent = null;
     }
   }
 
@@ -281,33 +785,104 @@
     </section>
   {/if}
 
+  {#if heavyContext}
+    <div class="heavy-context" role="status" transition:slide={{ duration: 160, easing: cubicOut }}>
+      <span class="heavy-copy">
+        {client.tr(
+          `${compactTokensLabel(contextTokens)} tokens in context. Compacting makes each reply faster and cheaper.`,
+          `${compactTokensLabel(contextTokens)} tokens no contexto. Compactar deixa cada resposta mais rápida e barata.`,
+        )}
+      </span>
+      <button type="button" class="heavy-compact" disabled={!canCompact || sending} onclick={() => void compactContext()}>
+        {compactStarting ? client.tr("Starting…", "Iniciando…") : client.tr("Compact", "Compactar")}
+      </button>
+      <button type="button" class="heavy-dismiss" aria-label={client.tr("Dismiss", "Dispensar")} onclick={() => (heavyDismissed = { ...heavyDismissed, [session.id]: contextTokens })}>
+        <LumeIcon name="close" size={13} />
+      </button>
+    </div>
+  {/if}
+
   {#if canPrompt}
     {#if shownCommands.length}
       <div class="suggestions" role="listbox" aria-label={client.tr("Commands", "Comandos")} transition:fly={{ y: 8, duration: 140, easing: cubicOut }}>
         {#each shownCommands as command (`${command.source}:${command.prefix}${command.name}`)}
-          <button type="button" role="option" aria-selected="false" onclick={() => pickCommand(command)}>
-            <code>{command.prefix}{command.name}</code>
+          <button type="button" role="option" aria-selected="false" onclick={() => void pickCommand(command)}>
+            <code>{displayCommandPrefix(command, triggers.commands)}{command.name}</code>
             <span>{command.description}</span>
           </button>
         {/each}
       </div>
-    {:else if mention && mentions.length}
+    {:else if activeMention && activeNoteQuery !== null}
+      <div class="suggestions" role="listbox" aria-label={client.tr("Notes", "Notas")} transition:fly={{ y: 8, duration: 140, easing: cubicOut }}>
+        {#each noteResults as note (note.id)}
+          <button class="note-item" type="button" role="option" aria-selected="false" onclick={() => void pickNoteMention(note)}>
+            <LumeIcon name="note" size={15} />
+            <span class="note-copy">
+              <b>{note.title || client.tr("Untitled note", "Nota sem título")}</b>
+              {#if note.body}<small>{note.body}</small>{/if}
+            </span>
+          </button>
+        {:else}
+          <p class="suggestion-empty">{client.tr("No matching notes found.", "Nenhuma nota encontrada.")}</p>
+        {/each}
+      </div>
+    {:else if activeMention && activeMention.kind === "chat"}
+      <div class="suggestions" role="listbox" aria-label={client.tr("Mention chat", "Mencionar chat")} transition:fly={{ y: 8, duration: 140, easing: cubicOut }}>
+        {#each chatMentionCandidates as entry (entry.candidate.id)}
+          <button class="chat-item" type="button" role="option" aria-selected="false" onclick={() => void pickChatMention(entry)}>
+            <ThreadAvatar seed={entry.seed} label={entry.name} size={24} />
+            <span class="chat-copy">
+              <b>{entry.name}</b>
+              <small><BrandIcon name={entry.candidate.agent} size={11} />{entry.candidate.project || entry.candidate.agentLabel}</small>
+            </span>
+          </button>
+        {:else}
+          <p class="suggestion-empty">{client.tr("No other open chats match.", "Nenhum outro chat aberto encontrado.")}</p>
+        {/each}
+      </div>
+    {:else if activeMention && activeMention.kind === "file" && (pathResults.length || hasParentFolder)}
       <div class="suggestions" role="listbox" aria-label={client.tr("Files and folders", "Arquivos e pastas")} transition:fly={{ y: 8, duration: 140, easing: cubicOut }}>
-        {#each mentions as item (item.path)}
-          <button class="path" type="button" role="option" aria-selected="false" onclick={() => pickMention(item)}>
+        {#if hasParentFolder}
+          <button class="path parent-dir" type="button" role="option" aria-selected="false" onclick={() => void goToParentFolder()}>
+            <LumeIcon name="folder" size={15} />
+            <span>.. ({client.tr("parent folder", "pasta anterior")})</span>
+          </button>
+        {/if}
+        {#each pathResults as item (item.path)}
+          <button class="path" type="button" role="option" aria-selected="false" onclick={() => void pickPathMention(item)}>
             {#if item.isDirectory}<LumeIcon name="folder" size={15} />{:else}<FileTypeIcon path={item.path} size={15} />{/if}
             <span>{item.path}</span>
           </button>
         {/each}
       </div>
     {/if}
-    {#if (running && deliveries.includes("steer") && deliveries.includes("queue")) || models}
+
+    {#if (running && deliveries.includes("steer") && deliveries.includes("queue")) || models || contextUsage || promptIntent}
       <div class="tools">
         {#if models}
           <button class="model-chip" type="button" onclick={openModels}>
             <span>{currentModel?.displayName ?? models.model}</span>
             {#if models.reasoningEffort}<small>{effortLabel(models.reasoningEffort)}</small>{/if}
             <LumeIcon name="chevron-down" size={12} />
+          </button>
+        {/if}
+        {#if contextUsage}
+          <button
+            class="context-chip level-{contextLevel}"
+            type="button"
+            aria-label={client.tr(`Context ${contextPercent}% used`, `Contexto ${contextPercent}% usado`)}
+            onclick={() => (plusMenuOpen = !plusMenuOpen)}
+          >
+            <i class="ctx-dot" aria-hidden="true"></i>
+            <span>{contextPercent}%</span>
+            <small>{compactTokensLabel(contextTokens)}</small>
+          </button>
+        {/if}
+        {#if promptIntent}
+          <button class="intent-chip" type="button" onclick={() => (promptIntent = null)}>
+            <LumeIcon name={promptIntent === "goal" ? "goal" : promptIntent === "planning" ? "mode-plan" : "task-list"} size={13} />
+            <span>{promptIntentLabel(promptIntent, client.pt)}</span>
+            <LumeIcon name="close" size={11} />
           </button>
         {/if}
         {#if running && deliveries.includes("steer") && deliveries.includes("queue")}
@@ -318,30 +893,168 @@
         {/if}
       </div>
     {/if}
-    {#if attached.length}
+
+    {#if attached.length || attachedNotes.length}
       <div class="attached">
         {#each attached as image, index (index)}
           <span class="attached-image"><img src={image.previewDataUrl} alt={image.name} /><button type="button" aria-label={client.tr(`Remove ${image.name}`, `Remover ${image.name}`)} onclick={() => removeAttachment(index)}><LumeIcon name="close" size={12} /></button></span>
         {/each}
+        {#each attachedNotes as note (note.id)}
+          <span class="attached-note">
+            <LumeIcon name="note" size={13} />
+            <span>{note.title || client.tr("Note", "Nota")}</span>
+            <button type="button" aria-label={client.tr("Remove note", "Remover nota")} onclick={() => removeNote(note.id)}><LumeIcon name="close" size={11} /></button>
+          </span>
+        {/each}
       </div>
     {/if}
-    <form class="field" class:sending onsubmit={(event) => { event.preventDefault(); void send(); }}>
-      {#if canAttach}
-        <button class="attach" type="button" aria-label={client.tr("Attach image", "Anexar imagem")} disabled={sending || attached.length >= MAX_IMAGES} onclick={() => fileInput?.click()}><LumeIcon name="plus" size={20} /></button>
-        <input bind:this={fileInput} class="file-input" type="file" accept="image/*" multiple onchange={(event) => { void chooseFiles(event.currentTarget.files ?? []); event.currentTarget.value = ""; }} />
-      {/if}
-      <textarea
-        bind:this={textarea}
+
+    <form class="field" class:sending onpaste={(event) => void paste(event)} onsubmit={(event) => { event.preventDefault(); void send(); }}>
+      <div class="plus-wrap" bind:this={plusMenuWrap}>
+        <button
+          class="attach"
+          class:open={plusMenuOpen}
+          type="button"
+          aria-haspopup="menu"
+          aria-expanded={plusMenuOpen}
+          aria-label={client.tr("More actions", "Mais ações")}
+          disabled={sending}
+          onclick={() => (plusMenuOpen = !plusMenuOpen)}
+        >
+          <LumeIcon name="plus" size={20} />
+        </button>
+        {#if canAttach}
+          <input bind:this={fileInput} class="file-input" type="file" accept="image/*" multiple onchange={(event) => { void chooseFiles(event.currentTarget.files ?? []); event.currentTarget.value = ""; }} />
+        {/if}
+
+        {#if plusMenuOpen}
+          <div class="plus-menu" role="menu" transition:fly={{ y: 10, duration: 160, easing: cubicOut }}>
+            {#if canAttach}
+              <button type="button" role="menuitem" disabled={sending || attached.length >= MAX_IMAGES} onclick={() => { plusMenuOpen = false; fileInput?.click(); }}>
+                <LumeIcon name="image" size={17} />
+                <span><strong>{client.tr("Attach image", "Anexar imagem")}</strong><small>{attached.length}/{MAX_IMAGES}</small></span>
+              </button>
+            {/if}
+            <button type="button" role="menuitem" disabled={sending || attachedNotes.length >= 4} onclick={() => void insertTriggerFromMenu(`${triggers.files}note:`)}>
+              <LumeIcon name="note" size={17} />
+              <span><strong>{client.tr("Attach note", "Anexar nota")}</strong><small>{triggers.files}note:</small></span>
+            </button>
+            <div class="menu-quick-row">
+              <button type="button" onclick={() => void insertTriggerFromMenu(triggers.chats)}>
+                <code>{triggers.chats}</code>
+                <span>{client.tr("Chat", "Chat")}</span>
+              </button>
+              <button type="button" onclick={() => void insertTriggerFromMenu(triggers.files)}>
+                <code>{triggers.files}</code>
+                <span>{client.tr("File", "Arquivo")}</span>
+              </button>
+              <button type="button" onclick={() => { plusMenuOpen = false; slashMenuDismissed = false; setDraft(triggers.commands); editor?.focus(); editor?.setCaretOffset(triggers.commands.length); }}>
+                <code>{triggers.commands}</code>
+                <span>{client.tr("Commands", "Comandos")}</span>
+              </button>
+            </div>
+
+            {#if supportsCompact}
+              <div class="menu-sep" role="separator"></div>
+              <button type="button" role="menuitem" disabled={!canCompact} onclick={() => void compactContext()}>
+                <LumeIcon name="compact" size={17} />
+                <span>
+                  <strong>{compactStarting ? client.tr("Compacting…", "Compactando…") : client.tr("Compact context", "Compactar contexto")}</strong>
+                  <small>
+                    {contextTokens
+                      ? `${contextPercent}% ${client.tr("used", "usado")} · ${compactTokensLabel(contextTokens)}`
+                      : canCompact
+                        ? client.tr("Summarize the conversation", "Resumir a conversa")
+                        : client.tr("Available when idle", "Disponível quando parado")}
+                  </small>
+                </span>
+              </button>
+            {/if}
+
+            {#if session.agent === "codex" && session.controlOrigin === "lume"}
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={compaction.codexAutoCompactEnabled}
+                class="menu-toggle"
+                onclick={() => updateCompaction({ codexAutoCompactEnabled: !compaction.codexAutoCompactEnabled })}
+              >
+                <LumeIcon name="compact" size={17} />
+                <span>
+                  <strong>{client.tr("Compact early", "Compactar antecipadamente")}</strong>
+                  <small>{client.tr(`When idle at ${compaction.codexAutoCompactPercent}%`, `Quando parado com ${compaction.codexAutoCompactPercent}%`)}</small>
+                </span>
+                <i class="switch" class:on={compaction.codexAutoCompactEnabled} aria-hidden="true"></i>
+              </button>
+              {#if compaction.codexAutoCompactEnabled}
+                <div class="menu-stepper">
+                  <span>{client.tr("Threshold", "Limite")}</span>
+                  <div class="stepper-controls">
+                    <button type="button" aria-label="-5%" disabled={compaction.codexAutoCompactPercent <= 50} onclick={() => stepCodexCompactPercent(-5)}>−</button>
+                    <b>{compaction.codexAutoCompactPercent}%</b>
+                    <button type="button" aria-label="+5%" disabled={compaction.codexAutoCompactPercent >= 95} onclick={() => stepCodexCompactPercent(5)}>+</button>
+                  </div>
+                </div>
+              {/if}
+            {/if}
+
+            {#if compactsHeavyChats}
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={compaction.autoCompactEnabled}
+                class="menu-toggle"
+                onclick={() => updateCompaction({ autoCompactEnabled: !compaction.autoCompactEnabled })}
+              >
+                <LumeIcon name="compact" size={17} />
+                <span>
+                  <strong>{client.tr("Compact heavy chats", "Compactar chats pesados")}</strong>
+                  <small>{client.tr(`Above ${formatTokenThreshold(compaction.autoCompactTokens)} tokens`, `Acima de ${formatTokenThreshold(compaction.autoCompactTokens)} tokens`)}</small>
+                </span>
+                <i class="switch" class:on={compaction.autoCompactEnabled} aria-hidden="true"></i>
+              </button>
+              {#if compaction.autoCompactEnabled}
+                <div class="menu-stepper">
+                  <span>{client.tr("Threshold", "Limite")}</span>
+                  <div class="stepper-controls">
+                    <button type="button" aria-label="-10k" disabled={compaction.autoCompactTokens <= MIN_CONTEXT_TOKEN_THRESHOLD} onclick={() => stepAutoCompactTokens(-10)}>−</button>
+                    <b>{formatTokenThreshold(compaction.autoCompactTokens)}</b>
+                    <button type="button" aria-label="+10k" disabled={compaction.autoCompactTokens >= MAX_CONTEXT_TOKEN_THRESHOLD} onclick={() => stepAutoCompactTokens(10)}>+</button>
+                  </div>
+                </div>
+              {/if}
+            {/if}
+
+            {#if supportsMcp}
+              <div class="menu-sep" role="separator"></div>
+              <button type="button" role="menuitem" onclick={() => { plusMenuOpen = false; mcpSheetOpen = true; }}>
+                <LumeIcon name="server" size={17} />
+                <span><strong>MCP</strong><small>{client.tr("Servers, sign-in & tools", "Servidores, login e ferramentas")}</small></span>
+              </button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+
+      <RichPromptEditor
+        bind:this={editor}
         value={draft}
-        rows="1"
-        maxlength="16384"
-        aria-label={placeholder}
+        {triggers}
+        language={client.language}
         {placeholder}
+        ariaLabel={placeholder}
         disabled={sending}
-        oninput={(event) => { setDraft(event.currentTarget.value); grow(); trackMention(); }}
-        onclick={trackMention}
-        onpaste={(event) => void paste(event)}
-      ></textarea>
+        knownChats={knownInlineChats}
+        onInput={(text, caret) => {
+          setDraft(text);
+          slashMenuDismissed = false;
+          trackMention(text, caret);
+        }}
+        onChipsChange={handleChipsChange}
+        onClick={() => trackMention()}
+        onCaretChange={(caret) => trackMention(draft, caret)}
+      />
+
       <button class="send" type="submit" disabled={!canSend} aria-label={sending ? client.tr("Sending prompt", "Enviando prompt") : client.tr("Send prompt", "Enviar prompt")}>
         {#if sending}<i class="spinner" aria-hidden="true"></i>{:else}<LumeIcon name="send" size={18} />{/if}
       </button>
@@ -352,6 +1065,10 @@
       : client.tr("Prompts are off for this phone. Turn them on in Lume on your computer.", "Os prompts estão desligados para este celular. Ative no Lume do computador.")}</p>
   {/if}
 </div>
+
+{#if mcpSheetOpen}
+  <MobileMcpSheet {client} {session} onClose={() => (mcpSheetOpen = false)} />
+{/if}
 
 {#if modelSheet && models}
   <div class="dialog-backdrop" transition:fade={{ duration: 150 }} onclick={(event) => { if (event.target === event.currentTarget) modelSheet = false; }} role="presentation">
@@ -407,7 +1124,7 @@
 {/if}
 
 <style>
-  .composer { padding: 8px 10px calc(var(--safe-bottom) + 10px); display: grid; gap: 8px; border-top: 1px solid var(--workspace-line); background: color-mix(in srgb, var(--workspace-sidebar) 92%, transparent); backdrop-filter: blur(14px); }
+  .composer { position: relative; padding: 8px 10px calc(var(--safe-bottom) + 10px); display: grid; gap: 8px; border-top: 1px solid var(--workspace-line); background: color-mix(in srgb, var(--workspace-sidebar) 92%, transparent); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
   .permission { padding: 12px; display: grid; gap: 9px; border: 1px solid color-mix(in srgb, #d0903f 40%, var(--workspace-line)); border-radius: 16px; background: color-mix(in srgb, #d0903f 8%, var(--workspace-raised)); }
   .permission.risk-high { border-color: color-mix(in srgb, #d0645c 50%, var(--workspace-line)); background: color-mix(in srgb, #d0645c 8%, var(--workspace-raised)); }
   .permission header { display: flex; align-items: flex-start; gap: 8px; color: #d39a4c; }
@@ -429,15 +1146,82 @@
   .options span { display: grid; gap: 2px; }
   .options small { color: var(--workspace-muted); font-size: 12.5px; }
   .answer { height: 42px; border: 0; border-radius: 12px; color: #fff; background: var(--workspace-accent); font-weight: 720; }
-  .suggestions { max-height: 38vh; padding: 5px; display: grid; gap: 2px; overflow-y: auto; border: 1px solid var(--workspace-line); border-radius: 16px; background: var(--workspace-raised); box-shadow: 0 -8px 26px rgba(0, 0, 0, .18); }
+
+  .heavy-context { padding: 9px 10px 9px 12px; display: flex; align-items: center; gap: 8px; border: 1px solid color-mix(in srgb, #d6a24d 40%, var(--workspace-line)); border-radius: 14px; background: color-mix(in srgb, #d6a24d 10%, var(--workspace-raised)); }
+  .heavy-copy { flex: 1; color: var(--workspace-strong); font-size: 12.5px; line-height: 1.35; }
+  .heavy-compact { height: 32px; padding: 0 11px; flex: 0 0 auto; border: 0; border-radius: 9px; color: #fff; background: var(--workspace-accent); font-size: 12px; font-weight: 720; }
+  .heavy-compact:disabled { opacity: .5; }
+  .heavy-dismiss { width: 28px; height: 28px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 8px; color: var(--workspace-muted); background: transparent; }
+
+  .suggestions { max-height: 38vh; padding: 5px; display: grid; gap: 2px; overflow-y: auto; border: 1px solid var(--workspace-line); border-radius: 16px; background: var(--workspace-raised); box-shadow: 0 -8px 26px rgba(0, 0, 0, .2); }
   .suggestions button { min-height: 44px; padding: 7px 10px; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px; border: 0; border-radius: 11px; color: var(--workspace-strong); background: transparent; text-align: left; }
   .suggestions button:active { background: var(--workspace-subtle); }
   .suggestions code { color: var(--workspace-accent); font: 700 13.5px var(--lume-font-code, monospace); }
   .suggestions span { min-width: 0; overflow: hidden; color: var(--workspace-muted); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
   .suggestions .path span { color: var(--workspace-strong); font: 13px var(--lume-font-code, monospace); direction: rtl; text-align: left; }
+  .suggestions .parent-dir span { direction: ltr; color: var(--workspace-muted); }
+  .suggestions .chat-copy, .suggestions .note-copy { display: grid; gap: 2px; }
+  .suggestions .chat-copy b, .suggestions .note-copy b { color: var(--workspace-strong); font-size: 13.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .suggestions .chat-copy small, .suggestions .note-copy small { display: flex; align-items: center; gap: 5px; color: var(--workspace-muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .suggestion-empty { margin: 8px 12px; color: var(--workspace-muted); font-size: 12.5px; }
+
   .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-  .model-chip { height: 34px; padding: 0 11px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-strong); background: var(--workspace-raised); font-size: 13px; font-weight: 680; }
-  .model-chip small { color: var(--workspace-muted); font-size: 12px; font-weight: 600; }
+  .model-chip, .context-chip, .intent-chip { height: 32px; padding: 0 10px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-strong); background: var(--workspace-raised); font-size: 12.5px; font-weight: 680; }
+  .model-chip small, .context-chip small { color: var(--workspace-muted); font-size: 11.5px; font-weight: 600; }
+  .context-chip .ctx-dot { width: 7px; height: 7px; border-radius: 50%; background: #57b380; }
+  .context-chip.level-warn { border-color: color-mix(in srgb, #d6a24d 45%, var(--workspace-line)); }
+  .context-chip.level-warn .ctx-dot { background: #d6a24d; }
+  .context-chip.level-danger { border-color: color-mix(in srgb, #d0645c 50%, var(--workspace-line)); color: #e2867e; }
+  .context-chip.level-danger .ctx-dot { background: #d0645c; }
+  .intent-chip { border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); color: var(--workspace-accent); background: var(--workspace-accent-soft); }
+
+  .attached { display: flex; align-items: center; gap: 8px; overflow-x: auto; padding-bottom: 2px; }
+  .attached-image { position: relative; width: 58px; height: 58px; flex: 0 0 auto; overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 12px; }
+  .attached-image img { width: 100%; height: 100%; object-fit: cover; }
+  .attached-image button { position: absolute; top: 3px; right: 3px; width: 22px; height: 22px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 50%; color: #fff; background: rgba(0, 0, 0, .6); }
+  .attached-note { height: 34px; padding: 0 6px 0 10px; display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-strong); background: var(--workspace-raised); font-size: 12.5px; font-weight: 650; }
+  .attached-note span { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .attached-note button { width: 24px; height: 24px; display: grid; place-items: center; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; }
+
+  .field { min-height: 52px; padding: 5px; display: flex; align-items: flex-end; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 24px; background: var(--workspace-raised); transition: border-color 180ms ease, box-shadow 180ms ease; }
+  .field:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 55%, var(--workspace-line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 14%, transparent); }
+  .field :global(.rich-prompt-editor) { min-height: 40px; max-height: 168px; padding: 8px 4px 8px 6px; font-size: 16px; line-height: 1.42; }
+  .field :global(.rich-prompt-editor.is-empty::before) { top: 8px; left: 6px; }
+  .field :global(.inline-prompt-chip) { height: 24px; font-size: 12.5px; vertical-align: -5px; }
+  .field :global(.inline-chip-mode) { font-size: 9.5px; padding: 2px 5px; }
+
+  .plus-wrap { position: relative; flex: 0 0 auto; }
+  .attach, .send { width: 40px; height: 40px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 50%; }
+  .attach { color: var(--workspace-muted); background: var(--workspace-subtle); }
+  .attach :global(svg) { transition: transform 200ms var(--ease-ios); }
+  .attach.open { color: var(--workspace-accent); background: var(--workspace-accent-soft); }
+  .attach.open :global(svg) { transform: rotate(45deg); }
+  .send { color: #fff; background: var(--workspace-accent); box-shadow: 0 3px 10px color-mix(in srgb, var(--workspace-accent) 30%, transparent); }
+  .send:disabled { opacity: .38; box-shadow: none; }
+  .file-input { display: none; }
+
+  .plus-menu { position: absolute; left: 0; bottom: calc(100% + 12px); z-index: 30; width: min(304px, calc(100vw - 24px)); padding: 6px; display: grid; gap: 3px; border: 1px solid var(--workspace-line); border-radius: 18px; background: color-mix(in srgb, var(--workspace-raised) 96%, transparent); backdrop-filter: blur(22px) saturate(160%); -webkit-backdrop-filter: blur(22px) saturate(160%); box-shadow: 0 18px 44px rgba(0, 0, 0, .34); }
+  .plus-menu > button { width: 100%; min-height: 44px; padding: 7px 10px; display: flex; align-items: center; gap: 11px; border: 0; border-radius: 12px; color: var(--workspace-strong); background: transparent; text-align: left; }
+  .plus-menu > button:active:not(:disabled) { background: var(--workspace-subtle); }
+  .plus-menu > button:disabled { opacity: .42; }
+  .plus-menu > button > span { min-width: 0; flex: 1; display: grid; gap: 1px; }
+  .plus-menu strong { color: var(--workspace-strong); font-size: 13.5px; font-weight: 700; }
+  .plus-menu small { color: var(--workspace-muted); font-size: 11.5px; }
+  .menu-sep { height: 1px; margin: 3px 8px; background: var(--workspace-line); }
+  .menu-quick-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; padding: 2px 4px; }
+  .menu-quick-row button { height: 38px; padding: 0 6px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-strong); background: var(--workspace-bg); font-size: 12px; font-weight: 680; }
+  .menu-quick-row code { color: var(--workspace-accent); font: 800 13px var(--lume-font-code, monospace); }
+
+  .menu-toggle .switch { position: relative; width: 38px; height: 22px; flex: 0 0 auto; border-radius: 999px; background: var(--workspace-line); transition: background-color 200ms var(--ease-ios); }
+  .menu-toggle .switch::after { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .25); content: ""; transition: transform 220ms var(--ease-spring); }
+  .menu-toggle .switch.on { background: var(--workspace-accent); }
+  .menu-toggle .switch.on::after { transform: translateX(16px); }
+  .menu-stepper { padding: 4px 10px 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--workspace-muted); font-size: 12px; font-weight: 640; }
+  .stepper-controls { display: inline-flex; align-items: center; gap: 6px; }
+  .stepper-controls button { width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-strong); background: var(--workspace-bg); font-size: 16px; font-weight: 700; }
+  .stepper-controls button:disabled { opacity: .4; }
+  .stepper-controls b { min-width: 44px; text-align: center; color: var(--workspace-strong); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+
   .sheet { max-height: 80vh; overflow-y: auto; }
   .model-list { display: grid; gap: 4px; }
   .model-list button { min-height: 52px; padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-strong); background: transparent; text-align: left; }
@@ -454,28 +1238,13 @@
   .effort-progress { z-index: 0; background: linear-gradient(90deg, #4e98ca, var(--effort-tone)); transform: scaleX(var(--effort-ratio)); transform-origin: left; transition: transform 240ms cubic-bezier(.16, 1, .3, 1), background 180ms ease; }
   .effort-thumb { position: absolute; z-index: 1; left: var(--effort-progress); box-sizing: border-box; width: 28px; height: 28px; border: 4px solid var(--workspace-raised); border-radius: 50%; background: var(--effort-tone); box-shadow: 0 0 0 1px color-mix(in srgb, var(--effort-tone) 76%, transparent), 0 4px 10px rgba(0, 0, 0, .2); pointer-events: none; transform: translateX(-50%); transition: left 240ms cubic-bezier(.16, 1, .3, 1), background 180ms ease; }
   .effort-track input { position: absolute; z-index: 2; inset: 0; width: 100%; height: 100%; margin: 0; appearance: none; opacity: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: pan-y; }
-  .efforts { display: flex; flex-wrap: wrap; gap: 6px; }
-  .efforts button { height: 36px; padding: 0 13px; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-muted); background: transparent; font-size: 13px; font-weight: 680; }
-  .efforts button.on { border-color: var(--workspace-accent); color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .delivery { display: inline-flex; justify-self: start; gap: 2px; padding: 3px; border-radius: 11px; background: var(--workspace-subtle); }
-  .delivery button { height: 36px; padding: 0 12px; border: 0; border-radius: 8px; color: var(--workspace-muted); background: transparent; font-size: 12.5px; font-weight: 680; }
+  .delivery button { height: 32px; padding: 0 11px; border: 0; border-radius: 8px; color: var(--workspace-muted); background: transparent; font-size: 12px; font-weight: 680; }
   .delivery button.on { color: var(--workspace-strong); background: var(--workspace-raised); box-shadow: 0 1px 3px rgba(0, 0, 0, .18); }
-  .attached { display: flex; gap: 8px; overflow-x: auto; }
-  .attached-image { position: relative; width: 62px; height: 62px; flex: 0 0 auto; overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 12px; }
-  .attached-image img { width: 100%; height: 100%; object-fit: cover; }
-  .attached-image button { position: absolute; top: 3px; right: 3px; width: 22px; height: 22px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 50%; color: #fff; background: rgba(0, 0, 0, .6); }
-  .field { min-height: 52px; padding: 5px; display: flex; align-items: flex-end; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 24px; background: var(--workspace-raised); transition: border-color 180ms ease, box-shadow 180ms ease; }
-  .field:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 55%, var(--workspace-line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 14%, transparent); }
-  .attach, .send { width: 40px; height: 40px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 50%; }
-  .attach { color: var(--workspace-muted); background: var(--workspace-subtle); }
-  .send { color: #fff; background: var(--workspace-accent); box-shadow: 0 3px 10px color-mix(in srgb, var(--workspace-accent) 30%, transparent); }
-  .send:disabled { opacity: .38; box-shadow: none; }
-  .file-input { display: none; }
-  textarea { min-width: 0; min-height: 40px; max-height: 168px; padding: 9px 4px 9px 8px; flex: 1; border: 0; outline: 0; resize: none; color: var(--workspace-strong); background: transparent; font-size: 16px; line-height: 1.4; }
-  textarea::placeholder { color: var(--workspace-faint); }
+
   .unavailable { margin: 4px 6px; color: var(--workspace-muted); font-size: 13px; text-align: center; }
   .spinner { width: 16px; height: 16px; border: 2px solid rgba(255, 255, 255, .35); border-top-color: currentColor; border-radius: 50%; animation: spin 700ms linear infinite; }
-  .dialog-backdrop { position: fixed; z-index: 30; inset: 0; padding: 16px; display: grid; align-items: end; background: rgba(4, 9, 6, .52); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+  .dialog-backdrop { position: fixed; z-index: 35; inset: 0; padding: 16px; display: grid; align-items: end; background: rgba(4, 9, 6, .52); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
   .dialog { padding: 20px 18px calc(var(--safe-bottom) + 16px); display: grid; gap: 8px; border: 1px solid var(--workspace-line); border-radius: 24px; background: var(--workspace-raised); box-shadow: 0 18px 46px rgba(0, 0, 0, .35); }
   .dialog small { color: var(--workspace-accent); font-size: 11.5px; font-weight: 750; letter-spacing: .04em; text-transform: uppercase; }
   .dialog strong { color: var(--workspace-strong); font-size: 18px; }

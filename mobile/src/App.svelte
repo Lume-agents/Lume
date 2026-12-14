@@ -50,6 +50,16 @@
     }
   });
 
+  $effect(() => {
+    const target = client.requestedSessionId;
+    if (!target || client.phase !== "app") return;
+    if (client.sessions.some((session) => session.id === target)) {
+      client.requestedSessionId = null;
+      tab = "agents";
+      openChat(target);
+    }
+  });
+
   // The status bar and the page behind the app follow the canvas color.
   $effect(() => {
     void look;
@@ -132,7 +142,7 @@
     {/if}
     {#if chatId}
       <div class="chat-layer" transition:fly={{ x: 56, duration: 290, easing: cubicOut, opacity: 0 }}>
-        <ChatScreen {client} session={chatSession} onBack={closeChat} />
+        <ChatScreen {client} session={chatSession} onBack={closeChat} onOpenChat={openChat} />
       </div>
     {/if}
   {:else}

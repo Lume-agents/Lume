@@ -13,6 +13,8 @@
   import { BoundedRenderCache } from "$lib/boundedRenderCache";
   import { displayText } from "$lib/i18n";
   import { usageGaugeGroups } from "$lib/usageGauges";
+  import { chatMentionHandle } from "$lib/promptMentions";
+  import type { KnownMessageChat } from "$lib/richPromptModel";
   import ActivityTraceGroup from "$lib/ActivityTraceGroup.svelte";
   import CollapsibleUserMessage from "$lib/CollapsibleUserMessage.svelte";
   import StreamedMessage from "$lib/StreamedMessage.svelte";
@@ -26,7 +28,19 @@
   import { sessionName, type MobileClient } from "./client.svelte";
   import Composer from "./Composer.svelte";
 
-  let { client, session, onBack }: { client: MobileClient; session: HubSession | null; onBack: () => void } = $props();
+  let { client, session, onBack, onOpenChat }: { client: MobileClient; session: HubSession | null; onBack: () => void; onOpenChat?: (id: string) => void } = $props();
+
+  const knownMessageChats = $derived<KnownMessageChat[]>(
+    client.orderedSessions.map((candidate) => {
+      const name = sessionName(candidate);
+      return {
+        sessionId: candidate.id,
+        name,
+        handle: chatMentionHandle(name),
+        seed: candidate.nativeSessionId || candidate.sessionName || candidate.id,
+      };
+    }),
+  );
 
   const markdownCache = new BoundedRenderCache(64, 5 * 1024 * 1024);
   let feedElement = $state<HTMLElement | null>(null);
@@ -190,7 +204,7 @@
               {#if activity.kind === "prompt" && (activity.detail || activity.attachments?.length)}
                 <div class="row user">
                   <section class="message user-message">
-                    {#if activity.detail}<CollapsibleUserMessage text={activity.detail} language={client.language} />{/if}
+                    {#if activity.detail}<CollapsibleUserMessage text={activity.detail} language={client.language} composerTriggers={client.desktopComposerTriggers} knownChats={knownMessageChats} onOpenSession={onOpenChat} />{/if}
                     {#if activity.attachments?.length}
                       <div class="attachments">
                         {#each activity.attachments as attachment, index (index)}

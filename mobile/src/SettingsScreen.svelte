@@ -18,12 +18,36 @@
     ["terminate", client.tr("Stop agents", "Parar agentes")],
   ] as const);
 
+  let editingComputer = $state(false);
+  let computerNameDraft = $state("");
+
+  const activeComputerLabel = $derived(
+    client.activeComputer?.name
+      || client.desktopName
+      || client.tr("Paired computer", "Computador pareado"),
+  );
+
   function set<K extends keyof MobileAppearance>(key: K, value: MobileAppearance[K]) {
     client.setAppearance({ [key]: value } as Partial<MobileAppearance>);
   }
 
+  function openRenameComputer() {
+    computerNameDraft = activeComputerLabel;
+    editingComputer = true;
+  }
+
+  async function saveComputerName(event: SubmitEvent) {
+    event.preventDefault();
+    const id = client.activeComputer?.id ?? client.activeComputerId;
+    if (!id || !computerNameDraft.trim()) return;
+    await client.renameSavedComputer(id, computerNameDraft);
+    editingComputer = false;
+  }
+
   async function disconnect() {
-    if (confirm(client.tr("Disconnect this phone from Lume?", "Desconectar este celular do Lume?"))) await client.disconnect();
+    if (confirm(client.tr("Forget this computer? You will need to scan a QR code again to reconnect.", "Esquecer este computador? Você precisará escanear o QR Code de novo para reconectar."))) {
+      await client.disconnect();
+    }
   }
 </script>
 
@@ -93,7 +117,7 @@
       </button>
     </div>
 
-    <h2>{client.tr("This device", "Este aparelho")}</h2>
+    <h2>{client.tr("Computer and device", "Computador e aparelho")}</h2>
     <div class="group">
       {#if client.initialLoading && !client.device}
         <div class="row device-skel" aria-busy="true">
@@ -110,14 +134,32 @@
         </div>
       {:else}
         <div class="row">
-          <span>
-            <strong>{client.device?.name ?? client.tr("Paired phone", "Celular pareado")}</strong>
-            <small>{client.transport === "relay" ? client.tr("Connected via Relay (outside local network)", "Conectado via Relay (fora da rede local)") : client.apiBase || (client.hasRelay ? client.tr("Relay ready", "Relay pronto") : "")}</small>
-            {#if client.hasRelay && client.transport !== "relay"}
-              <small>{client.tr("Relay fallback ready for mobile data", "Fallback via Relay pronto para dados móveis")}</small>
+          {#if editingComputer}
+            <form class="rename-inline" onsubmit={(event) => void saveComputerName(event)}>
+              <input bind:value={computerNameDraft} maxlength="64" required />
+              <button class="small primary" type="submit">{client.tr("Save", "Salvar")}</button>
+              <button class="small" type="button" onclick={() => (editingComputer = false)}>{client.tr("Cancel", "Cancelar")}</button>
+            </form>
+          {:else}
+            <span>
+              <strong>{activeComputerLabel}</strong>
+              <small>{client.device?.name ? `${client.device.name} · ` : ""}{client.transport === "relay" ? client.tr("Connected via Relay (outside local network)", "Conectado via Relay (fora da rede local)") : client.apiBase || (client.hasRelay ? client.tr("Relay ready", "Relay pronto") : "")}</small>
+              {#if client.hasRelay && client.transport !== "relay"}
+                <small>{client.tr("Relay fallback ready for mobile data", "Fallback via Relay pronto para dados móveis")}</small>
+              {/if}
+            </span>
+            {#if client.activeComputer || client.activeComputerId}
+              <button class="small" type="button" onclick={openRenameComputer}>{client.tr("Rename", "Renomear")}</button>
             {/if}
-          </span>
+          {/if}
         </div>
+        <button class="row toggle" type="button" onclick={() => void client.setAutoConnect(!client.autoConnect)}>
+          <span>
+            <strong>{client.tr("Auto-connect on launch", "Entrar automaticamente")}</strong>
+            <small>{client.tr("Open directly into the last computer without asking", "Conectar direto no último computador ao abrir o app")}</small>
+          </span>
+          <i class:on={client.autoConnect} class="switch"></i>
+        </button>
         <div class="block">
           <span class="label">{client.tr("Allowed from this phone", "Permitido neste celular")}</span>
           <div class="scopes">
@@ -128,7 +170,14 @@
           <small class="hint">{client.tr("Change these in Lume on your computer, under Mobile access.", "Mude isso no Lume do computador, em Acesso pelo celular.")}</small>
         </div>
       {/if}
-      <button class="row danger" type="button" onclick={() => void disconnect()}><strong>{client.tr("Disconnect this phone", "Desconectar este celular")}</strong></button>
+      <button class="row" type="button" onclick={() => void client.switchComputer()}>
+        <span>
+          <strong>{client.tr("Switch computer", "Trocar computador")}</strong>
+          <small>{client.tr("Return to saved computers without losing this pairing", "Voltar aos computadores salvos sem perder este pareamento")}</small>
+        </span>
+        <LumeIcon name="arrow-right" size={16} />
+      </button>
+      <button class="row danger" type="button" onclick={() => void disconnect()}><strong>{client.tr("Forget this computer", "Esquecer este computador")}</strong></button>
     </div>
 
     <h2>{client.tr("App", "App")}</h2>
@@ -201,4 +250,7 @@
   .danger strong { color: #d76e66; }
   .small { height: 36px; padding: 0 14px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-strong); background: transparent; font-size: 13.5px; font-weight: 700; }
   .small.primary { border-color: transparent; color: #fff; background: var(--workspace-accent); }
+  .rename-inline { width: 100%; display: flex; align-items: center; gap: 7px; }
+  .rename-inline input { min-width: 0; flex: 1; height: 36px; padding: 0 10px; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-strong); background: var(--workspace-bg); font-size: 14px; outline: 0; }
+  .rename-inline input:focus { border-color: color-mix(in srgb, var(--workspace-accent) 65%, var(--workspace-line)); }
 </style>

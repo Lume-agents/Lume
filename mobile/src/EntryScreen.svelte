@@ -4,6 +4,7 @@
   import LumeMascot from "$lib/LumeMascot.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
   import type { MobileClient } from "./client.svelte";
+  import { extractGatewayHost, formatLastConnected, transportKind, type SavedComputer } from "./savedComputers";
 
   let { client }: { client: MobileClient } = $props();
 
@@ -11,12 +12,16 @@
   let manualGateway = $state(client.apiBase || "");
   let manualCode = $state("");
   let manualLink = $state("");
-  // Keep the default screen clean when the native QR scanner is available.
+  // Keep the default screen clean when the native QR scanner or saved computers are available.
   // svelte-ignore state_referenced_locally
-  let manualOpen = $state(!client.canScan);
+  let manualOpen = $state(!client.canScan && client.savedComputers.length === 0);
   let manualTab = $state<"link" | "lan">("link");
+  let menuOpenId = $state<string | null>(null);
+  let renamingId = $state<string | null>(null);
+  let renameDraft = $state("");
   const apkUrl = "https://github.com/Lume-agents/Lume/releases/latest/download/Lume-Mobile.apk";
   const androidBrowser = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+  const hasSavedComputers = $derived(client.savedComputers.length > 0);
 
   const versionBadge = $derived(client.appVersion ? `v${client.appVersion}` : "");
   const platformTag = $derived(
@@ -55,6 +60,70 @@
   function submitManualLan(event: SubmitEvent) {
     event.preventDefault();
     void client.pair({ gateway: manualGateway, code: manualCode });
+  }
+
+  function computerTransportLabel(computer: SavedComputer) {
+    const kind = transportKind(computer);
+    if (kind === "both") return client.tr("Wi-Fi + Relay", "Wi-Fi + Relay");
+    if (kind === "relay") return client.tr("Relay 5G", "Relay 5G");
+    return client.tr("Local Wi-Fi", "Wi-Fi local");
+  }
+
+  function computerSubtitle(computer: SavedComputer) {
+    if (computer.revoked) {
+      return client.tr("Pairing revoked on PC · scan a new QR", "Pareamento revogado no PC · escaneie um novo QR");
+    }
+    const last = formatLastConnected(computer.lastConnectedAt, client.language);
+    const host = extractGatewayHost(computer.gateway);
+    return host && !computer.name.includes(host) ? `${last} · ${host}` : last;
+  }
+
+  function toggleMenu(id: string) {
+    if (menuOpenId === id) {
+      menuOpenId = null;
+      if (renamingId === id) renamingId = null;
+      return;
+    }
+    menuOpenId = id;
+    renamingId = null;
+  }
+
+  function startRename(computer: SavedComputer) {
+    renamingId = computer.id;
+    renameDraft = computer.name;
+  }
+
+  async function saveRename(event: SubmitEvent, id: string) {
+    event.preventDefault();
+    if (!renameDraft.trim()) return;
+    await client.renameSavedComputer(id, renameDraft);
+    renamingId = null;
+    menuOpenId = null;
+  }
+
+  async function removeComputer(computer: SavedComputer) {
+    if (!confirm(client.tr(`Remove "${computer.name}" from saved computers?`, `Remover "${computer.name}" dos computadores salvos?`))) return;
+    menuOpenId = null;
+    renamingId = null;
+    await client.removeSavedComputer(computer.id);
+  }
+
+  async function selectComputer(computer: SavedComputer) {
+    if (computer.revoked) {
+      if (client.canScan) {
+        void client.scanPairingCode();
+      } else {
+        manualOpen = true;
+        client.pairMessage = client.tr(
+          "This computer revoked this phone. Generate a new QR code in Lume Desktop and paste the link below.",
+          "Este computador revogou este celular. Gere um novo QR Code no Lume do computador e cole o link abaixo.",
+        );
+      }
+      return;
+    }
+    menuOpenId = null;
+    renamingId = null;
+    await client.connectSavedComputer(computer.id);
   }
 </script>
 
@@ -164,25 +233,127 @@
           {client.tr("End-to-end encrypted. No Lume cloud account required.", "Criptografado de ponta a ponta. Sem conta na nuvem do Lume.")}
         </p>
       {:else}
-        <div class="hero">
-          <LumeMascot status={client.phase === "failed" ? "failed" : "idle"} awake size={62} />
-          <h1>{client.tr("Pair with your computer", "Parear com o computador")}</h1>
-          <p>{client.tr("Open Lume → Settings → Mobile access on your computer, then scan the QR code.", "No computador, abra Lume → Ajustes → Acesso pelo celular e escaneie o QR Code.")}</p>
-          <div class="capabilities" aria-hidden="true">
-            <span>{client.tr("Local Wi-Fi", "Wi-Fi local")}</span>
-            <span>{client.tr("5G via Relay", "5G via Relay")}</span>
-            <span>{client.tr("E2E encrypted", "Criptografia E2E")}</span>
-          </div>
+        <div class="hero" class:compact={hasSavedComputers}>
+          <LumeMascot status={client.phase === "failed" ? "failed" : "idle"} awake size={hasSavedComputers ? 54 : 62} />
+          <h1>
+            {hasSavedComputers
+              ? client.tr("Choose a computer", "Escolha um computador")
+              : client.tr("Pair with your computer", "Parear com o computador")}
+          </h1>
+          <p>
+            {hasSavedComputers
+              ? client.tr("Tap a saved computer to connect without a QR code, or pair a new one.", "Toque em um computador salvo para entrar sem QR Code, ou pareie outro.")
+              : client.tr("Open Lume → Settings → Mobile access on your computer, then scan the QR code.", "No computador, abra Lume → Ajustes → Acesso pelo celular e escaneie o QR Code.")}
+          </p>
+          {#if !hasSavedComputers}
+            <div class="capabilities" aria-hidden="true">
+              <span>{client.tr("Local Wi-Fi", "Wi-Fi local")}</span>
+              <span>{client.tr("5G via Relay", "5G via Relay")}</span>
+              <span>{client.tr("E2E encrypted", "Criptografia E2E")}</span>
+            </div>
+          {/if}
         </div>
 
+        {#if hasSavedComputers}
+          <div class="saved-section" in:fade={{ duration: 180 }}>
+            <div class="saved-header">
+              <span class="saved-title">{client.tr("Saved computers", "Computadores salvos")}</span>
+              <button
+                class="auto-pill"
+                class:on={client.autoConnect}
+                type="button"
+                aria-pressed={client.autoConnect}
+                onclick={() => void client.setAutoConnect(!client.autoConnect)}
+              >
+                <span class="auto-dot" aria-hidden="true"></span>
+                <span>{client.tr("Auto-connect", "Entrar automático")}</span>
+              </button>
+            </div>
+
+            <div class="saved-list">
+              {#each client.savedComputers as computer (computer.id)}
+                {@const busy = client.connectingComputerId === computer.id}
+                <div class="saved-item" class:revoked={computer.revoked} class:busy={busy}>
+                  <div class="saved-main">
+                    <button
+                      class="saved-connect"
+                      type="button"
+                      disabled={Boolean(client.connectingComputerId)}
+                      onclick={() => void selectComputer(computer)}
+                    >
+                      <span class="saved-avatar" class:revoked={computer.revoked} aria-hidden="true">
+                        <LumeIcon name={computer.revoked ? "warning" : "server"} size={18} />
+                      </span>
+                      <span class="saved-copy">
+                        <span class="saved-name-row">
+                          <strong>{computer.name}</strong>
+                          <span class="saved-badge" class:relay={transportKind(computer) !== "lan"} class:revoked={computer.revoked}>
+                            {computer.revoked ? client.tr("Re-pair", "Re-parear") : computerTransportLabel(computer)}
+                          </span>
+                        </span>
+                        <small>{computerSubtitle(computer)}</small>
+                      </span>
+                      <span class="saved-trail" aria-hidden="true">
+                        {#if busy}
+                          <span class="btn-spin"></span>
+                        {:else}
+                          <LumeIcon name="arrow-right" size={16} />
+                        {/if}
+                      </span>
+                    </button>
+                    <button
+                      class="saved-more"
+                      class:open={menuOpenId === computer.id}
+                      type="button"
+                      aria-label={client.tr("Computer options", "Opções do computador")}
+                      aria-expanded={menuOpenId === computer.id}
+                      onclick={() => toggleMenu(computer.id)}
+                    >
+                      <span class="dots" aria-hidden="true">•••</span>
+                    </button>
+                  </div>
+
+                  {#if menuOpenId === computer.id}
+                    <div class="saved-drawer" transition:slide={{ duration: 160 }}>
+                      {#if renamingId === computer.id}
+                        <form class="rename-form" onsubmit={(event) => void saveRename(event, computer.id)}>
+                          <input
+                            bind:value={renameDraft}
+                            maxlength="64"
+                            placeholder={client.tr("Computer name", "Nome do computador")}
+                            required
+                          />
+                          <button class="drawer-btn accent" type="submit">{client.tr("Save", "Salvar")}</button>
+                          <button class="drawer-btn" type="button" onclick={() => (renamingId = null)}>{client.tr("Cancel", "Cancelar")}</button>
+                        </form>
+                      {:else}
+                        <div class="drawer-actions">
+                          <button class="drawer-btn" type="button" onclick={() => startRename(computer)}>
+                            <LumeIcon name="rename" size={14} />
+                            <span>{client.tr("Rename", "Renomear")}</span>
+                          </button>
+                          <button class="drawer-btn danger" type="button" onclick={() => void removeComputer(computer)}>
+                            <LumeIcon name="trash" size={14} />
+                            <span>{client.tr("Forget", "Remover")}</span>
+                          </button>
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
         {#if client.canScan}
-          <button class="scan-hero" type="button" onclick={() => void client.scanPairingCode()}>
+          <button class="scan-hero" class:secondary={hasSavedComputers} type="button" onclick={() => void client.scanPairingCode()}>
             <span class="scan-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M7 12h10" /></svg>
             </span>
             <span class="scan-copy">
-              <strong>{client.tr("Scan QR code", "Escanear QR Code")}</strong>
-              <small>{client.tr("Fastest way · works on Wi-Fi or 5G Relay", "Mais rápido · funciona no Wi-Fi ou 5G via Relay")}</small>
+              <strong>{hasSavedComputers ? client.tr("Pair another computer", "Parear outro computador") : client.tr("Scan QR code", "Escanear QR Code")}</strong>
+              <small>{hasSavedComputers ? client.tr("Scan QR code · Wi-Fi or 5G Relay", "Escanear QR Code · Wi-Fi ou 5G via Relay") : client.tr("Fastest way · works on Wi-Fi or 5G Relay", "Mais rápido · funciona no Wi-Fi ou 5G via Relay")}</small>
             </span>
             <LumeIcon name="arrow-right" size={18} />
           </button>
@@ -525,6 +696,230 @@
     background: var(--workspace-accent-soft);
   }
 
+  .hero.compact {
+    padding: 6px 4px 2px;
+    gap: 6px;
+  }
+  .hero.compact h1 { font-size: 22px; }
+  .hero.compact p { font-size: 13.5px; }
+
+  .saved-section {
+    display: grid;
+    gap: 8px;
+  }
+  .saved-header {
+    padding: 0 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .saved-title {
+    color: var(--workspace-faint);
+    font-size: 11.5px;
+    font-weight: 760;
+    letter-spacing: .05em;
+    text-transform: uppercase;
+  }
+  .auto-pill {
+    height: 27px;
+    padding: 0 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 999px;
+    color: var(--workspace-muted);
+    background: var(--workspace-raised);
+    font-size: 11.5px;
+    font-weight: 660;
+    transition: border-color 180ms var(--ease-ios), color 180ms var(--ease-ios), background 180ms var(--ease-ios);
+  }
+  .auto-pill.on {
+    border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line));
+    color: var(--workspace-accent);
+    background: var(--workspace-accent-soft);
+  }
+  .auto-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--workspace-muted) 55%, transparent);
+    transition: background 180ms var(--ease-ios);
+  }
+  .auto-pill.on .auto-dot {
+    background: var(--workspace-accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 22%, transparent);
+  }
+
+  .saved-list {
+    overflow: hidden;
+    border: 1px solid var(--workspace-line);
+    border-radius: 20px;
+    background: color-mix(in srgb, var(--workspace-raised) 94%, transparent);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .14);
+  }
+  .saved-item {
+    border-bottom: 1px solid var(--workspace-line);
+    transition: background 180ms var(--ease-ios);
+  }
+  .saved-item:last-child { border-bottom: 0; }
+  .saved-main {
+    display: flex;
+    align-items: stretch;
+  }
+  .saved-connect {
+    min-width: 0;
+    flex: 1;
+    padding: 13px 10px 13px 14px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    border: 0;
+    color: var(--workspace-strong);
+    background: transparent;
+    text-align: left;
+  }
+  .saved-connect:active {
+    transform: none;
+    background: var(--workspace-subtle);
+  }
+  .saved-connect:disabled { opacity: .72; }
+  .saved-avatar {
+    width: 40px;
+    height: 40px;
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    border-radius: 13px;
+    color: var(--workspace-accent);
+    background: var(--workspace-accent-soft);
+  }
+  .saved-avatar.revoked {
+    color: #e0a84a;
+    background: color-mix(in srgb, #e0a84a 15%, transparent);
+  }
+  .saved-copy {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 3px;
+  }
+  .saved-name-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .saved-name-row strong {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--workspace-strong);
+    font-size: 15px;
+    font-weight: 720;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .saved-copy small {
+    overflow: hidden;
+    color: var(--workspace-muted);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .saved-badge {
+    height: 20px;
+    padding: 0 7px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 999px;
+    color: var(--workspace-muted);
+    background: var(--workspace-subtle);
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+  .saved-badge.relay {
+    color: var(--workspace-accent);
+    background: var(--workspace-accent-soft);
+  }
+  .saved-badge.revoked {
+    color: #e0a84a;
+    background: color-mix(in srgb, #e0a84a 16%, transparent);
+  }
+  .saved-trail {
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    color: var(--workspace-accent);
+  }
+  .saved-more {
+    width: 42px;
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-left: 1px solid color-mix(in srgb, var(--workspace-line) 70%, transparent);
+    color: var(--workspace-faint);
+    background: transparent;
+  }
+  .saved-more.open {
+    color: var(--workspace-strong);
+    background: var(--workspace-subtle);
+  }
+  .saved-more .dots {
+    font-size: 11px;
+    letter-spacing: 1px;
+    line-height: 1;
+  }
+  .saved-drawer {
+    padding: 10px 14px 12px;
+    border-top: 1px solid color-mix(in srgb, var(--workspace-line) 75%, transparent);
+    background: color-mix(in srgb, var(--workspace-subtle) 65%, transparent);
+  }
+  .drawer-actions {
+    display: flex;
+    gap: 8px;
+  }
+  .drawer-btn {
+    height: 36px;
+    padding: 0 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 10px;
+    color: var(--workspace-strong);
+    background: var(--workspace-raised);
+    font-size: 13px;
+    font-weight: 660;
+  }
+  .drawer-actions .drawer-btn { flex: 1; }
+  .drawer-btn.accent {
+    border-color: transparent;
+    color: #fff;
+    background: var(--workspace-accent);
+  }
+  .drawer-btn.danger {
+    border-color: color-mix(in srgb, #d76e66 40%, var(--workspace-line));
+    color: #df857e;
+  }
+  .rename-form {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .rename-form input {
+    min-width: 0;
+    flex: 1;
+    height: 36px;
+    padding: 0 10px;
+    font-size: 14px;
+  }
+
   .scan-hero {
     padding: 16px;
     display: flex;
@@ -537,6 +932,21 @@
     box-shadow: 0 10px 26px color-mix(in srgb, var(--workspace-accent) 28%, transparent);
     text-align: left;
   }
+  .scan-hero.secondary {
+    padding: 14px 15px;
+    border: 1px solid color-mix(in srgb, var(--workspace-accent) 36%, var(--workspace-line));
+    color: var(--workspace-strong);
+    background: color-mix(in srgb, var(--workspace-accent-soft) 65%, var(--workspace-raised));
+    box-shadow: none;
+  }
+  .scan-hero.secondary .scan-icon {
+    width: 42px;
+    height: 42px;
+    color: var(--workspace-accent);
+    background: color-mix(in srgb, var(--workspace-accent) 16%, transparent);
+  }
+  .scan-hero.secondary .scan-copy strong { font-size: 15px; }
+  .scan-hero.secondary .scan-copy small { color: var(--workspace-muted); }
   .scan-icon {
     width: 48px;
     height: 48px;

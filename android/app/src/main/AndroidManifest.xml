@@ -57,5 +57,13 @@
             android:exported="false"
             android:foregroundServiceType="remoteMessaging"
             android:stopWithTask="false" />
+
+        <receiver
+            android:name=".LumeNotificationActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.tulerws.lume.mobile.action.RESOLVE_PERMISSION" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

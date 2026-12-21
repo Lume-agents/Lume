@@ -24,13 +24,29 @@ internal object LumeLiveNotificationBuilder {
         val name: Int,
         val subtitle: Int,
         val badge: Int,
+        val actionsBar: Int,
+        val permSummary: Int,
+        val allowBtn: Int,
+        val denyBtn: Int,
     )
 
     private val expandedRows = listOf(
-        RowIds(R.id.agent_row_0, R.id.agent_avatar_0, R.id.agent_name_0, R.id.agent_sub_0, R.id.agent_badge_0),
-        RowIds(R.id.agent_row_1, R.id.agent_avatar_1, R.id.agent_name_1, R.id.agent_sub_1, R.id.agent_badge_1),
-        RowIds(R.id.agent_row_2, R.id.agent_avatar_2, R.id.agent_name_2, R.id.agent_sub_2, R.id.agent_badge_2),
-        RowIds(R.id.agent_row_3, R.id.agent_avatar_3, R.id.agent_name_3, R.id.agent_sub_3, R.id.agent_badge_3),
+        RowIds(
+            R.id.agent_row_0, R.id.agent_avatar_0, R.id.agent_name_0, R.id.agent_sub_0, R.id.agent_badge_0,
+            R.id.agent_actions_0, R.id.agent_perm_summary_0, R.id.agent_allow_0, R.id.agent_deny_0,
+        ),
+        RowIds(
+            R.id.agent_row_1, R.id.agent_avatar_1, R.id.agent_name_1, R.id.agent_sub_1, R.id.agent_badge_1,
+            R.id.agent_actions_1, R.id.agent_perm_summary_1, R.id.agent_allow_1, R.id.agent_deny_1,
+        ),
+        RowIds(
+            R.id.agent_row_2, R.id.agent_avatar_2, R.id.agent_name_2, R.id.agent_sub_2, R.id.agent_badge_2,
+            R.id.agent_actions_2, R.id.agent_perm_summary_2, R.id.agent_allow_2, R.id.agent_deny_2,
+        ),
+        RowIds(
+            R.id.agent_row_3, R.id.agent_avatar_3, R.id.agent_name_3, R.id.agent_sub_3, R.id.agent_badge_3,
+            R.id.agent_actions_3, R.id.agent_perm_summary_3, R.id.agent_allow_3, R.id.agent_deny_3,
+        ),
     )
 
     fun build(
@@ -95,6 +111,13 @@ internal object LumeLiveNotificationBuilder {
 
         val runningTextColor = ContextCompat.getColor(context, R.color.notif_pill_running_text)
         val attentionTextColor = ContextCompat.getColor(context, R.color.notif_pill_attention_text)
+        val allowLabel = if (pt) "Permitir" else "Allow"
+        val denyLabel = if (pt) "Negar" else "Deny"
+        val fallbackPermPrompt = if (pt) "Aprovar ação?" else "Approve action?"
+
+        // Cap visible rows to 3 when permission action bars are visible so DecoratedCustomViewStyle never clips.
+        val hasAnyQuickAction = model.agents.take(expandedRows.size).any { it.canQuickApprove }
+        val maxVisibleRows = if (hasAnyQuickAction) 3 else expandedRows.size
 
         if (model.agents.isEmpty()) {
             expanded.setViewVisibility(R.id.expanded_idle_summary, View.VISIBLE)
@@ -107,7 +130,7 @@ internal object LumeLiveNotificationBuilder {
             expanded.setViewVisibility(R.id.expanded_idle_summary, View.GONE)
             for (index in expandedRows.indices) {
                 val row = expandedRows[index]
-                val agent = model.agents.getOrNull(index)
+                val agent = if (index < maxVisibleRows) model.agents.getOrNull(index) else null
                 if (agent == null) {
                     expanded.setViewVisibility(row.container, View.GONE)
                     continue
@@ -129,10 +152,44 @@ internal object LumeLiveNotificationBuilder {
                 expanded.setTextColor(row.badge, if (isAttention) attentionTextColor else runningTextColor)
                 expanded.setOnClickPendingIntent(
                     row.container,
-                    sessionPendingIntent(context, notificationId + 10 + index, agent.id),
+                    sessionPendingIntent(context, notificationId + 10 + index, agent.id, agent.computerId),
                 )
+
+                if (agent.canQuickApprove && agent.permissionId.isNotEmpty()) {
+                    expanded.setViewVisibility(row.actionsBar, View.VISIBLE)
+                    expanded.setTextViewText(
+                        row.permSummary,
+                        agent.permissionSummary.ifBlank { fallbackPermPrompt },
+                    )
+                    expanded.setTextViewText(row.allowBtn, allowLabel)
+                    expanded.setTextViewText(row.denyBtn, denyLabel)
+                    expanded.setOnClickPendingIntent(
+                        row.allowBtn,
+                        permissionActionPendingIntent(
+                            context = context,
+                            requestCode = notificationId + 100 + index * 2,
+                            computerId = agent.computerId,
+                            sessionId = agent.id,
+                            permissionId = agent.permissionId,
+                            decision = "allow_once",
+                        ),
+                    )
+                    expanded.setOnClickPendingIntent(
+                        row.denyBtn,
+                        permissionActionPendingIntent(
+                            context = context,
+                            requestCode = notificationId + 101 + index * 2,
+                            computerId = agent.computerId,
+                            sessionId = agent.id,
+                            permissionId = agent.permissionId,
+                            decision = "deny",
+                        ),
+                    )
+                } else {
+                    expanded.setViewVisibility(row.actionsBar, View.GONE)
+                }
             }
-            val extra = model.totalActive - expandedRows.size
+            val extra = model.totalActive - maxVisibleRows
             if (extra > 0) {
                 expanded.setViewVisibility(R.id.expanded_more, View.VISIBLE)
                 val label = if (pt) {
@@ -178,12 +235,50 @@ internal object LumeLiveNotificationBuilder {
         LiveAgentKind.RUNNING -> Color.rgb(91, 166, 232)
     }
 
-    private fun sessionPendingIntent(context: Context, requestCode: Int, sessionId: String): PendingIntent {
+    private fun sessionPendingIntent(
+        context: Context,
+        requestCode: Int,
+        sessionId: String,
+        computerId: String,
+    ): PendingIntent {
         val intent = Intent(context, MainActivity::class.java)
             .setAction(MainActivity.ACTION_OPEN_SESSION)
             .putExtra(MainActivity.EXTRA_SESSION_ID, sessionId)
+            .apply {
+                if (computerId.isNotBlank()) {
+                    putExtra(MainActivity.EXTRA_COMPUTER_ID, computerId)
+                }
+            }
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    internal fun permissionActionPendingIntent(
+        context: Context,
+        requestCode: Int,
+        computerId: String,
+        sessionId: String,
+        permissionId: String,
+        decision: String,
+        alertNotificationId: Int = 0,
+    ): PendingIntent {
+        val intent = Intent(context, LumeNotificationActionReceiver::class.java)
+            .setAction(LumeNotificationActionReceiver.ACTION_RESOLVE_PERMISSION)
+            .putExtra(LumeNotificationActionReceiver.EXTRA_COMPUTER_ID, computerId)
+            .putExtra(LumeNotificationActionReceiver.EXTRA_SESSION_ID, sessionId)
+            .putExtra(LumeNotificationActionReceiver.EXTRA_PERMISSION_ID, permissionId)
+            .putExtra(LumeNotificationActionReceiver.EXTRA_DECISION, decision)
+            .apply {
+                if (alertNotificationId > 0) {
+                    putExtra(LumeNotificationActionReceiver.EXTRA_ALERT_NOTIFICATION_ID, alertNotificationId)
+                }
+            }
+        return PendingIntent.getBroadcast(
             context,
             requestCode,
             intent,

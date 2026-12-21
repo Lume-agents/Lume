@@ -15,6 +15,11 @@ internal data class LiveAgentItem(
     val subtitle: String,
     val kind: LiveAgentKind,
     val badgeText: String,
+    val computerId: String = "",
+    val computerName: String = "",
+    val permissionId: String = "",
+    val permissionSummary: String = "",
+    val canQuickApprove: Boolean = false,
 )
 
 internal data class LiveNotificationModel(
@@ -34,8 +39,9 @@ internal data class LiveNotificationModel(
         append(isOnline).append('|')
         append(totalActive)
         for (agent in agents.take(4)) {
-            append('|').append(agent.id).append(':').append(agent.name)
+            append('|').append(agent.computerId).append(':').append(agent.id).append(':').append(agent.name)
                 .append(':').append(agent.subtitle).append(':').append(agent.kind.name)
+                .append(':').append(agent.permissionId).append(':').append(agent.canQuickApprove)
         }
     }
 }
@@ -50,6 +56,19 @@ internal data class LiveSessionInput(
     val project: String = "",
     val workingDirectory: String = "",
     val agentLabel: String = "",
+    val computerId: String = "",
+    val computerName: String = "",
+    val permissionId: String = "",
+    val permissionSummary: String = "",
+    val canApprove: Boolean = true,
+)
+
+internal data class LiveComputerSnapshotInput(
+    val computerId: String,
+    val computerName: String,
+    val snapshot: JSONObject?,
+    val isOnline: Boolean,
+    val transportBadge: String,
 )
 
 internal object LumeLiveNotificationParser {
@@ -59,28 +78,108 @@ internal object LumeLiveNotificationParser {
         connectionBadge: String,
         isOnline: Boolean,
         language: String,
+        computerId: String = "",
+        computerName: String = "",
+        quickActionsEnabled: Boolean = true,
     ): LiveNotificationModel {
-        val parsed = mutableListOf<LiveSessionInput>()
-        val sessions = snapshot?.optJSONArray("sessions")
-        if (sessions != null) {
-            for (index in 0 until sessions.length()) {
-                val session = sessions.optJSONObject(index) ?: continue
-                parsed.add(
-                    LiveSessionInput(
-                        id = session.optString("id"),
-                        status = session.optString("status"),
-                        hasPendingPermission = session.optJSONObject("pendingPermission") != null,
-                        hasPendingQuestion = session.optJSONObject("pendingQuestion") != null,
-                        sessionName = session.optString("sessionName"),
-                        nativeSessionId = session.optString("nativeSessionId"),
-                        project = session.optString("project"),
-                        workingDirectory = session.optString("workingDirectory"),
-                        agentLabel = session.optString("agentLabel"),
-                    ),
-                )
-            }
+        val parsed = extractSessions(snapshot, computerId, computerName, language)
+        return buildFromSessions(
+            sessions = parsed,
+            connectionDetail = connectionDetail,
+            connectionBadge = connectionBadge,
+            isOnline = isOnline,
+            language = language,
+            showComputerName = false,
+            quickActionsEnabled = quickActionsEnabled,
+        )
+    }
+
+    fun buildMulti(
+        computers: List<LiveComputerSnapshotInput>,
+        connectionDetail: String,
+        language: String,
+        quickActionsEnabled: Boolean = true,
+    ): LiveNotificationModel {
+        val pt = language.lowercase().startsWith("pt")
+        if (computers.isEmpty()) {
+            return buildFromSessions(
+                sessions = emptyList(),
+                connectionDetail = connectionDetail,
+                connectionBadge = "Lume",
+                isOnline = false,
+                language = language,
+                showComputerName = false,
+                quickActionsEnabled = quickActionsEnabled,
+            )
         }
-        return buildFromSessions(parsed, connectionDetail, connectionBadge, isOnline, language)
+        val multi = computers.size > 1
+        val onlineCount = computers.count { it.isOnline }
+        val anyOnline = onlineCount > 0
+        val badge = when {
+            !multi -> {
+                val single = computers.first()
+                if (single.isOnline) single.transportBadge else if (pt) "Reconectando" else "Reconnecting"
+            }
+            onlineCount == computers.size -> "$onlineCount PCs"
+            onlineCount > 0 -> "$onlineCount/${computers.size} PCs"
+            else -> if (pt) "Reconectando" else "Reconnecting"
+        }
+        val combined = mutableListOf<LiveSessionInput>()
+        for (computer in computers) {
+            if (!computer.isOnline && computer.snapshot == null) continue
+            combined.addAll(
+                extractSessions(
+                    snapshot = if (computer.isOnline) computer.snapshot else null,
+                    computerId = computer.computerId,
+                    computerName = computer.computerName,
+                    language = language,
+                ),
+            )
+        }
+        return buildFromSessions(
+            sessions = combined,
+            connectionDetail = connectionDetail,
+            connectionBadge = badge,
+            isOnline = anyOnline,
+            language = language,
+            showComputerName = multi,
+            quickActionsEnabled = quickActionsEnabled,
+        )
+    }
+
+    fun extractSessions(
+        snapshot: JSONObject?,
+        computerId: String,
+        computerName: String,
+        language: String,
+    ): List<LiveSessionInput> {
+        val parsed = mutableListOf<LiveSessionInput>()
+        val sessions = snapshot?.optJSONArray("sessions") ?: return parsed
+        for (index in 0 until sessions.length()) {
+            val session = sessions.optJSONObject(index) ?: continue
+            val pendingPermission = session.optJSONObject("pendingPermission")
+            val capabilities = session.optJSONObject("capabilities")
+            val canApprove = capabilities == null || capabilities.optBoolean("canApprove", true)
+            parsed.add(
+                LiveSessionInput(
+                    id = session.optString("id"),
+                    status = session.optString("status"),
+                    hasPendingPermission = pendingPermission != null,
+                    hasPendingQuestion = session.optJSONObject("pendingQuestion") != null,
+                    sessionName = session.optString("sessionName"),
+                    nativeSessionId = session.optString("nativeSessionId"),
+                    project = session.optString("project"),
+                    workingDirectory = session.optString("workingDirectory"),
+                    agentLabel = session.optString("agentLabel"),
+                    computerId = computerId,
+                    computerName = computerName,
+                    permissionId = pendingPermission?.optString("id").orEmpty(),
+                    permissionSummary = permissionDetail(pendingPermission, language),
+                    canApprove = canApprove,
+                ),
+            )
+        }
+        return parsed
     }
 
     fun buildFromSessions(
@@ -89,6 +188,8 @@ internal object LumeLiveNotificationParser {
         connectionBadge: String,
         isOnline: Boolean,
         language: String,
+        showComputerName: Boolean = false,
+        quickActionsEnabled: Boolean = true,
     ): LiveNotificationModel {
         val pt = language.lowercase().startsWith("pt")
         val items = mutableListOf<LiveAgentItem>()
@@ -106,20 +207,36 @@ internal object LumeLiveNotificationParser {
             }
             val name = displayName(session.sessionName, session.project, session.agentLabel)
             val seed = avatarSeed(session.nativeSessionId, session.sessionName, id)
-            val subtitle = subtitle(session.agentLabel, session.workingDirectory, session.project)
+            val baseSubtitle = subtitle(session.agentLabel, session.workingDirectory, session.project)
+            val pcName = session.computerName.trim()
+            val formattedSubtitle = if (showComputerName && pcName.isNotEmpty()) {
+                "$pcName · $baseSubtitle"
+            } else {
+                baseSubtitle
+            }
             val badgeText = when (kind) {
                 LiveAgentKind.PERMISSION -> if (pt) "Permissão" else "Approve"
                 LiveAgentKind.QUESTION -> if (pt) "Pergunta" else "Question"
                 LiveAgentKind.RUNNING -> if (pt) "Rodando" else "Running"
             }
+            val permId = session.permissionId.trim()
+            val canQuickApprove = quickActionsEnabled &&
+                kind == LiveAgentKind.PERMISSION &&
+                session.canApprove &&
+                permId.isNotEmpty()
             items.add(
                 LiveAgentItem(
                     id = id,
                     seed = seed,
                     name = name,
-                    subtitle = subtitle,
+                    subtitle = formattedSubtitle,
                     kind = kind,
                     badgeText = badgeText,
+                    computerId = session.computerId.trim(),
+                    computerName = pcName,
+                    permissionId = permId,
+                    permissionSummary = session.permissionSummary.trim(),
+                    canQuickApprove = canQuickApprove,
                 ),
             )
         }
@@ -184,6 +301,27 @@ internal object LumeLiveNotificationParser {
             agents = sorted,
             totalActive = total,
         )
+    }
+
+    fun permissionDetail(pendingPermission: JSONObject?, language: String): String {
+        if (pendingPermission == null) return ""
+        val pt = language.lowercase().startsWith("pt")
+        val rawSummary = pendingPermission.opt("summary")
+        val summary = when (rawSummary) {
+            is JSONObject -> {
+                val preferred = if (pt) rawSummary.optString("ptBr").ifBlank { rawSummary.optString("pt-BR") } else rawSummary.optString("en")
+                preferred.ifBlank { rawSummary.optString("en") }.ifBlank { rawSummary.optString("ptBr") }.trim()
+            }
+            is String -> rawSummary.trim()
+            else -> ""
+        }
+        val resource = pendingPermission.optString("resource").trim()
+        return when {
+            summary.isNotEmpty() && resource.isNotEmpty() && !summary.contains(resource, ignoreCase = true) -> "$summary · $resource"
+            summary.isNotEmpty() -> summary
+            resource.isNotEmpty() -> resource
+            else -> ""
+        }.take(96)
     }
 
     fun displayName(sessionName: String, project: String, agentLabel: String): String {

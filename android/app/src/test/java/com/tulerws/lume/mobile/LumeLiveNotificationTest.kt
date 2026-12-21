@@ -144,4 +144,67 @@ class LumeLiveNotificationTest {
         )
         assertNotEquals(idleA.fingerprint, active.fingerprint)
     }
+
+    @Test
+    fun aggregatesMultiPcAndExposesQuickPermissionActions() {
+        val sessions = listOf(
+            LiveSessionInput(
+                id = "s-work-perm",
+                status = "permission_required",
+                hasPendingPermission = true,
+                hasPendingQuestion = false,
+                sessionName = "Deploy API",
+                workingDirectory = "/home/user/api",
+                agentLabel = "Codex",
+                computerId = "desktop:work",
+                computerName = "Workstation",
+                permissionId = "perm-42",
+                permissionSummary = "Run npm test",
+                canApprove = true,
+            ),
+            LiveSessionInput(
+                id = "s-home-run",
+                status = "running",
+                hasPendingPermission = false,
+                hasPendingQuestion = false,
+                sessionName = "Mobile UI",
+                workingDirectory = "/home/user/Lume",
+                agentLabel = "Claude Code",
+                computerId = "desktop:home",
+                computerName = "Home PC",
+            ),
+        )
+
+        val model = LumeLiveNotificationParser.buildFromSessions(
+            sessions = sessions,
+            connectionDetail = "",
+            connectionBadge = "2 PCs",
+            isOnline = true,
+            language = "pt-BR",
+            showComputerName = true,
+            quickActionsEnabled = true,
+        )
+
+        assertEquals("2 PCs", model.connectionBadge)
+        assertEquals(2, model.totalActive)
+        assertEquals("Workstation · Codex · api", model.agents[0].subtitle)
+        assertEquals("Home PC · Claude Code · Lume", model.agents[1].subtitle)
+        assertEquals("desktop:work", model.agents[0].computerId)
+        assertEquals("perm-42", model.agents[0].permissionId)
+        assertEquals("Run npm test", model.agents[0].permissionSummary)
+        assertTrue(model.agents[0].canQuickApprove)
+        assertFalse(model.agents[1].canQuickApprove)
+
+        // Biometric verification disables one-tap quick actions in notifications.
+        val biometricLocked = LumeLiveNotificationParser.buildFromSessions(
+            sessions = sessions,
+            connectionDetail = "",
+            connectionBadge = "2 PCs",
+            isOnline = true,
+            language = "pt-BR",
+            showComputerName = true,
+            quickActionsEnabled = false,
+        )
+        assertFalse(biometricLocked.agents[0].canQuickApprove)
+    }
 }

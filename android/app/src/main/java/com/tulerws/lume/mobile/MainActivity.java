@@ -11,6 +11,8 @@ public class MainActivity extends BridgeActivity {
         "com.tulerws.lume.mobile.action.OPEN_SESSION";
     public static final String EXTRA_SESSION_ID =
         "com.tulerws.lume.mobile.extra.SESSION_ID";
+    public static final String EXTRA_COMPUTER_ID =
+        "com.tulerws.lume.mobile.extra.COMPUTER_ID";
 
     @Override
     public void onCreate(Bundle savedInstanceState) {

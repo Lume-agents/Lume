@@ -6,8 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -21,9 +21,14 @@ internal class LumeAgentNotifier(context: Context) {
     private val applicationContext = context.applicationContext
     private val state = applicationContext.getSharedPreferences(STATE_STORE, Context.MODE_PRIVATE)
 
-    fun observe(snapshot: JSONObject) {
+    fun observe(
+        snapshot: JSONObject,
+        computerId: String = "",
+        computerName: String = "",
+        showComputerName: Boolean = false,
+    ) {
         synchronized(notificationLock) {
-            observeLocked(snapshot)
+            observeLocked(snapshot, computerId, computerName, showComputerName)
         }
     }
 
@@ -36,8 +41,20 @@ internal class LumeAgentNotifier(context: Context) {
             var changed = false
             for (index in 0 until events.length()) {
                 val event = events.optJSONObject(index) ?: continue
+                val eventType = event.optString("type")
+                if (eventType == "scheduled_task") {
+                    val eventId = event.optString("eventId").ifBlank {
+                        "scheduled:${event.optString("taskId")}:${event.optLong("occurredAt")}"
+                    }
+                    val seenKey = "scheduled:$eventId"
+                    if (seenKey !in seen && notifyScheduledTask(event)) {
+                        seen.add(seenKey)
+                        changed = true
+                    }
+                    continue
+                }
                 val notice = LumeUsageReset.notice(
-                    event.optString("type"), event.optString("eventId"), event.optLong("occurredAt"),
+                    eventType, event.optString("eventId"), event.optLong("occurredAt"),
                     event.optString("agent"), event.optString("windowLabel"), event.optInt("remainingPercent", -1), Locale.getDefault().language,
                     System.currentTimeMillis(),
                 ) ?: continue
@@ -54,69 +71,128 @@ internal class LumeAgentNotifier(context: Context) {
         synchronized(notificationLock) {
             state.edit {
                 remove(STATUSES)
-                .remove(PERMISSIONS)
-                .remove(QUESTIONS)
-                .remove(USAGE_RESETS)
+                    .remove(PERMISSIONS)
+                    .remove(QUESTIONS)
+                    .remove(USAGE_RESETS)
             }
         }
     }
 
-    private fun observeLocked(snapshot: JSONObject) {
+    fun clearComputer(computerId: String) {
+        if (computerId.isBlank()) return
+        synchronized(notificationLock) {
+            val prefix = "$computerId::"
+            val statuses = decodeStatuses(state.getString(STATUSES, null)).filterKeys { !it.startsWith(prefix) }
+            val perms = decodeStatuses(state.getString(PERMISSIONS, null)).filterKeys { !it.startsWith(prefix) }
+            val questions = decodeStatuses(state.getString(QUESTIONS, null)).filterKeys { !it.startsWith(prefix) }
+            state.edit {
+                putString(STATUSES, JSONObject(statuses as Map<*, *>).toString())
+                    .putString(PERMISSIONS, JSONObject(perms as Map<*, *>).toString())
+                    .putString(QUESTIONS, JSONObject(questions as Map<*, *>).toString())
+            }
+        }
+    }
+
+    private fun observeLocked(
+        snapshot: JSONObject,
+        computerId: String,
+        computerName: String,
+        showComputerName: Boolean,
+    ) {
         val sessions = snapshot.optJSONArray("sessions") ?: return
-        val previous = decodeStatuses(state.getString(STATUSES, null))
-        val previousPermissions = decodeStatuses(state.getString(PERMISSIONS, null))
-        val previousQuestions = decodeStatuses(state.getString(QUESTIONS, null))
-        val current = linkedMapOf<String, String>()
-        val currentPermissions = linkedMapOf<String, String>()
-        val currentQuestions = linkedMapOf<String, String>()
+        val prefix = if (computerId.isNotBlank()) "$computerId::" else ""
+        val allPrevious = decodeStatuses(state.getString(STATUSES, null))
+        val allPreviousPermissions = decodeStatuses(state.getString(PERMISSIONS, null))
+        val allPreviousQuestions = decodeStatuses(state.getString(QUESTIONS, null))
+
+        // Preserve entries belonging to other computers when observing one computer's snapshot.
+        val nextStatuses = LinkedHashMap<String, String>()
+        val nextPermissions = LinkedHashMap<String, String>()
+        val nextQuestions = LinkedHashMap<String, String>()
+        if (prefix.isNotEmpty()) {
+            for ((k, v) in allPrevious) if (!k.startsWith(prefix)) nextStatuses[k] = v
+            for ((k, v) in allPreviousPermissions) if (!k.startsWith(prefix)) nextPermissions[k] = v
+            for ((k, v) in allPreviousQuestions) if (!k.startsWith(prefix)) nextQuestions[k] = v
+        }
+
+        val hadPreviousForComputer = if (prefix.isNotEmpty()) {
+            allPrevious.keys.any { it.startsWith(prefix) }
+        } else {
+            allPrevious.isNotEmpty()
+        }
+
         for (index in 0 until sessions.length()) {
             val session = sessions.optJSONObject(index) ?: continue
-            val id = session.optString("id").takeIf(String::isNotBlank) ?: continue
+            val rawId = session.optString("id").takeIf(String::isNotBlank) ?: continue
+            val key = "$prefix$rawId"
             val status = session.optString("status")
-            current[id] = status
-            val permissionId = session
-                .optJSONObject("pendingPermission")
-                ?.optString("id")
-                ?.takeIf(String::isNotBlank)
+            nextStatuses[key] = status
+            val permissionObj = session.optJSONObject("pendingPermission")
+            val permissionId = permissionObj?.optString("id")?.takeIf(String::isNotBlank)
             if (permissionId != null) {
-                currentPermissions[id] = permissionId
-            } else if (previousPermissions[id] != null) {
-                currentPermissions[id] = previousPermissions.getValue(id)
+                nextPermissions[key] = permissionId
+            } else if (allPreviousPermissions[key] != null) {
+                nextPermissions[key] = allPreviousPermissions.getValue(key)
             }
             val questionId = session
                 .optJSONObject("pendingQuestion")
                 ?.optString("id")
                 ?.takeIf(String::isNotBlank)
             if (questionId != null) {
-                currentQuestions[id] = questionId
-            } else if (previousQuestions[id] != null) {
-                currentQuestions[id] = previousQuestions.getValue(id)
+                nextQuestions[key] = questionId
+            } else if (allPreviousQuestions[key] != null) {
+                nextQuestions[key] = allPreviousQuestions.getValue(key)
             }
             val isNewPermission = status == "permission_required" &&
                 permissionId != null &&
-                previousPermissions[id] != permissionId
+                allPreviousPermissions[key] != permissionId
             val isNewQuestion = status == "waiting_for_input" &&
                 questionId != null &&
-                previousQuestions[id] != questionId
+                allPreviousQuestions[key] != questionId
             val isStatusTransition = status != "permission_required" &&
-                previous[id] != null &&
-                previous[id] != status
-            if (previous.isNotEmpty() && (isNewPermission || isNewQuestion || isStatusTransition)) {
-                notifyTransition(session, status, questionId)
+                allPrevious[key] != null &&
+                allPrevious[key] != status
+            if (hadPreviousForComputer && (isNewPermission || isNewQuestion || isStatusTransition)) {
+                notifyTransition(
+                    session = session,
+                    status = status,
+                    permissionId = permissionId,
+                    questionId = questionId,
+                    computerId = computerId,
+                    computerName = computerName,
+                    showComputerName = showComputerName,
+                )
             }
         }
         state.edit {
-            putString(STATUSES, JSONObject(current as Map<*, *>).toString())
-                .putString(PERMISSIONS, JSONObject(currentPermissions as Map<*, *>).toString())
-                .putString(QUESTIONS, JSONObject(currentQuestions as Map<*, *>).toString())
+            putString(STATUSES, JSONObject(nextStatuses as Map<*, *>).toString())
+                .putString(PERMISSIONS, JSONObject(nextPermissions as Map<*, *>).toString())
+                .putString(QUESTIONS, JSONObject(nextQuestions as Map<*, *>).toString())
         }
     }
 
-    private fun notifyTransition(session: JSONObject, status: String, questionId: String?) {
+    private fun notifyTransition(
+        session: JSONObject,
+        status: String,
+        permissionId: String?,
+        questionId: String?,
+        computerId: String,
+        computerName: String,
+        showComputerName: Boolean,
+    ) {
         if (!LumeNativePreferences.notificationsEnabled(applicationContext)) return
-        val pt = Locale.getDefault().language.lowercase().startsWith("pt")
+        val language = Locale.getDefault().language
+        val pt = language.lowercase().startsWith("pt")
+        val pendingPermission = session.optJSONObject("pendingPermission")
+        val permissionDetail = LumeLiveNotificationParser.permissionDetail(pendingPermission, language)
         val body = when (status) {
-            "permission_required" -> if (pt) "Precisa de uma decisão de permissão." else "Needs a permission decision."
+            "permission_required" -> if (permissionDetail.isNotBlank()) {
+                permissionDetail
+            } else if (pt) {
+                "Precisa de uma decisão de permissão."
+            } else {
+                "Needs a permission decision."
+            }
             "waiting_for_input" -> if (questionId != null) {
                 if (pt) "Está esperando a sua resposta." else "Is waiting for your answer."
             } else {
@@ -138,7 +214,12 @@ internal class LumeAgentNotifier(context: Context) {
         ensureChannel()
         val sessionId = session.optString("id")
         val title = LumeLiveNotificationParser.sessionDisplayName(session)
-        val subtitle = LumeLiveNotificationParser.sessionSubtitle(session)
+        val baseSubtitle = LumeLiveNotificationParser.sessionSubtitle(session)
+        val subtitle = if (showComputerName && computerName.isNotBlank()) {
+            "$computerName · $baseSubtitle"
+        } else {
+            baseSubtitle
+        }
         val detail = if (subtitle.isBlank() || subtitle.equals(title, ignoreCase = true)) {
             body
         } else {
@@ -156,18 +237,22 @@ internal class LumeAgentNotifier(context: Context) {
             .coerceIn(72, 160)
         val avatarBitmap = LumeThreadAvatar.renderBitmap(avatarSeed, avatarPx, badgeColor)
 
-        val notificationKey = "$sessionId:$status:${questionId.orEmpty()}"
+        val notificationKey = "$computerId:$sessionId:$status:${permissionId.orEmpty()}:${questionId.orEmpty()}"
+        val notifId = notificationId(notificationKey)
         val intent = Intent(applicationContext, MainActivity::class.java)
             .setAction(MainActivity.ACTION_OPEN_SESSION)
             .putExtra(MainActivity.EXTRA_SESSION_ID, sessionId)
+            .apply {
+                if (computerId.isNotBlank()) putExtra(MainActivity.EXTRA_COMPUTER_ID, computerId)
+            }
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val pendingIntent = PendingIntent.getActivity(
             applicationContext,
-            notificationId(notificationKey),
+            notifId,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_lume_notification)
             .setLargeIcon(avatarBitmap)
             .setColor(Color.rgb(104, 184, 135))
@@ -184,9 +269,46 @@ internal class LumeAgentNotifier(context: Context) {
                     NotificationCompat.PRIORITY_DEFAULT
                 },
             )
-            .build()
-        NotificationManagerCompat.from(applicationContext)
-            .notify(notificationId(notificationKey), notification)
+
+        val capabilities = session.optJSONObject("capabilities")
+        val canApprove = capabilities == null || capabilities.optBoolean("canApprove", true)
+        if (
+            status == "permission_required" &&
+            !permissionId.isNullOrBlank() &&
+            canApprove &&
+            !LumeNativePreferences.biometricEnabled(applicationContext)
+        ) {
+            val allowPending = LumeLiveNotificationBuilder.permissionActionPendingIntent(
+                context = applicationContext,
+                requestCode = notificationId("$notificationKey:allow"),
+                computerId = computerId,
+                sessionId = sessionId,
+                permissionId = permissionId,
+                decision = "allow_once",
+                alertNotificationId = notifId,
+            )
+            val denyPending = LumeLiveNotificationBuilder.permissionActionPendingIntent(
+                context = applicationContext,
+                requestCode = notificationId("$notificationKey:deny"),
+                computerId = computerId,
+                sessionId = sessionId,
+                permissionId = permissionId,
+                decision = "deny",
+                alertNotificationId = notifId,
+            )
+            builder.addAction(
+                0,
+                if (pt) "Permitir" else "Allow once",
+                allowPending,
+            )
+            builder.addAction(
+                0,
+                if (pt) "Negar" else "Deny",
+                denyPending,
+            )
+        }
+
+        NotificationManagerCompat.from(applicationContext).notify(notifId, builder.build())
     }
 
     private fun notifyUsageReset(notice: LumeUsageResetNotice): Boolean {
@@ -203,6 +325,52 @@ internal class LumeAgentNotifier(context: Context) {
             .setContentTitle("Lume")
             .setContentText(notice.body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(notice.body))
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+        return runCatching { NotificationManagerCompat.from(applicationContext).notify(id, notification); true }.getOrDefault(false)
+    }
+
+    private fun notifyScheduledTask(event: JSONObject): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
+        ensureChannel()
+        val taskName = event.optString("taskName").ifBlank { "Automação" }
+        val status = event.optString("status")
+        val pt = Locale.getDefault().language.lowercase().startsWith("pt")
+        val title = if (status == "failed") {
+            if (pt) "Lume · Falha em $taskName" else "Lume · $taskName failed"
+        } else {
+            "Lume · $taskName"
+        }
+        val summary = event.optString("summary").ifBlank {
+            if (pt) "Tarefa agendada executada." else "Scheduled automation ran."
+        }
+        val sessionId = event.optString("sessionId").takeIf(String::isNotBlank)
+        val eventId = event.optString("eventId").ifBlank { "${event.optString("taskId")}:${event.optLong("occurredAt")}" }
+        val id = notificationId("scheduled-task:$eventId")
+        val intent = Intent(applicationContext, MainActivity::class.java)
+            .apply {
+                if (sessionId != null) {
+                    setAction(MainActivity.ACTION_OPEN_SESSION)
+                    putExtra(MainActivity.EXTRA_SESSION_ID, sessionId)
+                }
+            }
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val pendingIntent = PendingIntent.getActivity(
+            applicationContext,
+            id,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_lume_notification)
+            .setColor(if (status == "failed") Color.rgb(216, 110, 102) else Color.rgb(104, 184, 135))
+            .setContentTitle(title)
+            .setContentText(summary)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)

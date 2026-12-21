@@ -15,4 +15,9 @@
     <color name="notif_dot_live">#37A86E</color>
     <color name="notif_dot_attention">#D9861C</color>
     <color name="notif_dot_offline">#8C9992</color>
+    <color name="notif_btn_allow_bg">#2E9C63</color>
+    <color name="notif_btn_allow_text">#FFFFFF</color>
+    <color name="notif_btn_deny_bg">#1CD2564E</color>
+    <color name="notif_btn_deny_stroke">#3AD2564E</color>
+    <color name="notif_btn_deny_text">#B43C35</color>
 </resources>

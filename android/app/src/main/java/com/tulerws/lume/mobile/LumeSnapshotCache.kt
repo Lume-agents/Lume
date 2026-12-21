@@ -27,8 +27,8 @@ internal interface LumeSnapshotDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun save(snapshot: LumeCachedSnapshot)
 
-    @Query("DELETE FROM lume_snapshot_cache WHERE deviceId != :deviceId")
-    suspend fun removeOtherDevices(deviceId: String)
+    @Query("DELETE FROM lume_snapshot_cache WHERE deviceId = :deviceId")
+    suspend fun removeDevice(deviceId: String)
 
     @Query("DELETE FROM lume_snapshot_cache")
     suspend fun clear()
@@ -75,7 +75,10 @@ internal class LumeSnapshotCache(context: Context) {
                 updatedAt = System.currentTimeMillis(),
             ),
         )
-        database.snapshots().removeOtherDevices(deviceId)
+    }
+
+    suspend fun remove(deviceId: String) {
+        database.snapshots().removeDevice(deviceId)
     }
 
     suspend fun clear() {

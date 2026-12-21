@@ -48,12 +48,29 @@ internal data class LumeStoredCredentials(
 internal data class LumeSavedStore(
     val activeId: String? = null,
     val autoConnect: Boolean = true,
+    val monitoredIds: List<String> = emptyList(),
     val profiles: List<LumeStoredCredentials> = emptyList(),
 ) {
     fun activeProfile(): LumeStoredCredentials? {
         val current = activeId?.let { id -> profiles.firstOrNull { it.id == id } }
         if (current != null && !current.revoked) return current
         return null
+    }
+
+    fun monitoredProfiles(): List<LumeStoredCredentials> {
+        val active = activeProfile()
+        val byId = profiles.filterNot { it.revoked }.associateBy { it.id }
+        val result = LinkedHashMap<String, LumeStoredCredentials>()
+        if (active != null) result[active.id] = active
+        for (id in monitoredIds) {
+            val profile = byId[id] ?: continue
+            result[profile.id] = profile
+        }
+        return result.values.take(MAX_MONITORED_PROFILES)
+    }
+
+    companion object {
+        const val MAX_MONITORED_PROFILES = 6
     }
 }
 
@@ -77,6 +94,7 @@ internal class LumeCredentialStore(
         val migrated = LumeSavedStore(
             activeId = legacy.id,
             autoConnect = true,
+            monitoredIds = listOf(legacy.id),
             profiles = listOf(legacy),
         )
         runCatching { writeStore(migrated) }
@@ -125,8 +143,17 @@ internal class LumeCredentialStore(
                 if (item.id != resolvedId) add(item)
             }
         }.take(MAX_PROFILES)
+        val nextMonitored = buildList {
+            if (setActive) add(merged.id)
+            for (existingId in store.monitoredIds) {
+                val mapped = if (existingId == matching?.id) merged.id else existingId
+                if (mapped !in this && updatedList.any { it.id == mapped && !it.revoked }) add(mapped)
+            }
+            if (!setActive && merged.id !in this && store.monitoredIds.isEmpty()) add(merged.id)
+        }.take(LumeSavedStore.MAX_MONITORED_PROFILES)
         val nextStore = store.copy(
             activeId = if (setActive) merged.id else store.activeId,
+            monitoredIds = nextMonitored,
             profiles = updatedList,
         )
         writeStore(nextStore)
@@ -147,8 +174,42 @@ internal class LumeCredentialStore(
                 if (item.id != id) add(item)
             }
         }
-        writeStore(store.copy(activeId = updatedTarget.id, profiles = reordered))
+        val nextMonitored = buildList {
+            add(updatedTarget.id)
+            for (existingId in store.monitoredIds) {
+                if (existingId != updatedTarget.id && reordered.any { it.id == existingId && !it.revoked }) {
+                    add(existingId)
+                }
+            }
+        }.take(LumeSavedStore.MAX_MONITORED_PROFILES)
+        writeStore(store.copy(activeId = updatedTarget.id, monitoredIds = nextMonitored, profiles = reordered))
         return updatedTarget
+    }
+
+    suspend fun setMonitoredIds(ids: List<String>, activeOverride: String? = null): LumeSavedStore {
+        val store = readStore()
+        val validIds = store.profiles.filterNot { it.revoked }.map { it.id }.toSet()
+        val filtered = ids.map(String::trim).filter { it in validIds }.distinct()
+            .take(LumeSavedStore.MAX_MONITORED_PROFILES)
+        val nextActive = when {
+            activeOverride != null && activeOverride in filtered -> activeOverride
+            store.activeId != null && store.activeId in filtered -> store.activeId
+            else -> filtered.firstOrNull()
+        }
+        val next = store.copy(activeId = nextActive, monitoredIds = filtered)
+        writeStore(next)
+        return next
+    }
+
+    suspend fun setMonitored(id: String, enabled: Boolean): LumeSavedStore {
+        val store = readStore()
+        val current = store.monitoredProfiles().map { it.id }
+        val nextIds = if (enabled) {
+            (current + id).distinct()
+        } else {
+            current.filterNot { it == id }
+        }
+        return setMonitoredIds(nextIds)
     }
 
     suspend fun setAutoConnect(enabled: Boolean) {
@@ -219,8 +280,9 @@ internal class LumeCredentialStore(
             }
         }
         if (affectedId == null) return false
-        val nextActive = if (store.activeId == affectedId) null else store.activeId
-        writeStore(store.copy(activeId = nextActive, profiles = updated))
+        val nextMonitored = store.monitoredIds.filterNot { it == affectedId }
+        val nextActive = if (store.activeId == affectedId) nextMonitored.firstOrNull() else store.activeId
+        writeStore(store.copy(activeId = nextActive, monitoredIds = nextMonitored, profiles = updated))
         return true
     }
 
@@ -228,8 +290,9 @@ internal class LumeCredentialStore(
         val store = readStore()
         val removed = store.profiles.firstOrNull { it.id == id } ?: return null
         val remaining = store.profiles.filterNot { it.id == id }
-        val nextActive = if (store.activeId == id) null else store.activeId
-        writeStore(store.copy(activeId = nextActive, profiles = remaining))
+        val nextMonitored = store.monitoredIds.filterNot { it == id }
+        val nextActive = if (store.activeId == id) nextMonitored.firstOrNull() else store.activeId
+        writeStore(store.copy(activeId = nextActive, monitoredIds = nextMonitored, profiles = remaining))
         return removed.deviceId
     }
 
@@ -245,6 +308,7 @@ internal class LumeCredentialStore(
         val root = JSONObject()
             .put("activeId", store.activeId ?: JSONObject.NULL)
             .put("autoConnect", store.autoConnect)
+            .put("monitoredIds", JSONArray(store.monitoredIds))
             .put(
                 "profiles",
                 JSONArray().apply {
@@ -281,6 +345,16 @@ internal class LumeCredentialStore(
                 root.optString("activeId").takeIf(String::isNotBlank)
             }
             val autoConnect = root.optBoolean("autoConnect", true)
+            val monitoredArray = root.optJSONArray("monitoredIds")
+            val monitoredIds = buildList {
+                if (monitoredArray != null) {
+                    for (index in 0 until monitoredArray.length()) {
+                        monitoredArray.optString(index).trim().takeIf(String::isNotBlank)?.let(::add)
+                    }
+                } else if (activeId != null) {
+                    add(activeId)
+                }
+            }.distinct()
             val array = root.optJSONArray("profiles") ?: JSONArray()
             val profiles = ArrayList<LumeStoredCredentials>(array.length())
             for (index in 0 until array.length()) {
@@ -290,6 +364,7 @@ internal class LumeCredentialStore(
             LumeSavedStore(
                 activeId = activeId,
                 autoConnect = autoConnect,
+                monitoredIds = monitoredIds,
                 profiles = profiles,
             )
         }.getOrNull()

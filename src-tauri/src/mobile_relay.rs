@@ -41,6 +41,8 @@ const MAX_INFLIGHT_SECURE_REQUESTS: usize = 16;
 const CHUNK_TRANSFER_TTL: Duration = Duration::from_secs(30);
 const CHUNK_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 const RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+const RELAY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(65);
+const RELAY_HEALTHY_SESSION_RESET: Duration = Duration::from_secs(5);
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const RELAY_STREAM_COALESCE_INTERVAL: Duration = Duration::from_millis(300);
 const RECEIVE_TIMEOUT_ACTIVE: Duration = Duration::from_millis(40);
@@ -602,48 +604,45 @@ fn run_worker(
                 if let Err(error) = link.set_read_timeout(Some(RECEIVE_TIMEOUT_IDLE)) {
                     update_status(&running, &status, app.as_ref(), false, Some(error));
                     link.close();
-                    continue;
-                }
-                backoff = Duration::from_secs(1);
-                subscribers.clear();
-                authorized_fingerprints.clear();
-                reassembler.clear();
+                } else {
+                    subscribers.clear();
+                    authorized_fingerprints.clear();
+                    reassembler.clear();
 
-                let mut setup_error = None;
-                if let Ok(keys) = state.mobile_device_relay_keys() {
-                    for (_, key) in keys {
-                        if let Ok(raw_key) = decode_public_key(&key) {
-                            if let Err(error) = link.authorize(&raw_key) {
+                    let mut setup_error = None;
+                    if let Ok(keys) = state.mobile_device_relay_keys() {
+                        for (_, key) in keys {
+                            if let Ok(raw_key) = decode_public_key(&key) {
+                                if let Err(error) = link.authorize(&raw_key) {
+                                    setup_error = Some(error);
+                                    break;
+                                }
+                                if let Ok(fp) = relay_public_key_fingerprint(&key) {
+                                    authorized_fingerprints.insert(fp);
+                                }
+                            }
+                        }
+                    }
+                    if setup_error.is_none() {
+                        if let Some((secret, ttl)) = gateway.active_relay_pairing_offer() {
+                            if let Err(error) =
+                                link.open_pairing(&secret, ttl.min(u32::MAX as u64) as u32)
+                            {
                                 setup_error = Some(error);
-                                break;
-                            }
-                            if let Ok(fp) = relay_public_key_fingerprint(&key) {
-                                authorized_fingerprints.insert(fp);
                             }
                         }
                     }
-                }
-                if setup_error.is_none() {
-                    if let Some((secret, ttl)) = gateway.active_relay_pairing_offer() {
-                        if let Err(error) =
-                            link.open_pairing(&secret, ttl.min(u32::MAX as u64) as u32)
-                        {
-                            setup_error = Some(error);
-                        }
-                    }
-                }
-                if let Some(error) = setup_error {
-                    update_status(&running, &status, app.as_ref(), false, Some(error));
-                    link.close();
-                    continue;
-                }
+                    if let Some(error) = setup_error {
+                        update_status(&running, &status, app.as_ref(), false, Some(error));
+                        link.close();
+                    } else {
+                        update_status(&running, &status, app.as_ref(), true, None);
+                        let connected_at = Instant::now();
+                        let mut last_relay_heartbeat = Instant::now();
+                        let mut last_stream_poll = Instant::now();
+                        let mut last_chunk_prune = Instant::now();
 
-                update_status(&running, &status, app.as_ref(), true, None);
-                let mut last_relay_heartbeat = Instant::now();
-                let mut last_stream_poll = Instant::now();
-                let mut last_chunk_prune = Instant::now();
-
-                'connected: while running.load(Ordering::Relaxed) {
+                        'connected: while running.load(Ordering::Relaxed) {
                     while let Ok(command) = rx.try_recv() {
                         match command {
                             RelayCommand::Stop => {
@@ -811,8 +810,10 @@ fn run_worker(
                         }
                         Ok(
                             RelayEvent::Idle
+                            | RelayEvent::Pong
                             | RelayEvent::Presence { online: true, .. }
                             | RelayEvent::Authorized { .. }
+                            | RelayEvent::Revoked { .. }
                             | RelayEvent::PairingOpen { .. },
                         ) => {}
                         Err(error) => {
@@ -835,6 +836,17 @@ fn run_worker(
                         reassembler.prune_expired();
                     }
 
+                    if link.since_last_activity() >= RELAY_HEARTBEAT_TIMEOUT {
+                        update_status(
+                            &running,
+                            &status,
+                            app.as_ref(),
+                            false,
+                            Some("Relay heartbeat timed out".into()),
+                        );
+                        break 'connected;
+                    }
+
                     if last_relay_heartbeat.elapsed() >= RELAY_HEARTBEAT_INTERVAL {
                         if let Err(error) = link.heartbeat() {
                             update_status(&running, &status, app.as_ref(), false, Some(error));
@@ -843,14 +855,25 @@ fn run_worker(
                         last_relay_heartbeat = Instant::now();
                     }
                 }
-                link.close();
+                        if connected_at.elapsed() >= RELAY_HEALTHY_SESSION_RESET {
+                            backoff = Duration::from_secs(1);
+                        }
+                        link.close();
+                    }
+                }
             }
             Err(error) => {
                 update_status(&running, &status, app.as_ref(), false, Some(error));
             }
         }
 
-        let deadline = Instant::now() + backoff;
+        let mut jitter_bytes = [0u8; 2];
+        let jitter_ms = if getrandom::getrandom(&mut jitter_bytes).is_ok() {
+            u64::from(u16::from_le_bytes(jitter_bytes)) % 500
+        } else {
+            0
+        };
+        let deadline = Instant::now() + backoff + Duration::from_millis(jitter_ms);
         while running.load(Ordering::Relaxed) && Instant::now() < deadline {
             if matches!(rx.try_recv(), Ok(RelayCommand::Stop)) {
                 return;

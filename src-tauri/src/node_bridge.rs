@@ -13,6 +13,7 @@
 //! anything that needs the live state has to ask the running app.
 
 use std::{
+    collections::HashSet,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
@@ -33,6 +34,8 @@ use tauri::{AppHandle, Manager};
 use crate::{
     codex_bridge::CodexBridge,
     control,
+    integrations::{self, IntegrationKind},
+    launcher::LaunchRequest,
     protocol::HubCommandRequest,
     state::AppState,
 };
@@ -129,10 +132,28 @@ fn handle(line: &str, app: &AppHandle, state: &AppState, secret: &str) -> Result
     let request = authenticated(line, secret)?;
     let command = match request["cmd"].as_str() {
         Some("sessions") => return live_sessions(state),
-        Some("session") => return live_conversation(state, request["sessionId"].as_str().unwrap_or_default()),
+        Some("session") => {
+            let include_details = request["prompt"].as_str() == Some("details");
+            return live_conversation(state, request["sessionId"].as_str().unwrap_or_default(), include_details);
+        }
         Some("permission") => return pending_permission(state, request["sessionId"].as_str().unwrap_or_default()),
+        Some("question") => return pending_question(state, request["sessionId"].as_str().unwrap_or_default()),
+        Some("launch_options") => return launch_options(state),
+        Some("launch_session") => return launch_session(app, state, &request),
         Some("approve") => approve_command(&request)?,
+        Some("answer_question") => answer_question_command(&request)?,
         Some("interrupt") => interrupt_command(&request)?,
+        Some("compact") => compact_command(&request)?,
+        Some("model_settings") => simple_session_command(&request, "get_model_settings")?,
+        Some("set_model_settings") => set_model_settings_command(&request)?,
+        Some("mcp_servers") => mcp_servers_command(&request)?,
+        Some("mcp_toggle") => mcp_toggle_command(&request)?,
+        Some("mcp_login") => mcp_server_action_command(&request, "start_mcp_login")?,
+        Some("mcp_logout") => mcp_server_action_command(&request, "logout_mcp_server")?,
+        Some("slash_commands") => simple_session_command(&request, "list_slash_commands")?,
+        Some("search_paths") => search_paths_command(&request)?,
+        Some("list_notes") => list_notes_command(&request)?,
+        Some("prepare_notes") => prepare_notes_command(&request)?,
         _ => prompt_command(&request)?,
     };
     let response = control::execute_hub_command(
@@ -144,7 +165,7 @@ fn handle(line: &str, app: &AppHandle, state: &AppState, secret: &str) -> Result
         command,
     );
     if response.ok {
-        Ok(json!({ "accepted": true }))
+        Ok(response.data.unwrap_or_else(|| json!({ "accepted": true })))
     } else {
         Err(response.error.map(|error| error.message).unwrap_or_else(|| "The Lume app refused the request".into()))
     }
@@ -159,11 +180,13 @@ fn live_sessions(state: &AppState) -> Result<Value, String> {
     serde_json::to_value(snapshot).map_err(io)
 }
 
-fn live_conversation(state: &AppState, session_id: &str) -> Result<Value, String> {
+fn live_conversation(state: &AppState, session_id: &str, include_details: bool) -> Result<Value, String> {
     if session_id.is_empty() || session_id.len() > 512 {
         return Err("a session id is required".into());
     }
-    let conversation = state.with_session(session_id, |session| crate::node_sessions::conversation_of(session, now_millis()))?;
+    let conversation = state.with_session(session_id, |session| {
+        crate::node_sessions::conversation_of_with_details(session, now_millis(), include_details)
+    })?;
     serde_json::to_value(conversation).map_err(io)
 }
 
@@ -180,6 +203,240 @@ fn pending_permission(state: &AppState, session_id: &str) -> Result<Value, Strin
         "risk": permission.risk,
         "requestedAt": permission.requested_at,
     })) }))
+}
+
+/// What interactive question a session waits for the person to answer, or `null` when none is pending.
+fn pending_question(state: &AppState, session_id: &str) -> Result<Value, String> {
+    if session_id.is_empty() || session_id.len() > 512 {
+        return Err("a session id is required".into());
+    }
+    let question = state.with_session(session_id, |session| session.pending_question.clone())?;
+    Ok(json!({ "question": question }))
+}
+
+fn project_id_for(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    hex(&digest[..8])
+}
+
+fn project_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+fn allowed_launch_projects(state: &AppState) -> Vec<(String, String, PathBuf)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(directory) = crate::node_service::default_state_directory() {
+        if let Ok(config) = crate::node_service::load_or_create_config(&directory) {
+            for root in config.allowed_project_roots {
+                if root.is_dir() {
+                    candidates.push(root);
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        if let Ok(mut sessions) = state.sessions() {
+            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            for session in sessions {
+                if session.remote.is_some() {
+                    continue;
+                }
+                if let Some(dir) = session.working_directory.as_deref() {
+                    let path = PathBuf::from(dir);
+                    if path.is_dir() {
+                        candidates.push(path);
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::new();
+    for path in candidates {
+        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        let id = project_id_for(&canonical);
+        if seen.insert(id.clone()) {
+            let name = project_label(&canonical);
+            resolved.push((id, name, canonical));
+            if resolved.len() >= 24 {
+                break;
+            }
+        }
+    }
+    resolved
+}
+
+fn launch_options(state: &AppState) -> Result<Value, String> {
+    let executable = integrations::lume_executable()
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let agents: Vec<Value> = integrations::statuses(&executable)
+        .into_iter()
+        .filter(|status| status.installed && status.can_launch)
+        .map(|status| {
+            json!({
+                "kind": status.kind,
+                "label": status.label,
+            })
+        })
+        .collect();
+    let projects: Vec<Value> = allowed_launch_projects(state)
+        .into_iter()
+        .map(|(id, name, _)| json!({ "id": id, "name": name }))
+        .collect();
+    Ok(json!({ "agents": agents, "projects": projects }))
+}
+
+fn launch_session(app: &AppHandle, state: &AppState, request: &Value) -> Result<Value, String> {
+    let payload: Value = serde_json::from_str(request["prompt"].as_str().unwrap_or_default())
+        .map_err(|_| "invalid launch request".to_string())?;
+    let agent: IntegrationKind = serde_json::from_value(payload["agent"].clone())
+        .map_err(|_| "a supported agent is required".to_string())?;
+    let project_id = payload["projectId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 64)
+        .ok_or("a project is required")?;
+    let (_, _, working_directory) = allowed_launch_projects(state)
+        .into_iter()
+        .find(|(id, _, _)| id == project_id)
+        .ok_or("that project folder is not available on this computer")?;
+    let initial_prompt = payload["initialPrompt"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.chars().count() <= MAX_PROMPT_CHARS)
+        .map(str::to_string);
+    let preferences = state.preferences().unwrap_or_default();
+    let target = preferences.launch_target.clone();
+    let launch_request = LaunchRequest {
+        agent,
+        working_directory: working_directory.to_string_lossy().to_string(),
+        resume: false,
+        resume_id: None,
+        target,
+        profile: None,
+        initial_prompt,
+        permission_mode: None,
+        approval_policy: None,
+        model: None,
+        reasoning_effort: None,
+        fast_mode: None,
+    };
+    crate::launch_session_impl(app, state, app.state::<CodexBridge>().inner(), launch_request)?;
+    Ok(json!({ "accepted": true }))
+}
+
+fn simple_session_command(request: &Value, command_type: &str) -> Result<HubCommandRequest, String> {
+    serde_json::from_value(json!({
+        "requestId": request["requestId"],
+        "type": command_type,
+        "sessionId": request["sessionId"],
+    }))
+    .map_err(|error: serde_json::Error| error.to_string())
+}
+
+fn compact_command(request: &Value) -> Result<HubCommandRequest, String> {
+    simple_session_command(request, "compact_session")
+}
+
+fn answer_question_command(request: &Value) -> Result<HubCommandRequest, String> {
+    let payload: Value = serde_json::from_str(request["prompt"].as_str().unwrap_or_default())
+        .map_err(|_| "invalid question answer payload".to_string())?;
+    serde_json::from_value(json!({
+        "requestId": request["requestId"],
+        "type": "resolve_question",
+        "sessionId": request["sessionId"],
+        "questionId": payload["questionId"],
+        "answers": payload["answers"],
+    }))
+    .map_err(|error: serde_json::Error| error.to_string())
+}
+
+fn set_model_settings_command(request: &Value) -> Result<HubCommandRequest, String> {
+    let payload: Value = serde_json::from_str(request["prompt"].as_str().unwrap_or_default())
+        .map_err(|_| "invalid model settings payload".to_string())?;
+    serde_json::from_value(json!({
+        "requestId": request["requestId"],
+        "type": "set_model_settings",
+        "sessionId": request["sessionId"],
+        "model": payload["model"],
+        "effort": payload["effort"],
+    }))
+    .map_err(|error: serde_json::Error| error.to_string())
+}
+
+fn mcp_servers_command(request: &Value) -> Result<HubCommandRequest, String> {
+    let probe = request["prompt"].as_str() == Some("probe");
+    serde_json::from_value(json!({
+        "requestId": request["requestId"],
+        "type": "list_mcp_servers",
+        "sessionId": request["sessionId"],
+        "probe": probe,
+    }))
+    .map_err(|error: serde_json::Error| error.to_string())
+}
+
+fn mcp_toggle_command(request: &Value) -> Result<HubCommandRequest, String> {
+    let payload: Value = serde_json::from_str(request["prompt"].as_str().unwrap_or_default())
+        .map_err(|_| "invalid MCP toggle payload".to_string())?;
+    serde_json::from_value(json!({
+        "requestId": request["requestId"],
+        "type": "toggle_mcp_server",
+        "sessionId": request["sessionId"],
+        "serverName": payload["serverName"],
+        "enabled": payload["enabled"],
+    }))
+    .map_err(|error: serde_json::Error| error.to_string())
+}
+
+fn mcp_server_action_command(request: &Value, command_type: &str) -> Result<HubCommandRequest, String> {
+    let server_name = request["prompt"].as_str().unwrap_or_default().trim();
+    if server_name.is_empty() || server_name.len() > 256 {
+        return Err("an MCP server name is required".into());
+    }
+    serde_json::from_value(json!({
+        "requestId": request["requestId"],
+        "type": command_type,
+        "sessionId": request["sessionId"],
+        "serverName": server_name,
+    }))
+    .map_err(|error: serde_json::Error| error.to_string())
+}
+
+fn search_paths_command(request: &Value) -> Result<HubCommandRequest, String> {
+    serde_json::from_value(json!({
+        "requestId": request["requestId"],
+        "type": "search_paths",
+        "sessionId": request["sessionId"],
+        "query": request["prompt"].as_str().unwrap_or_default(),
+    }))
+    .map_err(|error: serde_json::Error| error.to_string())
+}
+
+fn list_notes_command(request: &Value) -> Result<HubCommandRequest, String> {
+    let query = request["prompt"].as_str().unwrap_or_default();
+    serde_json::from_value(json!({
+        "requestId": request["requestId"],
+        "type": "list_notes",
+        "sessionId": request["sessionId"],
+        "query": (!query.is_empty()).then_some(query),
+    }))
+    .map_err(|error: serde_json::Error| error.to_string())
+}
+
+fn prepare_notes_command(request: &Value) -> Result<HubCommandRequest, String> {
+    let payload: Value = serde_json::from_str(request["prompt"].as_str().unwrap_or_default())
+        .map_err(|_| "invalid notes payload".to_string())?;
+    serde_json::from_value(json!({
+        "requestId": request["requestId"],
+        "type": "prepare_attached_notes",
+        "noteIds": payload["noteIds"],
+        "budget": payload["budget"],
+    }))
+    .map_err(|error: serde_json::Error| error.to_string())
 }
 
 /// Stops the turn a session is running; the session itself stays open.
@@ -262,13 +519,88 @@ pub fn live_sessions_snapshot(directory: &Path) -> Result<Value, String> {
 }
 
 /// What was said in one session of the running app.
-pub fn live_session_conversation(directory: &Path, session_id: &str) -> Result<Value, String> {
-    call(directory, "session", session_id, &random_id(), "")
+pub fn live_session_conversation(directory: &Path, session_id: &str, include_details: bool) -> Result<Value, String> {
+    call(directory, "session", session_id, &random_id(), if include_details { "details" } else { "" })
 }
 
 /// What a session of the running app waits for the person to allow.
 pub fn live_permission(directory: &Path, session_id: &str) -> Result<Value, String> {
     call(directory, "permission", session_id, &random_id(), "")
+}
+
+/// What interactive question a session of the running app waits for the person to answer.
+pub fn live_question(directory: &Path, session_id: &str) -> Result<Value, String> {
+    call(directory, "question", session_id, &random_id(), "")
+}
+
+/// Answers a pending interactive question in the running app.
+pub fn answer_question(directory: &Path, session_id: &str, request_id: &str, payload: &Value) -> Result<Value, String> {
+    call(directory, "answer_question", session_id, request_id, &payload.to_string())
+}
+
+/// Compacts context for a session in the running app.
+pub fn compact_session(directory: &Path, session_id: &str, request_id: &str) -> Result<Value, String> {
+    call(directory, "compact", session_id, request_id, "")
+}
+
+/// Reads available models and effort levels for a session in the running app.
+pub fn model_settings(directory: &Path, session_id: &str) -> Result<Value, String> {
+    call(directory, "model_settings", session_id, &random_id(), "")
+}
+
+/// Updates model and effort for a session in the running app.
+pub fn set_model_settings(directory: &Path, session_id: &str, request_id: &str, payload: &Value) -> Result<Value, String> {
+    call(directory, "set_model_settings", session_id, request_id, &payload.to_string())
+}
+
+/// Lists MCP servers configured for a session in the running app.
+pub fn mcp_servers(directory: &Path, session_id: &str, probe: bool) -> Result<Value, String> {
+    call(directory, "mcp_servers", session_id, &random_id(), if probe { "probe" } else { "" })
+}
+
+/// Toggles an MCP server for a session in the running app.
+pub fn toggle_mcp_server(directory: &Path, session_id: &str, request_id: &str, payload: &Value) -> Result<Value, String> {
+    call(directory, "mcp_toggle", session_id, request_id, &payload.to_string())
+}
+
+/// Starts OAuth login for an MCP server on the running app.
+pub fn start_mcp_login(directory: &Path, session_id: &str, request_id: &str, server_name: &str) -> Result<Value, String> {
+    call(directory, "mcp_login", session_id, request_id, server_name)
+}
+
+/// Logs out of an MCP server on the running app.
+pub fn logout_mcp_server(directory: &Path, session_id: &str, request_id: &str, server_name: &str) -> Result<Value, String> {
+    call(directory, "mcp_logout", session_id, request_id, server_name)
+}
+
+/// Lists slash commands available for a session in the running app.
+pub fn slash_commands(directory: &Path, session_id: &str) -> Result<Value, String> {
+    call(directory, "slash_commands", session_id, &random_id(), "")
+}
+
+/// Searches workspace files/folders for `#file` mentions in a session on the running app.
+pub fn search_paths(directory: &Path, session_id: &str, query: &str) -> Result<Value, String> {
+    call(directory, "search_paths", session_id, &random_id(), query)
+}
+
+/// Lists notes relevant to a session on the running app.
+pub fn list_notes(directory: &Path, session_id: &str, query: &str) -> Result<Value, String> {
+    call(directory, "list_notes", session_id, &random_id(), query)
+}
+
+/// Prepares attached notes for a prompt on the running app.
+pub fn prepare_notes(directory: &Path, payload: &Value) -> Result<Value, String> {
+    call(directory, "prepare_notes", "", &random_id(), &payload.to_string())
+}
+
+/// Lists launchable agents and approved projects on this computer.
+pub fn launch_options_snapshot(directory: &Path) -> Result<Value, String> {
+    call(directory, "launch_options", "", &random_id(), "")
+}
+
+/// Launches a new agent session on this computer.
+pub fn launch_new_session(directory: &Path, request_id: &str, payload: &Value) -> Result<Value, String> {
+    call(directory, "launch_session", "", request_id, &payload.to_string())
 }
 
 /// Allows once or denies a session's pending permission in the running app.
@@ -417,7 +749,7 @@ mod tests {
         assert_eq!((session["id"].as_str(), session["status"].as_str(), session["needsPermission"].as_bool()), (Some("live-1"), Some("permission_required"), Some(true)));
         assert_eq!(session["project"], "shop", "only the last folder of the project");
         assert!(!snapshot.to_string().contains("rm -rf"), "the permission's details stay on the computer");
-        let conversation = live_conversation(&state, "live-1").expect("live conversation");
+        let conversation = live_conversation(&state, "live-1", false).expect("live conversation");
         let texts: Vec<_> = conversation["messages"].as_array().unwrap().iter().map(|message| message["text"].as_str().unwrap()).collect();
         assert_eq!(texts, ["Fix the cart", "Fixed it."]);
         // The marks between the messages travel too, since they say nothing about the machine.
@@ -425,8 +757,10 @@ mod tests {
         assert_eq!(events, ["compact", "interrupt"]);
         assert_eq!(conversation["events"][1]["detail"], "Interrompido");
         assert!(!conversation.to_string().contains("id_rsa"), "commands never leave");
-        assert!(live_conversation(&state, "unknown").is_err());
-        assert!(live_conversation(&state, "").is_err());
+        let detailed = live_conversation(&state, "live-1", true).expect("detailed conversation");
+        assert!(detailed["activities"].as_array().unwrap().iter().any(|item| item["kind"] == "command"));
+        assert!(live_conversation(&state, "unknown", false).is_err());
+        assert!(live_conversation(&state, "", false).is_err());
         // The permission's details are for a device allowed to answer it (the Node checks that before asking).
         let pending = pending_permission(&state, "live-1").expect("pending permission");
         assert_eq!((pending["permission"]["id"].as_str(), pending["permission"]["summary"].as_str()), (Some("perm"), Some("rm -rf secrets")));

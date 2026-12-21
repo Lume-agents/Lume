@@ -481,6 +481,25 @@ fn act(directory: &Path, node_id: &str, command: Value) -> Result<Value, String>
         .ok_or_else(|| "the Node did not answer".to_string())?
 }
 
+pub(crate) fn run_acting_command(
+    directory: &Path,
+    node_id: &str,
+    command: Value,
+) -> Result<Value, String> {
+    act(directory, node_id, command)
+}
+
+pub(crate) fn run_read_command(
+    directory: &Path,
+    node_id: &str,
+    command: Value,
+) -> Result<Value, String> {
+    query_commands(directory, node_id, &[command])?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the Node did not answer".to_string())?
+}
+
 /// Sends a prompt to a session of a paired LAN computer, when its owner allows it.
 pub fn send_prompt(
     directory: &Path,
@@ -1150,7 +1169,7 @@ mod tests {
             protocol_minimum: server.identity.protocol_minimum, protocol_maximum: server.identity.protocol_maximum,
         };
         let mut remote = pair_at(&client_directory, &pairing, &discovered).unwrap();
-        let code = crate::node_auth::prepare_test_authenticator(&server_directory).unwrap();
+        let (code, next_code) = crate::node_auth::prepare_test_authenticator_codes(&server_directory).unwrap();
         assert!(remote_health(&client_directory, &remote.node_id, Duration::ZERO).unwrap_err().contains(node_auth::OTP_REQUIRED));
         authenticate(&client_directory, &remote.node_id, &code).unwrap();
         assert!(remote_health(&client_directory, &remote.node_id, Duration::ZERO).is_ok());
@@ -1164,6 +1183,12 @@ mod tests {
         upsert_remote(&client_directory, remote.clone()).unwrap();
         assert!(remote_health(&client_directory, &remote.node_id, Duration::ZERO).unwrap_err().contains(node_auth::OTP_REQUIRED));
         assert!(authenticate(&client_directory, &remote.node_id, &code).is_err(), "a used OTP cannot be replayed after disconnect");
+        authenticate(&client_directory, &remote.node_id, &next_code).expect("a fresh OTP restores the authenticated LAN session");
+        assert!(remote_health(&client_directory, &remote.node_id, Duration::ZERO).is_ok());
+
+        // Revoking the device cuts off access immediately even with an active authenticated session.
+        node_pairing::revoke(&server_directory, &remote.device_id).unwrap();
+        assert!(remote_health(&client_directory, &remote.node_id, Duration::ZERO).is_err(), "revoked device loses LAN access immediately");
         stop_lan_anchor(&remote.identity.fingerprint);
         crate::node_auth::disable(&server_directory).unwrap();
         drop(restarted);

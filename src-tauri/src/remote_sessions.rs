@@ -11,15 +11,29 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
 use crate::{
-    domain::{AgentKind, AgentSession, PermissionAction, PermissionProfile, PermissionRequest, RemoteOrigin, SessionActivity, SessionControlOrigin, SessionSource, SessionStatus},
-    node_relay, node_service, protocol,
+    agent_commands::AgentSlashCommand,
+    agent_mcp::{McpActionResult, McpServer},
+    codex_bridge::CodexThreadModelSettings,
+    domain::{
+        AgentKind, AgentSession, FileChangeStat, PendingQuestion, PermissionAction,
+        PermissionProfile, PermissionRequest, PromptAttachment, QuestionAnswer, RemoteOrigin,
+        SessionActivity, SessionControlOrigin, SessionNote, SessionResult, SessionSource,
+        SessionStatus,
+    },
+    node_relay, node_service,
+    path_mentions::PathMention,
+    protocol,
     state::AppState,
 };
 
 const PREFIX: &str = "remote:";
 const REFRESH: Duration = Duration::from_secs(6);
-/// While a session of another computer is working, it is read more often so its answer shows up soon.
-const BUSY_REFRESH: Duration = Duration::from_secs(3);
+/// While a session of another computer is working in the background, read it more often.
+const BUSY_REFRESH: Duration = Duration::from_millis(2500);
+/// While a remote session that the user currently has open/focused is actively streaming, poll smoothly over the open link.
+const STREAMING_REFRESH: Duration = Duration::from_millis(850);
+/// Keep an explicitly opened/focused remote session prioritized for on-demand conversation refresh for 10 minutes.
+const FOCUS_TTL_MS: i64 = 10 * 60 * 1000;
 /// A computer that does not answer keeps its sessions for this many attempts (a dropped connection, a slow Relay)
 /// before they leave the list.
 const KEEP_ON_FAILURE: u32 = 4;
@@ -28,6 +42,7 @@ const KEEP_ON_FAILURE: u32 = 4;
 static WAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUTH_REQUIRED: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static CONNECTION_LOSSES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static FOCUSED_SESSIONS: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 
 /// Called when an authenticated transport detects a broken connection, never for an intentional close.
 pub(crate) fn connection_lost(node_id: &str) {
@@ -57,7 +72,52 @@ fn clear_auth_required(app: &AppHandle, node_id: &str) {
 pub(crate) fn wake() {
     WAKE.store(true, std::sync::atomic::Ordering::Release);
 }
-/// The conversations read per computer and refresh: the most recently active sessions.
+
+/// Marks a remote session as actively open/viewed so its conversation loads on demand (even beyond
+/// the 8 most recent sessions) and refreshes at live streaming cadence while running.
+pub fn focus_session(session_id: &str) {
+    if !is_remote(session_id) {
+        return;
+    }
+    let now = crate::state::now_millis();
+    if let Ok(mut focused) = FOCUSED_SESSIONS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        focused.retain(|_, seen_at| now.saturating_sub(*seen_at) <= FOCUS_TTL_MS);
+        focused.insert(session_id.to_string(), now);
+    }
+    wake();
+}
+
+fn focused_remote_ids_for(node_id: &str) -> Vec<String> {
+    let now = crate::state::now_millis();
+    let Ok(mut focused) = FOCUSED_SESSIONS.get_or_init(|| Mutex::new(HashMap::new())).lock() else {
+        return Vec::new();
+    };
+    focused.retain(|_, seen_at| now.saturating_sub(*seen_at) <= FOCUS_TTL_MS);
+    let mut matching: Vec<(String, i64)> = focused
+        .iter()
+        .filter_map(|(full_id, seen_at)| {
+            let (node, remote_session_id) = parse(full_id)?;
+            (node == node_id).then(|| (remote_session_id.to_string(), *seen_at))
+        })
+        .collect();
+    matching.sort_by_key(|(_, seen_at)| std::cmp::Reverse(*seen_at));
+    matching.into_iter().map(|(id, _)| id).collect()
+}
+
+fn is_any_focused_running(sessions: &[AgentSession]) -> bool {
+    let now = crate::state::now_millis();
+    let Ok(focused) = FOCUSED_SESSIONS.get_or_init(|| Mutex::new(HashMap::new())).lock() else {
+        return false;
+    };
+    sessions.iter().any(|session| {
+        session.status == SessionStatus::Running
+            && focused
+                .get(&session.id)
+                .is_some_and(|seen_at| now.saturating_sub(*seen_at) <= FOCUS_TTL_MS)
+    })
+}
+
+/// The conversations read per computer and refresh: the most recently active sessions (plus any focused session on demand).
 const CONVERSATIONS: usize = 8;
 
 /// `remote:<node>:<session>` → the computer and its own session id.
@@ -151,6 +211,207 @@ pub fn interrupt(session_id: &str, ) -> Result<(), String> {
     result.map(|_| wake())
 }
 
+fn run_acting(node: &str, command: Value) -> Result<Value, String> {
+    let directory = directory()?;
+    match node_relay::run_acting_command(&directory, node, command.clone()) {
+        Ok(value) => Ok(value),
+        Err(relay_error) => {
+            if crate::node_client::remotes(&directory)
+                .is_ok_and(|remotes| remotes.iter().any(|remote| remote.node_id == node))
+            {
+                crate::node_client::run_acting_command(&directory, node, command)
+            } else {
+                Err(relay_error)
+            }
+        }
+    }
+}
+
+fn run_read(node: &str, command: Value) -> Result<Value, String> {
+    let directory = directory()?;
+    match node_relay::run_read_command(&directory, node, command.clone()) {
+        Ok(value) => Ok(value),
+        Err(relay_error) => {
+            if crate::node_client::remotes(&directory)
+                .is_ok_and(|remotes| remotes.iter().any(|remote| remote.node_id == node))
+            {
+                crate::node_client::run_read_command(&directory, node, command)
+            } else {
+                Err(relay_error)
+            }
+        }
+    }
+}
+
+/// Answers a pending interactive question on a session of another computer.
+pub fn resolve_question(
+    session_id: &str,
+    question_id: &str,
+    answers: Vec<QuestionAnswer>,
+) -> Result<(), String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let command = json!({
+        "cmd": "answer_question",
+        "id": session,
+        "questionId": question_id,
+        "answers": answers,
+        "requestId": request_id(),
+        "sentAt": crate::state::now_millis(),
+    });
+    run_acting(node, command).map(|_| wake())
+}
+
+/// Compacts context for a session on another computer.
+pub fn compact(session_id: &str) -> Result<(), String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let command = json!({
+        "cmd": "compact",
+        "id": session,
+        "requestId": request_id(),
+        "sentAt": crate::state::now_millis(),
+    });
+    run_acting(node, command).map(|_| wake())
+}
+
+pub fn model_settings(session_id: &str) -> Result<CodexThreadModelSettings, String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let value = run_read(node, json!({ "cmd": "model_settings", "id": session }))?;
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+pub fn set_model_settings(
+    session_id: &str,
+    model: &str,
+    effort: &str,
+) -> Result<CodexThreadModelSettings, String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let command = json!({
+        "cmd": "set_model_settings",
+        "id": session,
+        "model": model,
+        "effort": effort,
+        "requestId": request_id(),
+        "sentAt": crate::state::now_millis(),
+    });
+    let value = run_acting(node, command)?;
+    wake();
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+pub fn list_mcp_servers(session_id: &str, probe: bool) -> Result<Vec<McpServer>, String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let value = run_read(node, json!({ "cmd": "mcp_servers", "id": session, "probe": probe }))?;
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+pub fn toggle_mcp_server(
+    session_id: &str,
+    server_name: &str,
+    enabled: bool,
+) -> Result<McpActionResult, String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let command = json!({
+        "cmd": "mcp_toggle",
+        "id": session,
+        "serverName": server_name,
+        "enabled": enabled,
+        "requestId": request_id(),
+        "sentAt": crate::state::now_millis(),
+    });
+    let value = run_acting(node, command)?;
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+pub fn start_mcp_login(session_id: &str, server_name: &str) -> Result<String, String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let command = json!({
+        "cmd": "mcp_login",
+        "id": session,
+        "serverName": server_name,
+        "requestId": request_id(),
+        "sentAt": crate::state::now_millis(),
+    });
+    let value = run_acting(node, command)?;
+    Ok(value["loginId"].as_str().unwrap_or("remote-login").to_string())
+}
+
+pub fn logout_mcp_server(session_id: &str, server_name: &str) -> Result<McpActionResult, String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let command = json!({
+        "cmd": "mcp_logout",
+        "id": session,
+        "serverName": server_name,
+        "requestId": request_id(),
+        "sentAt": crate::state::now_millis(),
+    });
+    let value = run_acting(node, command)?;
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+pub fn slash_commands(session_id: &str) -> Result<Vec<AgentSlashCommand>, String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let value = run_read(node, json!({ "cmd": "slash_commands", "id": session }))?;
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+pub fn search_paths(session_id: &str, query: &str) -> Result<Vec<PathMention>, String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let value = run_read(node, json!({ "cmd": "search_paths", "id": session, "query": query }))?;
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+pub fn list_notes(session_id: &str, query: Option<&str>) -> Result<Vec<SessionNote>, String> {
+    let (node, session) = parse(session_id).ok_or("Not a session of another computer")?;
+    let value = run_read(
+        node,
+        json!({ "cmd": "list_notes", "id": session, "query": query.unwrap_or_default() }),
+    )?;
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+pub fn launch_options(node_id: &str) -> Result<Value, String> {
+    run_read(node_id, json!({ "cmd": "launch_options" }))
+}
+
+pub fn launch_session(
+    node_id: &str,
+    agent: &str,
+    project_id: &str,
+    initial_prompt: Option<&str>,
+) -> Result<(), String> {
+    let command = json!({
+        "cmd": "launch_session",
+        "agent": agent,
+        "projectId": project_id,
+        "initialPrompt": initial_prompt,
+        "requestId": request_id(),
+        "sentAt": crate::state::now_millis(),
+    });
+    run_acting(node_id, command).map(|_| wake())
+}
+
+fn attachment_names_of(value: &Value) -> Vec<PromptAttachment> {
+    value["attachmentNames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let name = item.as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(PromptAttachment {
+                id: format!("remote-att-{index}"),
+                name: name.to_string(),
+                mime_type: "application/octet-stream".into(),
+                path: None,
+                preview_data_url: String::new(),
+            })
+        })
+        .collect()
+}
+
 fn conversation_activities(conversation: &Value) -> Vec<SessionActivity> {
     // The marks between the messages (a compaction, an interruption, a lost connection, a change of model).
     let events = conversation["events"].as_array().into_iter().flatten().filter_map(|event| {
@@ -167,6 +428,31 @@ fn conversation_activities(conversation: &Value) -> Vec<SessionActivity> {
             append_detail: false,
         })
     });
+    // Optional tool calls, commands, file diffs and subagent steps when the remote owner opted into activity details.
+    let details = conversation["activities"].as_array().into_iter().flatten().filter_map(|item| {
+        let id = item["id"].as_str()?;
+        let kind = item["kind"].as_str()?;
+        if matches!(kind, "prompt" | "message") {
+            return None;
+        }
+        Some(SessionActivity {
+            id: format!("remote-{id}"),
+            kind: kind.into(),
+            title: item["title"].as_str().unwrap_or_default().to_string(),
+            detail: item["detail"].as_str().map(str::to_string),
+            status: item["status"].as_str().unwrap_or("completed").to_string(),
+            created_at: item["createdAt"].as_i64().unwrap_or_default(),
+            files: item["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            attachments: attachment_names_of(item),
+            append_detail: false,
+        })
+    });
     conversation["messages"].as_array().into_iter().flatten().filter_map(|message| {
         let user = message["role"] == "user";
         Some(SessionActivity {
@@ -174,13 +460,45 @@ fn conversation_activities(conversation: &Value) -> Vec<SessionActivity> {
             kind: if user { "prompt" } else { "message" }.into(),
             title: String::new(),
             detail: message["text"].as_str().map(str::to_string),
-            status: "completed".into(),
+            status: message["status"].as_str().unwrap_or("completed").to_string(),
             created_at: message["createdAt"].as_i64().unwrap_or_default(),
             files: Vec::new(),
-            attachments: Vec::new(),
+            attachments: attachment_names_of(message),
             append_detail: false,
         })
-    }).chain(events).collect()
+    }).chain(events).chain(details).collect()
+}
+
+fn conversation_results(conversation: &Value) -> Vec<SessionResult> {
+    conversation["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|result| {
+            let id = result["id"].as_str()?;
+            let file_changes = result["fileChanges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|change| serde_json::from_value::<FileChangeStat>(change.clone()).ok())
+                .collect();
+            Some(SessionResult {
+                id: format!("remote-{id}"),
+                response: result["response"].as_str().unwrap_or_default().to_string(),
+                created_at: result["createdAt"].as_i64().unwrap_or_default(),
+                files: result["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                tests: Vec::new(),
+                duration_ms: result["durationMs"].as_i64(),
+                file_changes,
+            })
+        })
+        .collect()
 }
 
 fn remote_profile() -> PermissionProfile {
@@ -195,7 +513,14 @@ fn remote_profile() -> PermissionProfile {
 }
 
 /// One entry of the session list for a session of another computer.
-fn session_of(node_id: &str, computer: &str, summary: &Value, conversation: Option<&Value>, permission: Option<&Value>) -> Option<AgentSession> {
+fn session_of(
+    node_id: &str,
+    computer: &str,
+    summary: &Value,
+    conversation: Option<&Value>,
+    permission: Option<&Value>,
+    question: Option<&Value>,
+) -> Option<AgentSession> {
     let id = summary["id"].as_str()?;
     let agent: AgentKind = serde_json::from_value(summary["agent"].clone()).unwrap_or(AgentKind::Unknown);
     let status: SessionStatus = serde_json::from_value(summary["status"].clone()).unwrap_or(SessionStatus::WaitingForInput);
@@ -210,8 +535,10 @@ fn session_of(node_id: &str, computer: &str, summary: &Value, conversation: Opti
             requested_at: value["requestedAt"].as_str().unwrap_or_default().to_string(),
         })
     });
+    let pending_question = question.and_then(|value| serde_json::from_value::<PendingQuestion>(value.clone()).ok());
     let mut activities = conversation.map(conversation_activities).unwrap_or_default();
     activities.sort_by_key(|activity| activity.created_at);
+    let results = conversation.map(conversation_results).unwrap_or_default();
     Some(AgentSession {
         id: format!("{PREFIX}{node_id}:{id}"),
         agent,
@@ -230,9 +557,9 @@ fn session_of(node_id: &str, computer: &str, summary: &Value, conversation: Opti
         working_directory: None,
         permission_profile: remote_profile(),
         pending_permission,
-        pending_question: None,
+        pending_question,
         last_response: None,
-        results: Vec::new(),
+        results,
         activities,
         rate_limits: Vec::new(),
         rate_limits_error: None,
@@ -279,27 +606,61 @@ fn computer_sessions_with(
     let computer = health["displayName"].as_str().unwrap_or(node_id).to_string();
     let mut summaries = snapshot["sessions"].as_array().cloned().unwrap_or_default();
     summaries.sort_by_key(|summary| std::cmp::Reverse(summary["updatedAt"].as_i64().unwrap_or_default()));
-    // One more connection for the details, asking all of them at once.
+    // Read the most recent sessions plus any older session currently focused/open on demand.
+    let focused_ids = focused_remote_ids_for(node_id);
+    let mut selected_ids: Vec<String> = Vec::new();
+    let mut selected_set: HashSet<String> = HashSet::new();
+    for id in focused_ids {
+        if summaries.iter().any(|summary| summary["id"].as_str() == Some(id.as_str()))
+            && selected_set.insert(id.clone())
+        {
+            selected_ids.push(id);
+        }
+    }
+    for summary in &summaries {
+        if selected_ids.len() >= CONVERSATIONS + 4 {
+            break;
+        }
+        let Some(id) = summary["id"].as_str() else { continue };
+        if selected_ids.len() >= CONVERSATIONS && !selected_set.contains(id) {
+            break;
+        }
+        if selected_set.insert(id.to_string()) {
+            selected_ids.push(id.to_string());
+        }
+    }
+
     let mut commands = Vec::new();
     let mut wanted: Vec<(String, &'static str)> = Vec::new();
-    for summary in summaries.iter().take(CONVERSATIONS) {
-        let Some(id) = summary["id"].as_str() else { continue };
+    for id in &selected_ids {
+        let Some(summary) = summaries.iter().find(|item| item["id"].as_str() == Some(id.as_str())) else {
+            continue;
+        };
+        if commands.len() >= 22 {
+            break;
+        }
         commands.push(json!({ "cmd": "session", "id": id }));
-        wanted.push((id.to_string(), "session"));
-        if summary["needsPermission"] == true {
+        wanted.push((id.clone(), "session"));
+        if summary["needsPermission"] == true && commands.len() < 24 {
             commands.push(json!({ "cmd": "permission", "id": id }));
-            wanted.push((id.to_string(), "permission"));
+            wanted.push((id.clone(), "permission"));
+        }
+        if summary["needsAnswer"] == true && commands.len() < 24 {
+            commands.push(json!({ "cmd": "question", "id": id }));
+            wanted.push((id.clone(), "question"));
         }
     }
     let mut conversations: HashMap<String, Value> = HashMap::new();
     let mut permissions: HashMap<String, Value> = HashMap::new();
+    let mut questions: HashMap<String, Value> = HashMap::new();
     let mut refusals: HashMap<String, String> = HashMap::new();
     if !commands.is_empty() {
         if let Ok(results) = query_commands(&commands) {
             for ((id, kind), result) in wanted.into_iter().zip(results) {
                 match result {
                     Ok(value) if kind == "session" => { conversations.insert(id, value); }
-                    Ok(value) if !value["permission"].is_null() => { permissions.insert(id, value["permission"].clone()); }
+                    Ok(value) if kind == "permission" && !value["permission"].is_null() => { permissions.insert(id, value["permission"].clone()); }
+                    Ok(value) if kind == "question" && !value["question"].is_null() => { questions.insert(id, value["question"].clone()); }
                     Err(error) if kind == "session" => { refusals.insert(id, error); }
                     _ => {}
                 }
@@ -310,11 +671,12 @@ fn computer_sessions_with(
         .iter()
         .filter_map(|summary| {
             let id = summary["id"].as_str()?;
-            let mut session = session_of(node_id, &computer, summary, conversations.get(id), permissions.get(id))?;
+            let mut session = session_of(node_id, &computer, summary, conversations.get(id), permissions.get(id), questions.get(id))?;
             if conversations.get(id).is_none() {
                 // What was already read stays in view when one read fails; a refusal from the owner says so in the chat.
                 if let Some(known) = previous.iter().find(|item| item.id == session.id) {
                     session.activities = known.activities.clone();
+                    session.results = known.results.clone();
                 }
                 if let Some(error) = refusals.get(id).filter(|error| error.contains("not allowed")) {
                     session.activities.retain(|activity| activity.kind != "warning");
@@ -420,14 +782,16 @@ pub fn start(state: AppState, app: AppHandle) {
                 }
             }
             let sessions = known.values().flat_map(|(sessions, _)| sessions.iter().cloned()).collect::<Vec<_>>();
+            let streaming = is_any_focused_running(&sessions);
             let busy = sessions.iter().any(|session| matches!(session.status, SessionStatus::Running | SessionStatus::PermissionRequired));
             if state.replace_remote_sessions(sessions).unwrap_or(false) {
                 protocol::emit_sessions_changed(&app);
             }
-            // Sleep in short steps, so a prompt sent from here is followed by a read at once.
-            let until = std::time::Instant::now() + if busy { BUSY_REFRESH } else { REFRESH };
+            // Sleep in short steps, so a prompt or focused session wakes up immediately.
+            let interval = if streaming { STREAMING_REFRESH } else if busy { BUSY_REFRESH } else { REFRESH };
+            let until = std::time::Instant::now() + interval;
             while std::time::Instant::now() < until && !WAKE.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(120));
             }
         }
     });
@@ -443,7 +807,7 @@ mod tests {
             "statusLabel": "Needs permission", "startedAt": "1", "updatedAt": 5, "needsPermission": true, "needsAnswer": false, "canPrompt": true, "canInterrupt": true });
         let conversation = json!({ "messages": [{ "id": "m2", "role": "assistant", "text": "Done.", "createdAt": 2 }, { "id": "m1", "role": "user", "text": "Fix it", "createdAt": 1 }], "events": [{ "id": "e1", "kind": "compact", "createdAt": 3 }, { "id": "e2", "kind": "command", "detail": "rm -rf /", "createdAt": 4 }] });
         let permission = json!({ "id": "perm", "kind": "command", "summary": "npm test", "risk": "low", "requestedAt": "now" });
-        let session = session_of("node-1", "Home PC", &summary, Some(&conversation), Some(&permission)).unwrap();
+        let session = session_of("node-1", "Home PC", &summary, Some(&conversation), Some(&permission), None).unwrap();
         assert_eq!(session.id, "remote:node-1:s1");
         assert_eq!(parse(&session.id), Some(("node-1", "s1")));
         assert_eq!((session.project.as_str(), session.remote.as_ref().unwrap().computer.as_str()), ("shop", "Home PC"));
@@ -451,8 +815,76 @@ mod tests {
         let capabilities = protocol::SessionCapabilities::for_session(&session);
         assert!(capabilities.can_prompt && capabilities.can_interrupt && capabilities.can_approve);
         assert!(!capabilities.can_terminate && !capabilities.can_attach_images && !capabilities.can_take_control);
-        let blocked = session_of("node-1", "Home PC", &json!({ "id": "s2", "agent": "claude_code", "status": "running" }), None, None).unwrap();
+        let blocked = session_of("node-1", "Home PC", &json!({ "id": "s2", "agent": "claude_code", "status": "running" }), None, None, None).unwrap();
         let capabilities = protocol::SessionCapabilities::for_session(&blocked);
         assert!(!capabilities.can_prompt && !capabilities.can_interrupt && !capabilities.can_approve, "an older Node says nothing, so nothing is offered");
+    }
+
+    #[test]
+    fn remote_session_hydrates_pending_question_opt_in_details_and_focused_beyond_eight() {
+        let summary = json!({
+            "id": "s-old", "agent": "claude_code", "agentLabel": "Claude Code", "name": "Older chat",
+            "project": "app", "status": "running", "statusLabel": "Working", "startedAt": "1",
+            "updatedAt": 1, "needsPermission": false, "needsAnswer": true, "canPrompt": true, "canInterrupt": true
+        });
+        let conversation = json!({
+            "messages": [
+                { "id": "p1", "role": "user", "text": "Inspect", "createdAt": 1, "attachmentNames": ["spec.md"] },
+                { "id": "m1", "role": "assistant", "text": "Working...", "createdAt": 3, "status": "running" }
+            ],
+            "events": [],
+            "activities": [
+                { "id": "f1", "kind": "file", "title": "src/main.rs", "detail": "+4 -1", "status": "completed", "createdAt": 2, "files": ["src/main.rs"] }
+            ],
+            "results": [
+                { "id": "r1", "response": "Done", "createdAt": 4, "durationMs": 3200, "files": ["src/main.rs"], "fileChanges": [{ "path": "src/main.rs", "added": 4, "removed": 1 }] }
+            ]
+        });
+        let question = json!({
+            "id": "q-1",
+            "requestedAt": "2026-12-16T12:00:00Z",
+            "questions": [{ "id": "q1", "header": "Deploy", "question": "Proceed?", "isOther": false, "isSecret": false, "options": [{ "label": "Yes", "description": "Ship" }] }]
+        });
+        let session = session_of("node-1", "Work PC", &summary, Some(&conversation), None, Some(&question)).unwrap();
+        assert_eq!(session.pending_question.as_ref().map(|q| q.id.as_str()), Some("q-1"));
+        assert!(session.activities.iter().any(|item| item.kind == "file" && item.files == ["src/main.rs"]));
+        assert!(session.activities.iter().any(|item| item.kind == "message" && item.status == "running"));
+        assert!(session.activities.iter().any(|item| item.kind == "prompt" && item.attachments.len() == 1));
+        assert_eq!(session.results.len(), 1);
+        assert_eq!(session.results[0].duration_ms, Some(3200));
+
+        // Focusing the 12th session fetches its conversation + question on demand even beyond CONVERSATIONS = 8.
+        focus_session("remote:node-focus-test:s-12");
+        let summaries: Vec<Value> = (1..=12)
+            .map(|idx| json!({
+                "id": format!("s-{idx}"), "agent": "codex", "agentLabel": "Codex", "name": format!("Chat {idx}"),
+                "project": "app", "status": "waiting_for_input", "statusLabel": "Waiting", "startedAt": "1",
+                "updatedAt": 100 - idx, "needsPermission": false, "needsAnswer": idx == 12, "canPrompt": true, "canInterrupt": true
+            }))
+            .collect();
+        let mut requested_cmds = Vec::new();
+        let fetched = computer_sessions_with(
+            "node-focus-test",
+            &[],
+            |_| Ok(vec![Ok(json!({ "displayName": "Work PC" })), Ok(json!({ "sessions": summaries }))]),
+            |commands| {
+                requested_cmds = commands.to_vec();
+                Ok(commands
+                    .iter()
+                    .map(|cmd| {
+                        if cmd["cmd"] == "question" {
+                            Ok(json!({ "question": question }))
+                        } else {
+                            Ok(json!({ "messages": [{ "id": "m1", "role": "assistant", "text": "Loaded on demand", "createdAt": 10 }], "events": [] }))
+                        }
+                    })
+                    .collect())
+            },
+        ).unwrap();
+        assert!(requested_cmds.iter().any(|cmd| cmd["cmd"] == "session" && cmd["id"] == "s-12"));
+        assert!(requested_cmds.iter().any(|cmd| cmd["cmd"] == "question" && cmd["id"] == "s-12"));
+        let twelfth = fetched.iter().find(|item| item.id == "remote:node-focus-test:s-12").unwrap();
+        assert_eq!(twelfth.activities.len(), 1);
+        assert_eq!(twelfth.pending_question.as_ref().map(|q| q.id.as_str()), Some("q-1"));
     }
 }

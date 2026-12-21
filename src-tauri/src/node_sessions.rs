@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::AgentSession;
+use crate::domain::{AgentSession, FileChangeStat};
 
 pub const MAX_SESSIONS: usize = 200;
 const APP_IDENTIFIER: &str = "com.tulerws.lume";
@@ -125,6 +125,42 @@ pub struct ConversationMessage {
     pub role: String,
     pub text: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_names: Vec<String>,
+}
+
+/// A tool call, command, file edit/diff, or subagent step shared only when the Node owner opts into activity details.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationActivity {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_names: Vec<String>,
+}
+
+/// Summary of a completed turn (duration and changed file stats) shared when activity details are opted in.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationResult {
+    pub id: String,
+    pub response: String,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_changes: Vec<FileChangeStat>,
 }
 
 /// A mark in the middle of a conversation (a compaction, an interruption, a lost connection, a change of model).
@@ -150,24 +186,57 @@ pub struct Conversation {
     /// The marks between the messages; a Node that does not send them leaves this empty.
     #[serde(default)]
     pub events: Vec<ConversationEvent>,
+    /// Tool calls, commands and file diffs; empty unless the Node owner opted into sharing activity details.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activities: Vec<ConversationActivity>,
+    /// Turn durations and file diff statistics; empty unless the Node owner opted into sharing activity details.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<ConversationResult>,
 }
 
 /// The kinds of activity shared as events.
 const EVENT_KINDS: [&str; 4] = ["compact", "interrupt", "connection", "model_change"];
 const MAX_EVENTS: usize = 200;
 const MAX_EVENT_DETAIL_CHARS: usize = 300;
+const MAX_DETAIL_ACTIVITIES: usize = 120;
+const MAX_ACTIVITY_DETAIL_CHARS: usize = 2_400;
+const MAX_RESULTS: usize = 40;
+const MAX_RESULT_RESPONSE_CHARS: usize = 1_200;
+const MAX_DETAIL_BYTES: usize = 42 * 1024;
 
-fn clip(text: &str) -> (String, bool) {
+fn clip_to(text: &str, max_chars: usize) -> (String, bool) {
     let text = text.trim();
-    if text.chars().count() <= MAX_MESSAGE_CHARS {
+    if text.chars().count() <= max_chars {
         return (text.to_string(), false);
     }
-    (format!("{}…", text.chars().take(MAX_MESSAGE_CHARS).collect::<String>()), true)
+    (format!("{}…", text.chars().take(max_chars).collect::<String>()), true)
+}
+
+fn clip(text: &str) -> (String, bool) {
+    clip_to(text, MAX_MESSAGE_CHARS)
+}
+
+/// Strips the session's working directory prefix when possible so remote diffs stay readable without leaking full host paths.
+fn relative_display_path(path: &str, working_directory: Option<&str>) -> String {
+    let trimmed = path.trim();
+    if let Some(root) = working_directory.map(|value| value.trim_end_matches(['/', '\\'])).filter(|value| !value.is_empty()) {
+        if let Some(stripped) = trimmed.strip_prefix(root) {
+            let clean = stripped.trim_start_matches(['/', '\\']);
+            if !clean.is_empty() {
+                return clean.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 /// What was said in a session: the person's prompts and the agent's messages, in order. Commands, file
-/// diffs, tool output and attachments are left out; they say far more about the machine than the chat does.
+/// diffs, tool output and attachments are left out unless `include_details` is enabled by the Node owner.
 pub fn conversation_of(session: &AgentSession, now: i64) -> Conversation {
+    conversation_of_with_details(session, now, false)
+}
+
+pub fn conversation_of_with_details(session: &AgentSession, now: i64, include_details: bool) -> Conversation {
     let mut activities: Vec<_> = session.activities.iter().filter(|activity| matches!(activity.kind.as_str(), "prompt" | "message")).collect();
     activities.sort_by_key(|activity| activity.created_at);
     let mut messages: Vec<ConversationMessage> = activities
@@ -176,11 +245,19 @@ pub fn conversation_of(session: &AgentSession, now: i64) -> Conversation {
             let (text, _) = clip(activity.detail.as_deref().unwrap_or_default());
             // Claude Code records its own notices (a finished background command, a reminder) as prompts.
             let said_by_a_person = activity.kind != "prompt" || crate::adapters::visible_claude_user_text(&text);
-            (!text.is_empty() && said_by_a_person).then(|| ConversationMessage {
+            let attachment_names = if include_details {
+                activity.attachments.iter().map(|item| item.name.trim().to_string()).filter(|name| !name.is_empty()).take(12).collect()
+            } else {
+                Vec::new()
+            };
+            let has_content = !text.is_empty() || !attachment_names.is_empty();
+            (has_content && said_by_a_person).then(|| ConversationMessage {
                 id: activity.id.clone(),
                 role: if activity.kind == "prompt" { "user" } else { "assistant" }.into(),
                 text,
                 created_at: activity.created_at,
+                status: (activity.status == "running").then(|| "running".to_string()),
+                attachment_names,
             })
         })
         .collect();
@@ -189,7 +266,14 @@ pub fn conversation_of(session: &AgentSession, now: i64) -> Conversation {
         for result in &session.results {
             let (text, _) = clip(&result.response);
             if !text.is_empty() {
-                messages.push(ConversationMessage { id: result.id.clone(), role: "assistant".into(), text, created_at: result.created_at });
+                messages.push(ConversationMessage {
+                    id: result.id.clone(),
+                    role: "assistant".into(),
+                    text,
+                    created_at: result.created_at,
+                    status: None,
+                    attachment_names: Vec::new(),
+                });
             }
         }
         messages.sort_by_key(|message| message.created_at);
@@ -214,31 +298,126 @@ pub fn conversation_of(session: &AgentSession, now: i64) -> Conversation {
         messages.drain(..messages.len() - MAX_MESSAGES);
         truncated = true;
     }
+    let detail_budget = if include_details { MAX_TRANSCRIPT_BYTES.saturating_sub(MAX_DETAIL_BYTES) } else { MAX_TRANSCRIPT_BYTES };
     let mut size: usize = messages.iter().map(|message| message.text.len() + message.id.len() + 64).sum();
-    while size > MAX_TRANSCRIPT_BYTES && messages.len() > 1 {
+    while size > detail_budget && messages.len() > 1 {
         let dropped = messages.remove(0);
         size -= dropped.text.len() + dropped.id.len() + 64;
         truncated = true;
     }
-    Conversation { session: summarize(session), generated_at: now, truncated, messages, events }
+
+    let (detail_activities, detail_results) = if include_details {
+        let cwd = session.working_directory.as_deref();
+        let mut extra: Vec<ConversationActivity> = session
+            .activities
+            .iter()
+            .filter(|activity| {
+                !matches!(activity.kind.as_str(), "prompt" | "message")
+                    && !EVENT_KINDS.contains(&activity.kind.as_str())
+            })
+            .map(|activity| {
+                let detail = activity
+                    .detail
+                    .as_deref()
+                    .map(|text| clip_to(text, MAX_ACTIVITY_DETAIL_CHARS).0)
+                    .filter(|text| !text.is_empty());
+                ConversationActivity {
+                    id: activity.id.clone(),
+                    kind: activity.kind.clone(),
+                    title: clip_to(&activity.title, 240).0,
+                    detail,
+                    status: activity.status.clone(),
+                    created_at: activity.created_at,
+                    files: activity.files.iter().take(24).map(|path| relative_display_path(path, cwd)).collect(),
+                    attachment_names: activity.attachments.iter().map(|item| item.name.trim().to_string()).filter(|name| !name.is_empty()).take(12).collect(),
+                }
+            })
+            .collect();
+        extra.sort_by_key(|activity| activity.created_at);
+        if extra.len() > MAX_DETAIL_ACTIVITIES {
+            extra.drain(..extra.len() - MAX_DETAIL_ACTIVITIES);
+        }
+        let mut results: Vec<ConversationResult> = session
+            .results
+            .iter()
+            .map(|result| ConversationResult {
+                id: result.id.clone(),
+                response: clip_to(&result.response, MAX_RESULT_RESPONSE_CHARS).0,
+                created_at: result.created_at,
+                duration_ms: result.duration_ms,
+                files: result.files.iter().take(32).map(|path| relative_display_path(path, cwd)).collect(),
+                file_changes: result
+                    .file_changes
+                    .iter()
+                    .take(32)
+                    .map(|change| FileChangeStat {
+                        path: relative_display_path(&change.path, cwd),
+                        added: change.added,
+                        removed: change.removed,
+                    })
+                    .collect(),
+            })
+            .collect();
+        results.sort_by_key(|result| result.created_at);
+        if results.len() > MAX_RESULTS {
+            results.drain(..results.len() - MAX_RESULTS);
+        }
+        // Keep the detail section strictly within MAX_DETAIL_BYTES so the whole frame always fits in Relay's 256 KiB limit.
+        let estimate_activity = |activity: &ConversationActivity| {
+            activity.id.len() + activity.kind.len() + activity.title.len() + activity.detail.as_deref().map_or(0, str::len) + activity.files.iter().map(String::len).sum::<usize>() + 96
+        };
+        let estimate_result = |result: &ConversationResult| {
+            result.id.len() + result.response.len() + result.files.iter().map(String::len).sum::<usize>() + result.file_changes.len() * 48 + 96
+        };
+        let mut detail_size: usize = extra.iter().map(&estimate_activity).sum::<usize>() + results.iter().map(&estimate_result).sum::<usize>();
+        while detail_size > MAX_DETAIL_BYTES && !extra.is_empty() {
+            let dropped = extra.remove(0);
+            detail_size = detail_size.saturating_sub(estimate_activity(&dropped));
+        }
+        while detail_size > MAX_DETAIL_BYTES && results.len() > 1 {
+            let dropped = results.remove(0);
+            detail_size = detail_size.saturating_sub(estimate_result(&dropped));
+        }
+        (extra, results)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Conversation {
+        session: summarize(session),
+        generated_at: now,
+        truncated,
+        messages,
+        events,
+        activities: detail_activities,
+        results: detail_results,
+    }
 }
 
 pub fn read_conversation(database: &Path, session_id: &str, now: i64) -> Result<Conversation, String> {
+    read_conversation_with_details(database, session_id, now, false)
+}
+
+pub fn read_conversation_with_details(database: &Path, session_id: &str, now: i64, include_details: bool) -> Result<Conversation, String> {
     let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|error| error.to_string())?;
     connection.busy_timeout(std::time::Duration::from_secs(2)).map_err(|error| error.to_string())?;
     let payload: String = connection
         .query_row("SELECT payload FROM managed_sessions WHERE session_id = ?1", [session_id], |row| row.get(0))
         .map_err(|_| "no such session".to_string())?;
     let session = serde_json::from_str::<AgentSession>(&payload).map_err(|_| "the session could not be read".to_string())?;
-    Ok(conversation_of(&session, now))
+    Ok(conversation_of_with_details(&session, now, include_details))
 }
 
 pub fn conversation(session_id: &str) -> Result<Conversation, String> {
+    conversation_with_details(session_id, false)
+}
+
+pub fn conversation_with_details(session_id: &str, include_details: bool) -> Result<Conversation, String> {
     if session_id.is_empty() || session_id.len() > 256 {
         return Err("a session id is required".into());
     }
     let path = app_database_path().filter(|path| path.is_file()).ok_or("the Lume app has not been opened on this computer yet")?;
-    read_conversation(&path, session_id, now_millis())
+    read_conversation_with_details(&path, session_id, now_millis(), include_details)
 }
 
 fn now_millis() -> i64 {

@@ -48,6 +48,8 @@ pub struct NodeConfig {
     pub relay_url: Option<String>,
     /// Lets paired devices read what was said in this computer's sessions. Off until its owner turns it on.
     pub share_conversations: bool,
+    /// Lets paired devices also see tool calls, command outputs, file diffs and attachment names. Off by default.
+    pub share_activity_details: bool,
     /// Lets paired devices send prompts to this computer's sessions. Off until its owner turns it on.
     pub allow_prompts: bool,
     /// Lets paired devices allow once or deny what this computer's sessions wait for. Off until its owner turns it on.
@@ -68,6 +70,7 @@ impl Default for NodeConfig {
             allowed_project_roots: Vec::new(),
             relay_url: None,
             share_conversations: false,
+            share_activity_details: false,
             allow_prompts: false,
             allow_approvals: false,
         }
@@ -259,6 +262,17 @@ fn run_cli_inner(arguments: &[String]) -> Result<Option<String>, String> {
             };
             save_config(&state_directory, &config)?;
             Ok(Some(json(&serde_json::json!({ "shareConversations": config.share_conversations }))?))
+        }
+        "details" => {
+            let value = positional_argument(arguments, 1).ok_or("details requires `on` or `off`")?;
+            let mut config = load_or_create_config(&state_directory)?;
+            config.share_activity_details = match value {
+                "on" => true,
+                "off" => false,
+                _ => return Err("details requires `on` or `off`".into()),
+            };
+            save_config(&state_directory, &config)?;
+            Ok(Some(json(&serde_json::json!({ "shareActivityDetails": config.share_activity_details }))?))
         }
         "approvals" => {
             let value = positional_argument(arguments, 1).ok_or("approvals requires `on` or `off`")?;

@@ -48,6 +48,8 @@ const RESET: u8 = 0x04;
 const NODE_RESET: &str = "the Node no longer knows this connection";
 const NODE_OFFLINE: &str = "that computer is offline: its Lume Node is not connected to the Relay";
 const HEARTBEAT: Duration = Duration::from_secs(20);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(55);
+const HEALTHY_SESSION_RESET: Duration = Duration::from_secs(5);
 const STATUS_FILE: &str = "relay-status.json";
 static REMOTES_LOCK: Mutex<()> = Mutex::new(());
 // One persistent E2E connection per Node/device: all prompts and polls share its authorization,
@@ -359,19 +361,42 @@ fn sleep_unless_stopped(stop: &AtomicBool, duration: Duration) {
     }
 }
 
+fn reconnect_backoff(base_secs: u64) -> Duration {
+    let mut jitter_bytes = [0u8; 2];
+    let jitter_ms = if getrandom::getrandom(&mut jitter_bytes).is_ok() {
+        u64::from(u16::from_le_bytes(jitter_bytes)) % 500
+    } else {
+        0
+    };
+    Duration::from_secs(base_secs) + Duration::from_millis(jitter_ms)
+}
+
+fn next_reconnect_delay(current_secs: u64, connected_for: Option<Duration>) -> u64 {
+    if connected_for.is_some_and(|uptime| uptime >= HEALTHY_SESSION_RESET) {
+        1
+    } else {
+        (current_secs.saturating_mul(2)).min(60).max(1)
+    }
+}
+
 fn run_worker(directory: &Path, relay_url: &str, stop: &AtomicBool) {
     let Ok(identity) = NodeIdentity::load_or_create(directory) else {
         return;
     };
     let mut delay = 1;
     while !stop.load(Ordering::SeqCst) {
-        match serve(directory, relay_url, &identity, stop) {
+        let mut connected_at: Option<Instant> = None;
+        match serve(directory, relay_url, &identity, stop, &mut connected_at) {
             Ok(()) => delay = 1,
             Err(error) => {
+                let connected_for = connected_at.map(|since| since.elapsed());
+                if connected_for.is_some_and(|uptime| uptime >= HEALTHY_SESSION_RESET) {
+                    delay = 1;
+                }
                 log(directory, &format!("Relay: {error}"));
                 write_status(directory, false, Some(error.clone()));
-                sleep_unless_stopped(stop, Duration::from_secs(delay));
-                delay = (delay * 2).min(60);
+                sleep_unless_stopped(stop, reconnect_backoff(delay));
+                delay = next_reconnect_delay(delay, connected_for);
             }
         }
     }
@@ -390,10 +415,12 @@ fn serve(
     relay_url: &str,
     identity: &NodeIdentity,
     stop: &AtomicBool,
+    connected_at: &mut Option<Instant>,
 ) -> Result<(), String> {
     let room = identity.public().fingerprint.clone();
     let mut link = RelayLink::connect(relay_url, &room, identity, Role::Node, None)?;
     link.set_read_timeout(Some(Duration::from_secs(1)))?;
+    *connected_at = Some(Instant::now());
     log(directory, "Relay: connected");
     write_status(directory, true, None);
     let mut authorized: HashSet<String> = HashSet::new();
@@ -428,6 +455,9 @@ fn serve(
             if last_sync.elapsed() >= AUTHORIZATION_SYNC {
                 sync_authorized(directory, &mut link, &mut authorized)?;
                 last_sync = Instant::now();
+            }
+            if link.since_last_activity() >= HEARTBEAT_TIMEOUT {
+                return Err("Relay heartbeat timed out (no pong received)".into());
             }
             if last_heartbeat.elapsed() >= HEARTBEAT {
                 link.heartbeat()?;
@@ -737,8 +767,19 @@ fn handle_message(
                     command["clientPlatform"].as_str(),
                 );
             }
-            if let Some(cmd @ ("prompt" | "approve" | "interrupt" | "authenticate")) =
-                command["cmd"].as_str()
+            if let Some(
+                cmd @ ("prompt"
+                | "approve"
+                | "interrupt"
+                | "authenticate"
+                | "answer_question"
+                | "compact"
+                | "set_model_settings"
+                | "mcp_toggle"
+                | "mcp_login"
+                | "mcp_logout"
+                | "launch_session"),
+            ) = command["cmd"].as_str()
             {
                 audit(
                     directory,
@@ -927,16 +968,18 @@ fn conversation_for(
             "this device was paired before conversations could be shared; pair it again".into(),
         );
     }
-    if !node_service::load_or_create_config(directory)?.share_conversations {
+    let config = node_service::load_or_create_config(directory)?;
+    if !config.share_conversations {
         return Err("the owner of that computer has not allowed reading its conversations".into());
     }
     let id = command["id"].as_str().ok_or("a session id is required")?;
+    let include_details = config.share_activity_details;
     // The running app knows what was said; its database only keeps a scrubbed copy, so that is the fallback.
-    crate::node_bridge::live_session_conversation(directory, id).or_else(|error| {
+    crate::node_bridge::live_session_conversation(directory, id, include_details).or_else(|error| {
         if !crate::node_bridge::is_app_closed(&error) {
             return Err(error);
         }
-        crate::node_sessions::conversation(id)
+        crate::node_sessions::conversation_with_details(id, include_details)
             .and_then(|conversation| serde_json::to_value(conversation).map_err(io))
     })
 }
@@ -1269,20 +1312,321 @@ fn approval_for(
     })
 }
 
-/// Read-only commands, the same observations the LAN transport offers, and the prompt the owner allows.
+fn question_for(
+    directory: &Path,
+    command: &Value,
+    scopes: &[NodeScope],
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    crate::node_bridge::live_question(directory, session_id_of(command)?)
+}
+
+fn answer_question_for(
+    directory: &Path,
+    device: &str,
+    command: &Value,
+    scopes: &[NodeScope],
+    now: i64,
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    let session_id = session_id_of(command)?;
+    let question_id = command["questionId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 512)
+        .ok_or("a question id is required")?;
+    let answers = command["answers"]
+        .as_array()
+        .ok_or("question answers are required")?;
+    let payload = json!({ "questionId": question_id, "answers": answers });
+    let request_id = acting_request(command, now)?;
+    once(directory, device, command, request_id, now, |id| {
+        crate::node_bridge::answer_question(directory, session_id, id, &payload)
+    })
+}
+
+fn compact_for(
+    directory: &Path,
+    device: &str,
+    command: &Value,
+    scopes: &[NodeScope],
+    now: i64,
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    let session_id = session_id_of(command)?;
+    let request_id = acting_request(command, now)?;
+    once(directory, device, command, request_id, now, |id| {
+        crate::node_bridge::compact_session(directory, session_id, id)
+    })
+}
+
+fn model_settings_for(
+    directory: &Path,
+    command: &Value,
+    scopes: &[NodeScope],
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    crate::node_bridge::model_settings(directory, session_id_of(command)?)
+}
+
+fn set_model_settings_for(
+    directory: &Path,
+    device: &str,
+    command: &Value,
+    scopes: &[NodeScope],
+    now: i64,
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    let session_id = session_id_of(command)?;
+    let payload = json!({
+        "model": command["model"].as_str().unwrap_or_default(),
+        "effort": command["effort"].as_str().unwrap_or_default(),
+    });
+    let request_id = acting_request(command, now)?;
+    once(directory, device, command, request_id, now, |id| {
+        crate::node_bridge::set_model_settings(directory, session_id, id, &payload)
+    })
+}
+
+fn mcp_servers_for(
+    directory: &Path,
+    command: &Value,
+    scopes: &[NodeScope],
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    let probe = command["probe"].as_bool().unwrap_or(false);
+    crate::node_bridge::mcp_servers(directory, session_id_of(command)?, probe)
+}
+
+fn mcp_toggle_for(
+    directory: &Path,
+    device: &str,
+    command: &Value,
+    scopes: &[NodeScope],
+    now: i64,
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    let session_id = session_id_of(command)?;
+    let server_name = command["serverName"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty() && name.len() <= 256)
+        .ok_or("an MCP server name is required")?;
+    let enabled = command["enabled"]
+        .as_bool()
+        .ok_or("enabled flag is required")?;
+    let payload = json!({ "serverName": server_name, "enabled": enabled });
+    let request_id = acting_request(command, now)?;
+    once(directory, device, command, request_id, now, |id| {
+        crate::node_bridge::toggle_mcp_server(directory, session_id, id, &payload)
+    })
+}
+
+fn mcp_server_action_for(
+    directory: &Path,
+    device: &str,
+    command: &Value,
+    scopes: &[NodeScope],
+    now: i64,
+    login: bool,
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    let session_id = session_id_of(command)?;
+    let server_name = command["serverName"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty() && name.len() <= 256)
+        .ok_or("an MCP server name is required")?;
+    let request_id = acting_request(command, now)?;
+    once(directory, device, command, request_id, now, |id| {
+        if login {
+            crate::node_bridge::start_mcp_login(directory, session_id, id, server_name)
+        } else {
+            crate::node_bridge::logout_mcp_server(directory, session_id, id, server_name)
+        }
+    })
+}
+
+fn slash_commands_for(
+    directory: &Path,
+    command: &Value,
+    scopes: &[NodeScope],
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    crate::node_bridge::slash_commands(directory, session_id_of(command)?)
+}
+
+fn search_paths_for(
+    directory: &Path,
+    command: &Value,
+    scopes: &[NodeScope],
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    let query = command["query"].as_str().unwrap_or_default();
+    crate::node_bridge::search_paths(directory, session_id_of(command)?, query)
+}
+
+fn list_notes_for(
+    directory: &Path,
+    command: &Value,
+    scopes: &[NodeScope],
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::ReadConversations,
+        |config| config.share_conversations,
+        "conversations",
+    )?;
+    let query = command["query"].as_str().unwrap_or_default();
+    crate::node_bridge::list_notes(directory, session_id_of(command)?, query)
+}
+
+fn prepare_notes_for(
+    directory: &Path,
+    command: &Value,
+    scopes: &[NodeScope],
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::ReadConversations,
+        |config| config.share_conversations,
+        "conversations",
+    )?;
+    let payload = json!({
+        "noteIds": command["noteIds"],
+        "budget": command["budget"],
+    });
+    crate::node_bridge::prepare_notes(directory, &payload)
+}
+
+fn launch_options_for(directory: &Path, scopes: &[NodeScope]) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    crate::node_bridge::launch_options_snapshot(directory)
+}
+
+fn launch_session_for(
+    directory: &Path,
+    device: &str,
+    command: &Value,
+    scopes: &[NodeScope],
+    now: i64,
+) -> Result<Value, String> {
+    control_gate(
+        directory,
+        scopes,
+        NodeScope::Prompt,
+        |config| config.allow_prompts,
+        "prompts",
+    )?;
+    let payload = json!({
+        "agent": command["agent"],
+        "projectId": command["projectId"],
+        "initialPrompt": command["initialPrompt"],
+    });
+    let request_id = acting_request(command, now)?;
+    once(directory, device, command, request_id, now, |id| {
+        crate::node_bridge::launch_new_session(directory, id, &payload)
+    })
+}
+
+fn is_read_only_command(cmd: Option<&str>) -> bool {
+    matches!(
+        cmd,
+        Some(
+            "keepalive"
+                | "health"
+                | "inventory"
+                | "sessions"
+                | "session"
+                | "permission"
+                | "question"
+                | "launch_options"
+                | "model_settings"
+                | "mcp_servers"
+                | "slash_commands"
+                | "search_paths"
+                | "list_notes"
+                | "prepare_notes"
+        )
+    )
+}
+
+/// Read-only commands, the same observations the LAN transport offers, and the controls the owner allows.
 fn answer_command(directory: &Path, device: &str, command: &Value, scopes: &[NodeScope]) -> Value {
     let result = match command["cmd"].as_str() {
         Some("batch") => command["commands"]
             .as_array()
-            .filter(|items| !items.is_empty() && items.len() <= 16)
-            .ok_or_else(|| "a batch of 1 to 16 commands is required".to_string())
+            .filter(|items| !items.is_empty() && items.len() <= 24)
+            .ok_or_else(|| "a batch of 1 to 24 commands is required".to_string())
             .and_then(|items| {
                 let mut answers = Vec::with_capacity(items.len());
                 for item in items {
-                    if matches!(
-                        item["cmd"].as_str(),
-                        Some("batch" | "prompt" | "approve" | "interrupt" | "authenticate" | "disconnect")
-                    ) {
+                    if !is_read_only_command(item["cmd"].as_str()) {
                         return Err("only read-only commands may be batched".into());
                     }
                     answers.push(answer_command(directory, device, item, scopes));
@@ -1298,8 +1642,33 @@ fn answer_command(directory: &Path, device: &str, command: &Value, scopes: &[Nod
         Some("session") => conversation_for(directory, command, scopes),
         Some("prompt") => prompt_for(directory, device, command, scopes, now_millis()),
         Some("permission") => permission_for(directory, command, scopes),
+        Some("question") => question_for(directory, command, scopes),
         Some("approve") => approval_for(directory, device, command, scopes, now_millis()),
+        Some("answer_question") => {
+            answer_question_for(directory, device, command, scopes, now_millis())
+        }
         Some("interrupt") => interrupt_for(directory, device, command, scopes, now_millis()),
+        Some("compact") => compact_for(directory, device, command, scopes, now_millis()),
+        Some("model_settings") => model_settings_for(directory, command, scopes),
+        Some("set_model_settings") => {
+            set_model_settings_for(directory, device, command, scopes, now_millis())
+        }
+        Some("mcp_servers") => mcp_servers_for(directory, command, scopes),
+        Some("mcp_toggle") => mcp_toggle_for(directory, device, command, scopes, now_millis()),
+        Some("mcp_login") => {
+            mcp_server_action_for(directory, device, command, scopes, now_millis(), true)
+        }
+        Some("mcp_logout") => {
+            mcp_server_action_for(directory, device, command, scopes, now_millis(), false)
+        }
+        Some("slash_commands") => slash_commands_for(directory, command, scopes),
+        Some("search_paths") => search_paths_for(directory, command, scopes),
+        Some("list_notes") => list_notes_for(directory, command, scopes),
+        Some("prepare_notes") => prepare_notes_for(directory, command, scopes),
+        Some("launch_options") => launch_options_for(directory, scopes),
+        Some("launch_session") => {
+            launch_session_for(directory, device, command, scopes, now_millis())
+        }
         Some("sessions") => {
             crate::node_bridge::live_sessions_snapshot(directory).or_else(|error| {
                 if !crate::node_bridge::is_app_closed(&error) {
@@ -1544,6 +1913,25 @@ fn act(directory: &Path, node_id: &str, command: Value) -> Result<Value, String>
         .ok_or("the Node did not answer")?
 }
 
+pub(crate) fn run_acting_command(
+    directory: &Path,
+    node_id: &str,
+    command: Value,
+) -> Result<Value, String> {
+    act(directory, node_id, command)
+}
+
+pub(crate) fn run_read_command(
+    directory: &Path,
+    node_id: &str,
+    command: Value,
+) -> Result<Value, String> {
+    query_commands(directory, node_id, &[command])?
+        .into_iter()
+        .next()
+        .ok_or("the Node did not answer")?
+}
+
 /// Sends a prompt to a session of a computer paired through the Relay, when its owner allows it. Repeat the call with
 /// the same `request_id` after a failure to be safe: the Node runs a request id only once.
 pub fn send_prompt(
@@ -1769,13 +2157,10 @@ pub(crate) fn decode_command_answer(answer: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn can_batch_commands(commands: &[Value]) -> bool {
-    (2..=16).contains(&commands.len())
-        && commands.iter().all(|command| {
-            !matches!(
-                command["cmd"].as_str(),
-                Some("batch" | "prompt" | "approve" | "interrupt" | "authenticate" | "disconnect")
-            )
-        })
+    (2..=24).contains(&commands.len())
+        && commands
+            .iter()
+            .all(|command| is_read_only_command(command["cmd"].as_str()))
 }
 
 /// Runs a Node command received over a verified LAN request, enforcing the same scopes, owner switches,
@@ -1787,7 +2172,19 @@ pub(crate) fn execute_lan_command(
 ) -> Value {
     let fingerprint = &client.identity.fingerprint;
     let answer = answer_command(directory, fingerprint, command, &client.scopes);
-    if let Some(cmd @ ("prompt" | "approve" | "interrupt")) = command["cmd"].as_str() {
+    if let Some(
+        cmd @ ("prompt"
+        | "approve"
+        | "interrupt"
+        | "answer_question"
+        | "compact"
+        | "set_model_settings"
+        | "mcp_toggle"
+        | "mcp_login"
+        | "mcp_logout"
+        | "launch_session"),
+    ) = command["cmd"].as_str()
+    {
         audit_route(
             directory,
             fingerprint,
@@ -3777,6 +4174,116 @@ mod tests {
             started.elapsed() < Duration::from_secs(6),
             "it must not wait for the answer timeout"
         );
+        for dir in [node_dir, client_dir] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_resets_after_healthy_session_and_bounds_retries() {
+        assert_eq!(next_reconnect_delay(1, None), 2);
+        assert_eq!(next_reconnect_delay(2, Some(Duration::from_secs(1))), 4);
+        assert_eq!(next_reconnect_delay(32, None), 60);
+        assert_eq!(next_reconnect_delay(60, None), 60);
+        assert_eq!(next_reconnect_delay(60, Some(HEALTHY_SESSION_RESET)), 1);
+        let wait = reconnect_backoff(4);
+        assert!(wait >= Duration::from_secs(4) && wait < Duration::from_millis(4500));
+    }
+
+    /// Full TOTP reconnection, network drop/recovery and revocation test against a real Lume Relay:
+    /// `LUME_RELAY_URL=http://127.0.0.1:8788 cargo test real_relay_totp_reconnection_drop_and_revocation_end_to_end -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a running Lume Relay and an unlocked OS credential store"]
+    fn real_relay_totp_reconnection_drop_and_revocation_end_to_end() {
+        let url = std::env::var("LUME_RELAY_URL").expect("LUME_RELAY_URL");
+        let unique = format!("{}-{}", std::process::id(), now_millis());
+        let node_dir = std::env::temp_dir().join(format!("lume-relay-totp-node-{unique}"));
+        let client_dir = std::env::temp_dir().join(format!("lume-relay-totp-client-{unique}"));
+        let identity = NodeIdentity::load_or_create(&node_dir).unwrap();
+        let config = node_service::load_or_create_config(&node_dir).unwrap();
+        let offer = node_pairing::begin_pairing(&node_dir, &config.node_id, &identity).unwrap();
+        let uri = publish_offer(&node_dir, &url, &offer).unwrap();
+
+        let worker = RelayWorker::start(&node_dir, url.clone());
+        let mut remote = Err(String::new());
+        for _ in 0..24 {
+            remote = pair(&client_dir, &uri);
+            if remote.is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+        let remote = remote.expect("pairing through the real Relay");
+        let status = relay_status(&node_dir).expect("Relay status written");
+        assert!(status.connected, "Node worker should report connected");
+
+        // Enable TOTP on the Node and confirm unauthenticated queries are blocked.
+        let (code1, code2) = node_auth::prepare_test_authenticator_codes(&node_dir)
+            .expect("OS credential store available for TOTP");
+        assert_eq!(
+            query(&client_dir, &config.node_id, "health").unwrap_err(),
+            node_auth::OTP_REQUIRED
+        );
+
+        // Authenticate once with TOTP and verify sequential actions reuse the live connection.
+        authenticate(&client_dir, &config.node_id, &code1).expect("initial TOTP login over real Relay");
+        let health1 = query(&client_dir, &config.node_id, "health").expect("first health after TOTP");
+        assert_eq!(health1["nodeId"], config.node_id.as_str());
+        let health2 = query(&client_dir, &config.node_id, "health").expect("second health without re-entering TOTP");
+        assert_eq!(health2["nodeId"], config.node_id.as_str());
+
+        // Simulate a network/Node drop and recovery on the same Relay room.
+        drop(worker);
+        thread::sleep(Duration::from_millis(700));
+        let worker2 = RelayWorker::start(&node_dir, url.clone());
+        let mut reconnected = false;
+        for _ in 0..24 {
+            if relay_status(&node_dir).is_some_and(|s| s.connected) {
+                reconnected = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+        assert!(reconnected, "Node worker must reconnect cleanly after drop");
+
+        // Wait briefly for the Relay presence / reset to invalidate the previous session grant.
+        let mut required_otp = false;
+        for _ in 0..10 {
+            match query(&client_dir, &config.node_id, "health") {
+                Err(error) if error.contains(node_auth::OTP_REQUIRED) => {
+                    required_otp = true;
+                    break;
+                }
+                Err(_) => {}
+                Ok(_) => {}
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+        assert!(required_otp, "reconnection after Node drop must require fresh TOTP");
+        assert!(
+            authenticate(&client_dir, &config.node_id, &code1).is_err(),
+            "previously used TOTP code must be rejected after drop"
+        );
+        authenticate(&client_dir, &config.node_id, &code2)
+            .expect("fresh TOTP code must restore the Relay connection");
+        let health3 = query(&client_dir, &config.node_id, "health").expect("health after TOTP reconnect");
+        assert_eq!(health3["nodeId"], config.node_id.as_str());
+
+        // Revoke the device while connected and verify the real Relay kicks it and blocks reconnect.
+        node_pairing::revoke(&node_dir, &remote.device_id).unwrap();
+        let mut revoked = false;
+        for _ in 0..12 {
+            thread::sleep(Duration::from_millis(500));
+            if query(&client_dir, &config.node_id, "health").is_err() {
+                revoked = true;
+                break;
+            }
+        }
+        assert!(revoked, "revoked client must be disconnected and rejected by the real Relay");
+
+        close_client_connection(&client_dir, &remote.identity.fingerprint);
+        drop(worker2);
+        let _ = node_auth::disable(&node_dir);
         for dir in [node_dir, client_dir] {
             let _ = fs::remove_dir_all(dir);
         }

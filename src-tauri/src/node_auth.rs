@@ -280,17 +280,25 @@ pub(crate) fn forget_client(node_fingerprint: &str) {
 
 #[cfg(test)]
 pub(crate) fn prepare_test_authenticator(directory: &Path) -> Result<String, String> {
+    let (current, _) = prepare_test_authenticator_codes(directory)?;
+    Ok(current)
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_test_authenticator_codes(directory: &Path) -> Result<(String, String), String> {
     let _uri = begin_enrollment(directory)?;
-    let code = {
+    let now_ms = wall_time_ms()?;
+    let (enroll_code, current_code, next_code) = {
         let pending = ENROLLMENTS.get().ok_or("no test enrollment")?.lock().map_err(|_| "test enrollment lock")?;
         let secret = &pending.get(directory).ok_or("no test secret")?.secret;
-        node_totp::test_code(secret, wall_time_ms()?)
+        (
+            node_totp::test_code(secret, now_ms.saturating_sub(30_000)),
+            node_totp::test_code(secret, now_ms),
+            node_totp::test_code(secret, now_ms + 30_000),
+        )
     };
-    finish_enrollment(directory, &code)?;
-    let mut policy = read_policy(directory)?.ok_or("no test policy")?;
-    policy.last_accepted_step = policy.last_accepted_step.saturating_sub(1);
-    write_policy(directory, &policy)?;
-    Ok(code)
+    finish_enrollment(directory, &enroll_code)?;
+    Ok((current_code, next_code))
 }
 
 #[cfg(test)]

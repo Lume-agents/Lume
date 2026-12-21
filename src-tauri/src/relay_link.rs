@@ -2,7 +2,10 @@
 //! <https://github.com/Lume-agents/lume-relay>. The Relay is blind: payloads are ciphertext produced by
 //! [`crate::relay_e2e`], and this module only authenticates, frames and forwards.
 
-use std::{net::TcpStream, time::Duration};
+use std::{
+    net::TcpStream,
+    time::{Duration, Instant},
+};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
@@ -35,10 +38,13 @@ pub enum RelayEvent {
     Message { from: String, id: String, payload: Vec<u8>, replayed: bool },
     Presence { fingerprint: String, role: String, online: bool },
     Authorized { fingerprint: String },
+    Revoked { fingerprint: String },
     PairingOpen { hash: String },
+    /// Keep-alive reply from the Relay confirming the socket is still live.
+    Pong,
     /// A frame that could not be read (not JSON, or ciphertext that is not base64): reported, never fatal.
     Malformed(String),
-    /// Keep-alive answer or another frame that needs no action.
+    /// Read timeout or another frame that needs no action.
     Idle,
 }
 
@@ -49,6 +55,7 @@ pub struct RelayLink {
     pub role: String,
     /// Whether the room's Node is connected, when the Relay says so in `ready`; `None` from a Relay that does not.
     pub node_online: Option<bool>,
+    last_activity: Instant,
 }
 
 /// The value a Node registers (hashed) for a single-use pairing secret.
@@ -105,7 +112,14 @@ impl RelayLink {
                     let granted = frame["role"].as_str().unwrap_or(role.name()).to_string();
                     let node_online = frame["nodeOnline"].as_bool();
                     set_timeout(&mut socket, None)?;
-                    return Ok(Self { socket, room: room.into(), fingerprint: fingerprint(&signer.public_key()), role: granted, node_online });
+                    return Ok(Self {
+                        socket,
+                        room: room.into(),
+                        fingerprint: fingerprint(&signer.public_key()),
+                        role: granted,
+                        node_online,
+                        last_activity: Instant::now(),
+                    });
                 }
                 Some("error") => return Err(format!("the Relay refused the connection: {}", frame["code"].as_str().unwrap_or("unknown"))),
                 _ => {}
@@ -162,6 +176,11 @@ impl RelayLink {
         self.socket.send(Message::text("ping")).map_err(|error| error.to_string())
     }
 
+    /// Elapsed time since the Relay last delivered a frame or keep-alive `pong`.
+    pub fn since_last_activity(&self) -> Duration {
+        self.last_activity.elapsed()
+    }
+
     /// Waits for the next frame. An elapsed read timeout is reported as `Ok(RelayEvent::Idle)`.
     pub fn receive(&mut self) -> Result<RelayEvent, String> {
         let message = match self.socket.read() {
@@ -170,12 +189,19 @@ impl RelayLink {
             Err(error) => return Err(error.to_string()),
         };
         let text = match message {
-            Message::Text(text) => text,
+            Message::Text(text) => {
+                self.last_activity = Instant::now();
+                text
+            }
+            Message::Pong(_) => {
+                self.last_activity = Instant::now();
+                return Ok(RelayEvent::Pong);
+            }
             Message::Close(frame) => return Err(format!("the Relay closed the connection ({})", frame.map(|frame| frame.reason.to_string()).unwrap_or_default())),
             _ => return Ok(RelayEvent::Idle),
         };
         if text.as_str() == "pong" {
-            return Ok(RelayEvent::Idle);
+            return Ok(RelayEvent::Pong);
         }
         let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else { return Ok(RelayEvent::Malformed("the Relay sent a frame that is not JSON".into())) };
         let field = |name: &str| frame[name].as_str().unwrap_or_default().to_string();
@@ -186,6 +212,7 @@ impl RelayLink {
             },
             Some("presence") => RelayEvent::Presence { fingerprint: field("fingerprint"), role: field("role"), online: frame["online"].as_bool().unwrap_or(false) },
             Some("authorized") => RelayEvent::Authorized { fingerprint: field("fingerprint") },
+            Some("revoked") => RelayEvent::Revoked { fingerprint: field("fingerprint") },
             Some("pairing-open") => RelayEvent::PairingOpen { hash: field("hash") },
             Some("error") => return Err(format!("the Relay reported an error: {}", field("code"))),
             _ => RelayEvent::Idle,
@@ -275,6 +302,46 @@ mod tests {
         assert!(matches!(link.receive().unwrap(), RelayEvent::Malformed(_)));
         assert!(matches!(link.receive().unwrap(), RelayEvent::Malformed(_)));
         assert!(matches!(link.receive().unwrap(), RelayEvent::Message { payload, .. } if payload == b"ok"));
+        link.close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pong_updates_activity_and_reports_pong_and_revoked_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let node = identity();
+        let room = fingerprint(KeyPair::public_key(&node).as_ref());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket.send(Message::text(json!({ "t": "challenge", "nonce": "bm9uY2U" }).to_string())).unwrap();
+            socket.read().unwrap();
+            socket.send(Message::text(json!({ "t": "ready", "role": "node" }).to_string())).unwrap();
+            let ping = socket.read().unwrap();
+            assert_eq!(ping.to_text().unwrap(), "ping");
+            std::thread::sleep(Duration::from_millis(60));
+            socket.send(Message::text("pong")).unwrap();
+            socket.send(Message::text(json!({ "t": "revoked", "fingerprint": "abc123" }).to_string())).unwrap();
+            socket.read().ok();
+        });
+        let mut link = RelayLink::connect(&format!("http://{address}"), &room, &node, Role::Node, None).unwrap();
+        link.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        link.heartbeat().unwrap();
+        assert_eq!(link.receive().unwrap(), RelayEvent::Idle);
+        let idle_elapsed = link.since_last_activity();
+        assert!(idle_elapsed >= Duration::from_millis(15));
+        let pong = loop {
+            let event = link.receive().unwrap();
+            if event != RelayEvent::Idle { break event; }
+        };
+        assert_eq!(pong, RelayEvent::Pong);
+        assert!(link.since_last_activity() < Duration::from_millis(30));
+        link.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            link.receive().unwrap(),
+            RelayEvent::Revoked { fingerprint: "abc123".into() }
+        );
         link.close();
         server.join().unwrap();
     }

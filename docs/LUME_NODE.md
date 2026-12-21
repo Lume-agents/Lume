@@ -45,9 +45,9 @@ On PC2, `discover` lists compatible LAN Nodes and `connect` consumes the QR payl
 
 Orb and Workspace share **Settings → Remote computers** for discovery, pairing and manual health/inventory checks. A snapshot displays its query time; a failed check clears previously reachable state. **Forget** removes the local record. To remove authorization, use `clients` and `revoke DEVICE_ID` on PC1; client-side revocation is still pending. Update both Node and client for this development slice; older health-only Nodes do not expose `/v1/inventory`.
 
-## Access through the Lume Relay (prototype)
+## Access through the Lume Relay
 
-For access from another network, a Node can connect **outbound** to a [Lume Relay](https://github.com/Lume-agents/lume-relay),
+For access from another network, a Node can connect **outbound** to a [Lume Relay](https://github.com/Lume-agents/lume-relay) (production-hardened v1 at `relay.lumeagents.dev` or self-hosted),
 which only forwards end-to-end encrypted frames:
 
 ```bash
@@ -147,7 +147,7 @@ Update both ends and restart any already-running Node before enabling this optio
 option is enabled; use the Lume app for those actions. Do not run or downgrade to an older Node binary after enabling OTP:
 older Nodes cannot enforce this policy. The updated app warns if it detects an older running Node, but cannot make an old binary
 enforce the policy.
-LAN and Relay reconnection still require validation on real devices, and the hosted Relay remains a prototype.
+LAN and Relay reconnection (including TOTP single-use enforcement, drop/recovery, replay rejection and live revocation) are validated end-to-end against both the loopback TLS listener and the hardened `relay.lumeagents.dev` deployment.
 
 ## Friendlier terminal
 

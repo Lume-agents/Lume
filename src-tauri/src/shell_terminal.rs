@@ -321,15 +321,32 @@ mod tests {
         let mut child = pair.slave.spawn_command(builder).unwrap();
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().unwrap();
+        // macOS never ends a read on the master once the command exits, so the output is read
+        // alongside, as the app does, and not up to an end of file.
+        let (chunks, received) = std::sync::mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 1024];
+            while let Ok(read) = reader.read(&mut buffer) {
+                if read == 0 || chunks.send(buffer[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
         let mut writer = pair.master.take_writer().unwrap();
         writer.write_all(b"yes\r").unwrap();
         writer.flush().unwrap();
         let status = child.wait().unwrap();
-        drop(pair.master);
-        let mut output = String::new();
-        let _ = reader.read_to_string(&mut output);
+        let mut raw = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !String::from_utf8_lossy(&raw).contains("got:yes") {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match received.recv_timeout(left) {
+                Ok(chunk) => raw.extend(chunk),
+                Err(_) => break,
+            }
+        }
         assert!(status.success());
-        let output = recorded_output(&output);
+        let output = recorded_output(&String::from_utf8_lossy(&raw));
         assert!(output.contains("tty"), "{output}");
         assert!(output.contains("got:yes"), "{output}");
     }

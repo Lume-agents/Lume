@@ -54,6 +54,12 @@ try {
       source: `${desktop ? "window.__TAURI_INTERNALS__ = {};" : ""} try { ${theme ? `localStorage.setItem('lume:launch-theme', '${theme}')` : "localStorage.removeItem('lume:launch-theme')"} } catch {}`,
     }));
     await call("Page.navigate", { url: base + path });
+    // Slow runners take longer than any fixed pause to parse the page, so wait until it has.
+    const deadline = Date.now() + 15000;
+    while (!(await evaluate(`location.pathname === ${JSON.stringify(path)} && document.readyState !== "loading"`))) {
+      if (Date.now() > deadline) throw new Error(`${path} did not load`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
 

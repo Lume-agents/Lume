@@ -1179,3 +1179,125 @@ pub struct HookResponse {
     pub question_answers: Option<Vec<QuestionAnswer>>,
     pub message: Option<String>,
 }
+
+/// A message match returned by global search across persisted conversation logs.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalMessageHit {
+    pub id: String,
+    pub thread_key: String,
+    pub session_id: Option<String>,
+    pub native_session_id: Option<String>,
+    pub session_name: Option<String>,
+    pub agent: Option<AgentKind>,
+    pub project: Option<String>,
+    /// "prompt" or "response"
+    pub role: String,
+    pub excerpt: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledTaskTarget {
+    NewSession,
+    ExistingSession,
+}
+
+impl Default for ScheduledTaskTarget {
+    fn default() -> Self {
+        Self::NewSession
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleKind {
+    Interval,
+    Daily,
+    Weekly,
+    Once,
+}
+
+impl Default for ScheduleKind {
+    fn default() -> Self {
+        Self::Daily
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScheduledTask {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub enabled: bool,
+    pub target_kind: ScheduledTaskTarget,
+    pub agent: AgentKind,
+    pub working_directory: String,
+    pub session_id: Option<String>,
+    pub schedule_kind: ScheduleKind,
+    /// Minutes between runs when `schedule_kind == Interval` (min 5).
+    pub interval_minutes: Option<u32>,
+    /// Local wall-clock time `"HH:MM"` when `schedule_kind` is `Daily` or `Weekly`.
+    pub time_of_day: Option<String>,
+    /// ISO weekdays `1` (Mon) .. `7` (Sun) when `schedule_kind == Weekly`.
+    pub weekdays: Vec<u8>,
+    /// Epoch milliseconds when `schedule_kind == Once`.
+    pub run_at: Option<i64>,
+    /// Local timezone offset in minutes relative to UTC (`east = positive`, e.g. `-180` for UTC-3).
+    pub timezone_offset_minutes: i32,
+    pub notify_mobile: bool,
+    pub notify_desktop: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_run_at: Option<i64>,
+    pub last_run_status: Option<String>,
+    pub last_run_summary: Option<String>,
+    pub last_session_id: Option<String>,
+    pub next_run_at: Option<i64>,
+}
+
+impl Default for ScheduledTask {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            prompt: String::new(),
+            enabled: true,
+            target_kind: ScheduledTaskTarget::NewSession,
+            agent: AgentKind::ClaudeCode,
+            working_directory: String::new(),
+            session_id: None,
+            schedule_kind: ScheduleKind::Daily,
+            interval_minutes: Some(60),
+            time_of_day: Some("09:00".into()),
+            weekdays: vec![1, 2, 3, 4, 5],
+            run_at: None,
+            timezone_offset_minutes: 0,
+            notify_mobile: true,
+            notify_desktop: true,
+            created_at: 0,
+            updated_at: 0,
+            last_run_at: None,
+            last_run_status: None,
+            last_run_summary: None,
+            last_session_id: None,
+            next_run_at: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTaskRun {
+    pub id: String,
+    pub task_id: String,
+    pub task_name: String,
+    /// "triggered" | "failed"
+    pub status: String,
+    pub summary: String,
+    pub session_id: Option<String>,
+    pub started_at: i64,
+    pub finished_at: i64,
+}

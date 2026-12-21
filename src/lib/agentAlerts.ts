@@ -63,7 +63,9 @@ function failedActivityMessage(session: AgentSession, activity: SessionActivity,
       : activity.kind === "subagent"
         ? tr(language, "Subagent failed", "Subagente falhou")
         : tr(language, "Agent action failed", "Ação do agente falhou");
-  return `${name}: ${subject} — ${title}.`;
+  // A bare title ("Claude error") says nothing: the reason is in the detail.
+  const reason = activity.detail?.trim() ? compact(activity.detail, 160).replace(/[.…]$/, "") : "";
+  return reason ? `${name}: ${subject} — ${title}: ${reason}.` : `${name}: ${subject} — ${title}.`;
 }
 
 export function collectAgentAlerts(

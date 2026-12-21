@@ -67,9 +67,11 @@ pub mod relay_link;
 mod release_notes_window;
 mod remote_sessions;
 mod repository;
+mod scheduler;
 mod session_containers;
 mod session_environments;
 mod session_files;
+mod stderr_tail;
 mod session_filters;
 mod startup_trace;
 mod state;
@@ -89,10 +91,11 @@ use std::{
 };
 
 use domain::{
-    AgentKind, AgentSession, HistoryEntry, HookEvent, HookEventKind, PermissionAction, Preferences,
-    PromptAttachmentInput, PromptDelivery, QuestionAnswer, ResultNote, ReviewDecision,
-    ReviewDecisionKind, ReviewNote, SessionActivity, SessionControlOrigin, SessionNote,
-    SessionNoteLinks, SessionSource, WorkflowRole, WorkflowRoleContract,
+    AgentKind, AgentSession, GlobalMessageHit, HistoryEntry, HookEvent, HookEventKind,
+    PermissionAction, Preferences, PromptAttachmentInput, PromptDelivery, QuestionAnswer,
+    ResultNote, ReviewDecision, ReviewDecisionKind, ReviewNote, ScheduledTask, ScheduledTaskRun,
+    SessionActivity, SessionControlOrigin, SessionNote, SessionNoteLinks, SessionSource,
+    WorkflowRole, WorkflowRoleContract,
 };
 use integrations::{CompanionStatus, IntegrationDiagnostic, IntegrationKind, IntegrationStatus};
 use launcher::LaunchRequest;
@@ -554,8 +557,204 @@ async fn search_session_paths(
 ) -> Result<Vec<path_mentions::PathMention>, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if remote_sessions::is_remote(&session_id) {
+            return remote_sessions::search_paths(&session_id, &query);
+        }
         let directory = repository_directory(&state, &session_id)?;
         path_mentions::search(&directory, &query, 40)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceFileHit {
+    directory: String,
+    project: String,
+    path: String,
+    is_directory: bool,
+}
+
+#[tauri::command]
+async fn search_workspace_files(
+    directories: Vec<String>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<WorkspaceFileHit>, String> {
+    let limit = limit.unwrap_or(24).clamp(1, 60);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut seen_dirs = HashSet::new();
+        let mut hits = Vec::new();
+        let per_dir = if directories.len() <= 1 {
+            limit
+        } else {
+            (limit / directories.len().max(1)).max(8)
+        };
+        for dir in directories {
+            let trimmed = dir.trim();
+            if trimmed.is_empty() || !seen_dirs.insert(trimmed.to_string()) {
+                continue;
+            }
+            let Ok(matches) = path_mentions::search(trimmed, &query, per_dir) else {
+                continue;
+            };
+            let project = std::path::Path::new(trimmed)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or(trimmed)
+                .to_string();
+            for item in matches {
+                hits.push(WorkspaceFileHit {
+                    directory: trimmed.to_string(),
+                    project: project.clone(),
+                    path: item.path,
+                    is_directory: item.is_directory,
+                });
+            }
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        hits.truncate(limit);
+        Ok(hits)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn open_workspace_file(
+    app: AppHandle,
+    directory: String,
+    relative_path: String,
+) -> Result<(), String> {
+    let root = std::fs::canonicalize(&directory)
+        .map_err(|_| "Project directory is not available".to_string())?;
+    let target = std::fs::canonicalize(root.join(&relative_path))
+        .map_err(|_| "File no longer exists".to_string())?;
+    if !target.starts_with(&root) {
+        return Err("Path is outside the project directory".into());
+    }
+    app.opener()
+        .open_path(target.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn global_search_messages(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<GlobalMessageHit>, String> {
+    let state = state.inner().clone();
+    let limit = limit.unwrap_or(25).clamp(1, 60);
+    tauri::async_runtime::spawn_blocking(move || state.search_messages(&query, limit))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn list_scheduled_tasks(state: State<'_, AppState>) -> Result<Vec<ScheduledTask>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.list_scheduled_tasks())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn save_scheduled_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task: ScheduledTask,
+) -> Result<ScheduledTask, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let existing = if task.id.trim().is_empty() {
+            None
+        } else {
+            state.scheduled_task(&task.id)?
+        };
+        let normalized =
+            scheduler::normalize_task_for_save(task, existing.as_ref(), state::now_millis())?;
+        state.save_scheduled_task(&normalized)?;
+        let _ = app.emit("lume://scheduled-tasks-changed", &normalized);
+        Ok(normalized)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn toggle_scheduled_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    enabled: bool,
+) -> Result<ScheduledTask, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut task = state
+            .scheduled_task(&task_id)?
+            .ok_or_else(|| "Scheduled task not found".to_string())?;
+        let now = state::now_millis();
+        task.enabled = enabled;
+        task.updated_at = now;
+        task.next_run_at = scheduler::compute_next_run_at(&task, now);
+        state.save_scheduled_task(&task)?;
+        let _ = app.emit("lume://scheduled-tasks-changed", &task);
+        Ok(task)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn delete_scheduled_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.delete_scheduled_task(&task_id)?;
+        let _ = app.emit("lume://scheduled-tasks-changed", &task_id);
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn run_scheduled_task_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bridge: State<'_, codex_bridge::CodexBridge>,
+    browser: State<'_, browser_server::BrowserControl>,
+    scheduler_runtime: State<'_, scheduler::SchedulerRuntime>,
+    task_id: String,
+) -> Result<ScheduledTaskRun, String> {
+    let state = state.inner().clone();
+    let bridge = bridge.inner().clone();
+    let browser = browser.inner().clone();
+    let scheduler_runtime = scheduler_runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        scheduler_runtime.execute_task(&app, &state, &bridge, &browser, &task_id, true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn list_scheduled_task_runs(
+    state: State<'_, AppState>,
+    task_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<ScheduledTaskRun>, String> {
+    let state = state.inner().clone();
+    let limit = limit.unwrap_or(30).clamp(1, 100);
+    tauri::async_runtime::spawn_blocking(move || {
+        state.list_scheduled_task_runs(task_id.as_deref(), limit)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1348,8 +1547,27 @@ async fn open_session_file(
         )?;
         // Windows canonical paths carry a `\\?\` prefix that the shell does not always accept.
         let file = file.to_string_lossy();
+        let file = file.strip_prefix(r"\\?\").unwrap_or(&file).to_string();
+        // With VS Code installed, a file opens there at the line the agent named; pictures, videos and
+        // sound open in the system's viewer or player.
+        if !session_files::is_media(std::path::Path::new(&file)) && crate::executables::available("code") {
+            let target = match session_files::position(&path) {
+                Some(position) => format!("{file}:{position}"),
+                None => file.clone(),
+            };
+            if let Ok(mut command) = crate::executables::command("code") {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.creation_flags(0x0800_0000);
+                }
+                if command.arg("--goto").arg(&target).spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
         app.opener()
-            .open_path(file.strip_prefix(r"\\?\").unwrap_or(&file), None::<String>)
+            .open_path(&file, None::<String>)
             .map_err(|error| error.to_string())
     })
     .await
@@ -1749,6 +1967,9 @@ async fn list_session_mcp_servers(
 ) -> Result<Vec<agent_mcp::McpServer>, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if remote_sessions::is_remote(&session_id) {
+            return remote_sessions::list_mcp_servers(&session_id, probe);
+        }
         let session = state.connected_session(&session_id)?;
         agent_mcp::servers_for(&session.agent, session.working_directory.as_deref(), probe)
     })
@@ -1775,8 +1996,12 @@ async fn start_mcp_login(
     agent: String,
     server_name: String,
     cwd: Option<String>,
+    session_id: Option<String>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if let Some(id) = session_id.as_deref().filter(|id| remote_sessions::is_remote(id)) {
+            return remote_sessions::start_mcp_login(id, &server_name);
+        }
         agent_mcp::start_mcp_login(app, agent, server_name, cwd)
     })
     .await
@@ -1794,8 +2019,12 @@ async fn logout_mcp_server(
     agent: String,
     server_name: String,
     cwd: Option<String>,
+    session_id: Option<String>,
 ) -> Result<agent_mcp::McpActionResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if let Some(id) = session_id.as_deref().filter(|id| remote_sessions::is_remote(id)) {
+            return remote_sessions::logout_mcp_server(id, &server_name);
+        }
         agent_mcp::logout_mcp_server(&app, &agent, &server_name, cwd.as_deref())
     })
     .await
@@ -1834,8 +2063,12 @@ async fn toggle_mcp_server(
     server_name: String,
     enabled: bool,
     cwd: Option<String>,
+    session_id: Option<String>,
 ) -> Result<agent_mcp::McpActionResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if let Some(id) = session_id.as_deref().filter(|id| remote_sessions::is_remote(id)) {
+            return remote_sessions::toggle_mcp_server(id, &server_name, enabled);
+        }
         agent_mcp::toggle_mcp_server(&app, &agent, &server_name, enabled, cwd.as_deref())
     })
     .await
@@ -2142,13 +2375,22 @@ fn list_session_notes(
 }
 
 #[tauri::command]
-fn list_notes(
+async fn list_notes(
     state: State<'_, AppState>,
     project: Option<String>,
     query: Option<String>,
     kind: Option<String>,
+    session_id: Option<String>,
 ) -> Result<Vec<SessionNote>, String> {
-    state.list_notes(project.as_deref(), query.as_deref(), kind.as_deref())
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(id) = session_id.as_deref().filter(|id| remote_sessions::is_remote(id)) {
+            return remote_sessions::list_notes(id, query.as_deref());
+        }
+        state.list_notes(project.as_deref(), query.as_deref(), kind.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -2633,6 +2875,7 @@ fn this_node(directory: &std::path::Path) -> Result<serde_json::Value, String> {
         "otpRuntimeSupported": !otp_enabled || node_service::otp_runtime_supported(directory),
         "devices": devices,
         "shareConversations": config.share_conversations,
+        "shareActivityDetails": config.share_activity_details,
         "allowPrompts": config.allow_prompts,
         "allowApprovals": config.allow_approvals,
     }))
@@ -2784,6 +3027,41 @@ fn set_node_share_conversations(enabled: bool) -> Result<bool, String> {
     config.share_conversations = enabled;
     node_service::save_config(&directory, &config)?;
     Ok(config.share_conversations)
+}
+
+#[tauri::command]
+fn set_node_share_activity_details(enabled: bool) -> Result<bool, String> {
+    let directory = node_service::default_state_directory()?;
+    let mut config = node_service::load_or_create_config(&directory)?;
+    config.share_activity_details = enabled;
+    node_service::save_config(&directory, &config)?;
+    Ok(config.share_activity_details)
+}
+
+#[tauri::command]
+fn focus_remote_session(session_id: String) {
+    remote_sessions::focus_session(&session_id);
+}
+
+#[tauri::command]
+async fn get_remote_node_launch_options(node_id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || remote_sessions::launch_options(&node_id))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn launch_remote_node_session(
+    node_id: String,
+    agent: String,
+    project_id: String,
+    initial_prompt: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        remote_sessions::launch_session(&node_id, &agent, &project_id, initial_prompt.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -2986,11 +3264,16 @@ fn rebind_workflow_session(
 #[tauri::command]
 fn display_backend() -> &'static str {
     #[cfg(target_os = "linux")]
-    match std::env::var("LUME_LINUX_BACKEND").ok().as_deref() {
-        Some("xwayland-fallback") => return "xwayland-fallback",
-        Some("native-gnome") => return "native-gnome",
-        Some("gnome-wayland-limited") => return "gnome-wayland-limited",
-        _ => {}
+    {
+        match std::env::var("LUME_LINUX_BACKEND").ok().as_deref() {
+            Some("xwayland-fallback") => return "xwayland-fallback",
+            Some("native-gnome") => return "native-gnome",
+            Some("gnome-wayland-limited") => return "gnome-wayland-limited",
+            _ => {}
+        }
+        if overlay::is_layer_window_label("main") {
+            return "wayland-layer-shell";
+        }
     }
     "native"
 }
@@ -3387,6 +3670,29 @@ fn move_overlay(
             let _ = overlay::move_to(&window_for_move, x, y, monitor_id.as_deref());
         })
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn begin_overlay_layer_drag(
+    app: AppHandle,
+    config: overlay::LayerDragConfig,
+) -> Result<bool, String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Janela do Lume não encontrada".to_string())?;
+    let window_for_drag = window.clone();
+    let (completed, completion) = std::sync::mpsc::sync_channel(1);
+    window
+        .run_on_main_thread(move || {
+            let _ = completed.send(overlay::begin_layer_drag(&window_for_drag, config));
+        })
+        .map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        completion.recv_timeout(std::time::Duration::from_secs(2))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|_| "A janela do Lume não confirmou o início do arraste".to_string())
 }
 
 /// Gives the Orb the keyboard when a text box opens. In the XWayland fallback the window
@@ -3964,7 +4270,7 @@ async fn launch_session(
     .map_err(|error| format!("Could not complete the session launch task: {error}"))?
 }
 
-fn launch_session_impl(
+pub(crate) fn launch_session_impl(
     app: &AppHandle,
     state: &AppState,
     bridge: &codex_bridge::CodexBridge,
@@ -4736,6 +5042,8 @@ pub fn run() {
             }
             let chat_handoff_codex_bridge = workflow_codex_bridge.clone();
             let chat_handoff_browser_control = browser_control.clone();
+            let scheduler_codex_bridge = workflow_codex_bridge.clone();
+            let scheduler_browser_control = browser_control.clone();
             workflow_runtime.start_monitor(
                 state.clone(),
                 app.handle().clone(),
@@ -4751,6 +5059,14 @@ pub fn run() {
                 chat_handoff_browser_control,
             );
             app.manage(chat_handoff_runtime);
+            let scheduler_runtime = scheduler::SchedulerRuntime::default();
+            scheduler_runtime.start_monitor(
+                state.clone(),
+                app.handle().clone(),
+                scheduler_codex_bridge,
+                scheduler_browser_control,
+            );
+            app.manage(scheduler_runtime);
             trace.mark("workflow runtime");
             discovery::start(state.clone(), app.handle().clone())?;
             codex_daemon_observer::start(state.clone(), app.handle().clone())?;
@@ -4873,6 +5189,15 @@ pub fn run() {
             start_cli_install,
             cancel_cli_install,
             search_session_paths,
+            search_workspace_files,
+            open_workspace_file,
+            global_search_messages,
+            list_scheduled_tasks,
+            save_scheduled_task,
+            toggle_scheduled_task,
+            delete_scheduled_task,
+            run_scheduled_task_now,
+            list_scheduled_task_runs,
             get_session_github,
             get_github_account,
             get_workspace_conversation_page,
@@ -4986,6 +5311,10 @@ pub fn run() {
             set_node_allow_prompts,
             get_node_share_conversations,
             set_node_share_conversations,
+            set_node_share_activity_details,
+            focus_remote_session,
+            get_remote_node_launch_options,
+            launch_remote_node_session,
             get_remote_lume_node_health,
             get_remote_lume_node_inventory,
             forget_remote_lume_node,
@@ -5008,6 +5337,7 @@ pub fn run() {
             get_overlay_position,
             set_preferences,
             move_overlay,
+            begin_overlay_layer_drag,
             resize_overlay_surface,
             activate_overlay_window,
             report_overlay_geometry,

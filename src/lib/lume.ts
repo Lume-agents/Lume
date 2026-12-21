@@ -373,8 +373,14 @@ export interface ThisNode {
   otpRuntimeSupported?: boolean;
   devices: Array<{ deviceId: string; name: string; pairedAt: number; lastSeenAt?: number | null; platform?: "windows" | "linux" | "macos" | null }>;
   shareConversations: boolean;
+  shareActivityDetails?: boolean;
   allowPrompts: boolean;
   allowApprovals: boolean;
+}
+
+export interface RemoteLaunchOptions {
+  agents: Array<{ kind: string; label: string }>;
+  projects: Array<{ id: string; name: string }>;
 }
 
 export async function loadThisNode(): Promise<ThisNode> {
@@ -429,6 +435,33 @@ export async function saveNodeShareConversations(enabled: boolean): Promise<bool
   return invoke<boolean>("set_node_share_conversations", { enabled });
 }
 
+export async function setNodeShareActivityDetails(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>("set_node_share_activity_details", { enabled });
+}
+
+export async function focusRemoteSession(sessionId: string): Promise<void> {
+  if (!inDesktop()) return;
+  await invoke("focus_remote_session", { sessionId });
+}
+
+export async function getRemoteNodeLaunchOptions(nodeId: string): Promise<RemoteLaunchOptions> {
+  return invoke<RemoteLaunchOptions>("get_remote_node_launch_options", { nodeId });
+}
+
+export async function launchRemoteNodeSession(
+  nodeId: string,
+  agent: string,
+  projectId: string,
+  initialPrompt?: string,
+): Promise<void> {
+  await invoke("launch_remote_node_session", {
+    nodeId,
+    agent,
+    projectId,
+    initialPrompt: initialPrompt?.trim() ? initialPrompt.trim() : null,
+  });
+}
+
 export async function forgetRelayLumeNode(nodeId: string): Promise<boolean> {
   return invoke<boolean>("forget_relay_lume_node", { nodeId });
 }
@@ -469,6 +502,36 @@ export async function answerQuestion(
 
 export async function openSessionSource(sessionId: string): Promise<void> {
   await invoke("open_session_source", { sessionId });
+}
+
+export interface OverlayLayerDragConfig {
+  originX: number;
+  originY: number;
+  grabX: number;
+  grabY: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  monitorId?: string;
+}
+
+export async function beginOverlayLayerDrag(
+  config: OverlayLayerDragConfig,
+): Promise<boolean> {
+  return invoke<boolean>("begin_overlay_layer_drag", {
+    config: {
+      originX: Math.round(config.originX),
+      originY: Math.round(config.originY),
+      grabX: config.grabX,
+      grabY: config.grabY,
+      minX: Math.round(config.minX),
+      maxX: Math.round(config.maxX),
+      minY: Math.round(config.minY),
+      maxY: Math.round(config.maxY),
+      monitorId: config.monitorId,
+    },
+  });
 }
 
 export async function moveOverlay(
@@ -842,16 +905,16 @@ export async function listAgentMcpServers(agent: string, cwd?: string | null, pr
   return invoke<McpServer[]>("list_agent_mcp_servers", { agent, cwd: cwd ?? null, probe });
 }
 
-export async function startMcpLogin(agent: string, serverName: string, cwd?: string | null): Promise<string> {
-  return invoke<string>("start_mcp_login", { agent, serverName, cwd: cwd ?? null });
+export async function startMcpLogin(agent: string, serverName: string, cwd?: string | null, sessionId?: string | null): Promise<string> {
+  return invoke<string>("start_mcp_login", { agent, serverName, cwd: cwd ?? null, sessionId: sessionId ?? null });
 }
 
 export async function cancelMcpLogin(loginId: string): Promise<boolean> {
   return invoke<boolean>("cancel_mcp_login", { loginId });
 }
 
-export async function logoutMcpServer(agent: string, serverName: string, cwd?: string | null): Promise<McpActionResult> {
-  return invoke<McpActionResult>("logout_mcp_server", { agent, serverName, cwd: cwd ?? null });
+export async function logoutMcpServer(agent: string, serverName: string, cwd?: string | null, sessionId?: string | null): Promise<McpActionResult> {
+  return invoke<McpActionResult>("logout_mcp_server", { agent, serverName, cwd: cwd ?? null, sessionId: sessionId ?? null });
 }
 
 export async function addMcpServer(request: McpAddRequest): Promise<McpActionResult> {
@@ -877,12 +940,14 @@ export async function toggleMcpServer(
   serverName: string,
   enabled: boolean,
   cwd?: string | null,
+  sessionId?: string | null,
 ): Promise<McpActionResult> {
   return invoke<McpActionResult>("toggle_mcp_server", {
     agent,
     serverName,
     enabled,
     cwd: cwd ?? null,
+    sessionId: sessionId ?? null,
   });
 }
 
@@ -1226,9 +1291,14 @@ export async function loadSessionNotes(sessionId: string): Promise<SessionNote[]
 }
 
 /** Every note, newest and pinned first, narrowed to a project, a kind and a text search. */
-export async function listNotes(filters: { project?: string; query?: string; kind?: SessionNote["kind"] } = {}): Promise<SessionNote[]> {
+export async function listNotes(filters: { project?: string; query?: string; kind?: SessionNote["kind"]; sessionId?: string } = {}): Promise<SessionNote[]> {
   if (!inDesktop()) return [];
-  return invoke<SessionNote[]>("list_notes", { project: filters.project || null, query: filters.query || null, kind: filters.kind || null });
+  return invoke<SessionNote[]>("list_notes", {
+    project: filters.project || null,
+    query: filters.query || null,
+    kind: filters.kind || null,
+    sessionId: filters.sessionId || null,
+  });
 }
 
 /** The start of the error a save gets when the note's file changed outside Lume since it was read. */
@@ -1371,6 +1441,7 @@ export async function rebindWorkflowSession(
 
 export type DisplayBackend =
   | "native"
+  | "wayland-layer-shell"
   | "native-gnome"
   | "xwayland-fallback"
   | "gnome-wayland-limited";
@@ -1571,4 +1642,72 @@ export async function startCliInstall(kind: string, method: string): Promise<str
 
 export async function cancelCliInstall(id: string): Promise<boolean> {
   return invoke<boolean>("cancel_cli_install", { id });
+}
+
+export async function globalSearchMessages(
+  query: string,
+  limit = 24,
+): Promise<import("$lib/domain").GlobalMessageHit[]> {
+  if (!inDesktop() || !query.trim()) return [];
+  return invoke<import("$lib/domain").GlobalMessageHit[]>("global_search_messages", { query, limit });
+}
+
+export async function searchWorkspaceFiles(
+  directories: string[],
+  query: string,
+  limit = 24,
+): Promise<import("$lib/domain").WorkspaceFileHit[]> {
+  if (!inDesktop() || !directories.length) return [];
+  return invoke<import("$lib/domain").WorkspaceFileHit[]>("search_workspace_files", {
+    directories,
+    query,
+    limit,
+  });
+}
+
+export async function openWorkspaceFile(
+  directory: string,
+  relativePath: string,
+): Promise<void> {
+  if (!inDesktop()) return;
+  return invoke<void>("open_workspace_file", { directory, relativePath });
+}
+
+export async function listScheduledTasks(): Promise<import("$lib/domain").ScheduledTask[]> {
+  if (!inDesktop()) return [];
+  return invoke<import("$lib/domain").ScheduledTask[]>("list_scheduled_tasks");
+}
+
+export async function saveScheduledTask(
+  task: import("$lib/domain").ScheduledTask,
+): Promise<import("$lib/domain").ScheduledTask> {
+  return invoke<import("$lib/domain").ScheduledTask>("save_scheduled_task", { task });
+}
+
+export async function toggleScheduledTask(
+  taskId: string,
+  enabled: boolean,
+): Promise<import("$lib/domain").ScheduledTask> {
+  return invoke<import("$lib/domain").ScheduledTask>("toggle_scheduled_task", { taskId, enabled });
+}
+
+export async function deleteScheduledTask(taskId: string): Promise<void> {
+  return invoke<void>("delete_scheduled_task", { taskId });
+}
+
+export async function runScheduledTaskNow(
+  taskId: string,
+): Promise<import("$lib/domain").ScheduledTaskRun> {
+  return invoke<import("$lib/domain").ScheduledTaskRun>("run_scheduled_task_now", { taskId });
+}
+
+export async function listScheduledTaskRuns(
+  taskId?: string,
+  limit = 30,
+): Promise<import("$lib/domain").ScheduledTaskRun[]> {
+  if (!inDesktop()) return [];
+  return invoke<import("$lib/domain").ScheduledTaskRun[]>("list_scheduled_task_runs", {
+    taskId: taskId || null,
+    limit,
+  });
 }

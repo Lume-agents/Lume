@@ -79,6 +79,9 @@
   let liveMcpByAgent = $state<Record<string, McpServer[]>>({});
   let liveMcpProbing = $state<Record<string, boolean>>({});
   let mcpConfirmRemove = $state("");
+  /** The MCP server whose whole tool list is shown; others show the first few. */
+  let toolsExpanded = $state("");
+  const toolPreview = 8;
   let copiedMcpUrl = $state(false);
 
   const pt = $derived(language === "pt-BR");
@@ -564,7 +567,7 @@
                 </span>
                 <span class="card-text">{item.description || (item.kind === "plugin" ? item.source : "") || tr("No description", "Sem descrição")}</span>
                 <span class="card-meta">
-                  <span class="chip">{scopeLabel(item.scope)}</span>
+                  {#if item.scope !== "user"}<span class="chip scope-{item.scope}">{scopeLabel(item.scope)}</span>{/if}
                   {#if item.version}<span>v{item.version}</span>{/if}
                   {#if item.kind === "plugin" && item.source}<span title={item.source}>{item.source}</span>{/if}
                   {#if item.kind === "mcp" && item.source}<span>{item.source}</span>{/if}
@@ -591,7 +594,12 @@
       </div>
       {/key}
     {:else if !agent.managesPlugins}
-      <div class="state" in:fade={{ duration: 160 }}>{agent.cli ? tr(`Lume does not yet manage a catalog for ${agent.label}. Its detected extensions are under Installed.`, `O Lume ainda não gerencia um catálogo para ${agent.label}. As extensões detectadas estão em Instalados.`) : tr(`Install the ${agent.label} CLI to browse its plugins.`, `Instale a CLI do ${agent.label} para ver os plugins dele.`)}</div>
+      <div class="state empty-state" in:fade={{ duration: 160 }}>
+        <span class="empty-mark"><BrandIcon name={agent.agent as never} size={24} /></span>
+        <strong>{agent.cli ? tr(`No catalog for ${agent.label} yet`, `Ainda sem catálogo para ${agent.label}`) : tr(`${agent.label} CLI not found`, `CLI do ${agent.label} não encontrada`)}</strong>
+        <span>{agent.cli ? tr("Lume reads what it has installed, but cannot browse its marketplace yet.", "O Lume lê o que ele tem instalado, mas ainda não navega no marketplace dele.") : tr(`Install the ${agent.label} CLI to browse its plugins.`, `Instale a CLI do ${agent.label} para ver os plugins dele.`)}</span>
+        {#if agent.cli}<button class="show-more" type="button" onclick={() => chooseTab("installed")}>{tr(`See installed (${agent.items.length})`, `Ver instalados (${agent.items.length})`)}</button>{/if}
+      </div>
     {:else if catalogLoading && !catalog}
       <div class="ext-skel-view" aria-busy="true" aria-label={tr(`Asking ${agent.label} for its marketplaces…`, `Pedindo ao ${agent.label} os marketplaces…`)} in:fade={{ duration: 150 }}>
         <div class="catalog-toolbar">
@@ -637,7 +645,7 @@
       <div class="card-grid">
         {#each catalogMatches.slice(0, catalogLimit) as plugin (plugin.id)}
           {@const installed = plugin.installed || installedPluginIds.has(plugin.id) || (agent.agent === "antigravity" && installedPluginIds.has(plugin.id.split("@")[0]))}
-          <article class="ext-card catalog-card">
+          <article class="ext-card catalog-card" title={plugin.updatedAt && dateLabel(plugin.updatedAt) ? tr(`Updated ${dateLabel(plugin.updatedAt)}`, `Atualizado em ${dateLabel(plugin.updatedAt)}`) : undefined}>
             <span class="card-head">
               <span class="card-icon"><PluginImage url={plugin.iconUrl} darkUrl={plugin.iconDarkUrl}>{@render kindIcon("plugin")}</PluginImage></span>
               <strong title={plugin.id}>{plugin.name}</strong>
@@ -663,7 +671,7 @@
                   {installsLabel(plugin.githubStars)} {tr("GitHub stars", "estrelas no GitHub")}
                 </button>
               {/if}
-              {#if plugin.updatedAt && dateLabel(plugin.updatedAt)}<time datetime={new Date(plugin.updatedAt).toISOString()}>{dateLabel(plugin.updatedAt)}</time>{/if}
+              {#if catalogSort === "recent" && plugin.updatedAt && dateLabel(plugin.updatedAt)}<time datetime={new Date(plugin.updatedAt).toISOString()}>{dateLabel(plugin.updatedAt)}</time>{/if}
               {#if installed}
                 <span class="installed-mark"><LumeIcon name="check" size={12} />{tr("Installed", "Instalado")}</span>
               {:else}
@@ -770,10 +778,15 @@
           <div class="detail-mcp-tools">
             <h4>{tr("Tools", "Ferramentas")} <small>{liveMcp.tools.length}</small></h4>
             <ul>
-              {#each liveMcp.tools as tool (tool.name)}
+              {#each toolsExpanded === item.id ? liveMcp.tools : liveMcp.tools.slice(0, toolPreview) as tool (tool.name)}
                 <li><code>{tool.name}</code>{#if tool.description}<span>{tool.description}</span>{/if}</li>
               {/each}
             </ul>
+            {#if liveMcp.tools.length > toolPreview}
+              <button class="tools-more" type="button" onclick={() => (toolsExpanded = toolsExpanded === item.id ? "" : item.id)}>
+                {toolsExpanded === item.id ? tr("Show fewer", "Mostrar menos") : tr(`Show all ${liveMcp.tools.length}`, `Mostrar as ${liveMcp.tools.length}`)}
+              </button>
+            {/if}
           </div>
         {/if}
       {/if}
@@ -884,7 +897,10 @@
   .skel-card-body { display: grid; gap: 6px; align-content: center; }
   .preview-skel { display: grid; gap: 9px; padding: 2px 0; }
   .preview-skel-code { width: 100%; height: 58px; border-radius: 8px; margin: 4px 0; }
-  .kind-filter { margin-bottom: 14px; display: flex; flex-wrap: wrap; gap: 5px; }
+  /* One row of filters that scrolls sideways instead of wrapping when the detail panel narrows it. */
+  .kind-filter { margin-bottom: 14px; display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none; }
+  .kind-filter::-webkit-scrollbar { display: none; }
+  .kind-filter button { flex: 0 0 auto; }
   .kind-filter button { height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: transparent; font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: var(--lume-tactile); }
   .kind-filter button:hover { color: var(--workspace-strong); background: var(--workspace-subtle); }
   .kind-filter button.on { border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); color: var(--workspace-accent); background: var(--workspace-accent-soft); }
@@ -934,7 +950,13 @@
   .catalog-toolbar { min-width: 0; margin-bottom: 11px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
   .catalog-toolbar .catalog-summary { margin: 0; line-height: 1.4; }
   .official-badge { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; padding: 3px 5px; border-radius: 5px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font: 650 10px/1 var(--lume-font-ui, Inter, sans-serif); white-space: nowrap; }
-  .catalog-card .card-meta { min-height: 24px; flex-wrap: wrap; overflow: visible; row-gap: 6px; }
+  /* The install button keeps its place on the metadata line; the details give way. */
+  .catalog-card .card-meta { min-height: 24px; flex-wrap: nowrap; overflow: hidden; }
+  .catalog-card .card-meta > :not(.install):not(.installed-mark) { min-width: 0; flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; }
+  .catalog-card .card-meta > .chip { flex-shrink: 0; }
+  .catalog-card .card-meta > .installs { flex-shrink: 0; }
+  .catalog-card .install { background: transparent; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--workspace-accent) 35%, transparent); }
+  .catalog-card:hover .install:not(:disabled), .catalog-card .install:focus-visible { background: var(--workspace-accent-soft); }
   .catalog-card .card-meta > span, .catalog-card time { white-space: nowrap; }
   .show-more { margin: 14px auto 0; height: 30px; padding: 0 14px; display: block; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-muted); background: var(--workspace-raised); font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: var(--lume-tactile); }
   .show-more:hover { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 36%, var(--workspace-line)); }
@@ -985,6 +1007,12 @@
   .detail-mcp-tools ul { margin: 0; padding: 0; display: grid; gap: 6px; list-style: none; }
   .detail-mcp-tools li { display: grid; gap: 2px; }
   .detail-mcp-tools code { color: var(--workspace-accent); font: 700 10.5px/1.3 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); overflow-wrap: anywhere; }
+  .tools-more { justify-self: start; padding: 4px 0; border: 0; color: var(--workspace-accent); background: transparent; font: 700 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
+  .tools-more:hover { text-decoration: underline; }
+  .empty-state { max-width: 380px; margin: 40px auto 0; flex-direction: column; gap: 8px; color: var(--workspace-muted); font-weight: 500; }
+  .empty-state strong { color: var(--workspace-strong); font: 700 14px/1.3 var(--lume-font-ui, Inter, sans-serif); }
+  .empty-state .empty-mark { width: 48px; height: 48px; margin-bottom: 4px; display: grid; place-items: center; border-radius: 15px; border: 1px solid var(--workspace-line); background: var(--workspace-raised); }
+  .empty-state .show-more { margin-top: 6px; }
   .detail-mcp-tools span { color: var(--workspace-muted); font: 500 10.5px/1.4 var(--lume-font-ui, Inter, sans-serif); }
   .detail-preview { min-height: 80px; padding: 12px 14px; border: 1px solid var(--workspace-line); border-radius: 11px; background: var(--workspace-raised); }
   .detail-preview pre { margin: 0; overflow-x: auto; color: var(--workspace-text); font: 10.5px/1.55 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }

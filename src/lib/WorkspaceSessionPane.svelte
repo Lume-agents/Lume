@@ -93,7 +93,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import { renderWorkspaceMarkdownWithFileBadges } from "$lib/workspaceFileReferences.js";
   import { parentWaitingForSubagents, subagentsForSession } from "$lib/workspaceAgents";
   import { BoundedRenderCache } from "$lib/boundedRenderCache";
-  import { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses, isCompactCommand } from "$lib/sessionConversation";
+  import { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand } from "$lib/sessionConversation";
+  import ChatHandoffCard from "$lib/ChatHandoffCard.svelte";
   import { cleanPromptTransport, stripLumeHandoffTags } from "$lib/chatAttachments";
   import {
     clipboardHasFile,
@@ -111,6 +112,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import { renderSafeMarkdown } from "$lib/markdown.js";
   import {
     compactSession,
+    focusRemoteSession,
     launchAgentSession,
     listSessionMcpServers,
     type McpServer,
@@ -190,6 +192,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     onComposerDragOver,
     onDropSessionMention,
     onOpenSession,
+    onOpenSessionAlongside,
     onSaveHandoffWorkflow,
   } = $props<{
     session: HubSession;
@@ -230,6 +233,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     onComposerDragOver?: (active: boolean) => void;
     onDropSessionMention?: () => void;
     onOpenSession?: (sessionId: string) => void;
+    onOpenSessionAlongside?: (sessionId: string) => void;
     onSaveHandoffWorkflow?: (sourceSessionId: string, targetSessionId: string) => void | Promise<void>;
   }>();
 
@@ -322,8 +326,6 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   let composerDropActive = $state(false);
   let chatHandoffs = $state<ChatHandoffRecord[]>([]);
   let handoffActionBusy = $state<string | null>(null);
-  let editingHandoffId = $state<string | null>(null);
-  let editingHandoffDraft = $state("");
 
   const sessionPool = $derived<HubSession[]>(availableSessions);
 
@@ -707,11 +709,12 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   });
   const feed = $derived(buildConversationFeed(entries, { includeAnalysisInTrace: true, workingDirectory: session.workingDirectory }));
   const filesByFinalResponse = $derived(fileChangesForFinalResponses(feed, session.workingDirectory));
+  const timeline = $derived(interleaveChatHandoffs(feed, outgoingChatHandoffs));
   const hasConversationMessage = $derived(entries.some((entry) =>
     entry.activity.kind === "prompt" || entry.activity.kind === "message"
   ));
-  const hiddenCount = $derived(Math.max(0, feed.length - visibleFeedLimit));
-  const visibleFeed = $derived(hiddenCount ? feed.slice(-visibleFeedLimit) : feed);
+  const hiddenCount = $derived(Math.max(0, timeline.length - visibleFeedLimit));
+  const visibleFeed = $derived(hiddenCount ? timeline.slice(-visibleFeedLimit) : timeline);
   // Only the newest agent message is written out; older ones in a burst just appear.
   const newestMessageEntryId = $derived(
     visibleFeed.findLast((item) => item.kind === "entry" && item.entry.activity.kind === "message")
@@ -807,7 +810,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     const latestFinalAt = entries.reduce((latest, entry) => entry.isFinalResponse ? Math.max(latest, entry.activity.createdAt) : latest, latestResultAt);
     return chatActivities.findLast((activity) => activity.kind === "prompt" && activity.createdAt > latestFinalAt)?.createdAt ?? null;
   });
-  const freshChat = $derived(!hasConversationMessage && feed.length === 0 && !canLoadEarlier && !promptIsRunning && !introDismissed);
+  const freshChat = $derived(!hasConversationMessage && timeline.length === 0 && !canLoadEarlier && !promptIsRunning && !introDismissed);
   const composerInIntroPosition = $derived(freshChat || composerTransition === "out");
   const canQueue = $derived(session.capabilities.promptDeliveries.includes("queue"));
   const canCompose = $derived(Boolean(
@@ -843,7 +846,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   // Antigravity compacts through `/compact` only when Lume drives it over `agy acp`.
   const antigravityCompacts = $derived(session.agent === "antigravity" && session.controlOrigin === "lume" && session.source === "desktop");
   const compactsHeavyChats = $derived(session.agent === "claude_code" || antigravityCompacts);
-  const warnsHeavyChats = $derived(compactsHeavyChats || (session.agent === "codex" && session.source !== "web" && !session.remote));
+  const warnsHeavyChats = $derived(compactsHeavyChats || (session.agent === "codex" && session.source !== "web"));
   const heavyContext = $derived(shouldShowHeavyContextWarning({
     eligible: warnsHeavyChats,
     compacting,
@@ -919,7 +922,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   const canCompact = $derived(Boolean(
     session.controlOrigin === "lume"
     && !nativeCompacting && !compactStarting && queuedPrompts.length === 0
-    && (session.agent === "omp" ? session.status === "completed" && session.capabilities.canPrompt : session.agent === "claude_code" || antigravityCompacts || (session.agent === "codex" && session.source !== "web" && !session.remote))
+    && (session.agent === "omp" ? session.status === "completed" && session.capabilities.canPrompt : session.agent === "claude_code" || antigravityCompacts || (session.agent === "codex" && session.source !== "web"))
     && (session.agent === "omp" || (canSend && !promptIsRunning && !sending && !takingControl)),
   ));
   const canSteer = $derived(Boolean(
@@ -938,7 +941,22 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   ));
   // Claude Code and Codex can change how they ask before acting, from Lume.
   const supportsPermissionPicker = $derived(!session.remote && ["claude_code", "codex", "antigravity", "omp"].includes(session.agent));
-  const supportsAgentControls = $derived(!session.remote && ["codex", "claude_code", "opencode", "grok", "antigravity", "omp"].includes(session.agent));
+  const supportsAgentControls = $derived(
+    (!session.remote || session.capabilities.canPrompt)
+      && ["codex", "claude_code", "opencode", "grok", "antigravity", "omp"].includes(session.agent),
+  );
+
+  // Keep any opened/focused remote session prioritized for on-demand conversation loading and fast live streaming.
+  $effect(() => {
+    if (!session.remote) return;
+    const remoteSessionId = session.id;
+    void focusRemoteSession(remoteSessionId).catch(() => undefined);
+    if (!focused) return;
+    const timer = window.setInterval(() => {
+      void focusRemoteSession(remoteSessionId).catch(() => undefined);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  });
   let sourceEntryId = $state<string | null>(null);
   let actionNotice = $state("");
   let forkingEntryId = $state<string | null>(null);
@@ -1018,8 +1036,6 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     mentionedChats = [];
     selectedFileMentions = [];
     composerDropActive = false;
-    editingHandoffId = null;
-    editingHandoffDraft = "";
     void tick().then(() => {
       if (session.id === currentSessionId) pinToTail();
     });
@@ -1797,14 +1813,22 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           ?? option?.supportedReasoningEfforts[0]?.value
           ?? "";
       } else if (session.agent === "claude_code") {
-        const [settings, fast] = await Promise.all([
-          getClaudeSessionModelSettings(session.id),
-          getSessionFastMode(session.id),
-        ]);
-        claudeModels = settings.models;
-        claudeModel = settings.model;
-        claudeEffort = settings.reasoningEffort ?? "";
-        fastMode = fast;
+        if (session.remote) {
+          const settings = await getSessionModelSettings(session.id);
+          claudeModels = settings.models;
+          claudeModel = settings.model;
+          claudeEffort = settings.reasoningEffort ?? "";
+          fastMode = false;
+        } else {
+          const [settings, fast] = await Promise.all([
+            getClaudeSessionModelSettings(session.id),
+            getSessionFastMode(session.id),
+          ]);
+          claudeModels = settings.models;
+          claudeModel = settings.model;
+          claudeEffort = settings.reasoningEffort ?? "";
+          fastMode = fast;
+        }
       }
       originalControls ??= session.agent === "claude_code"
         ? { model: claudeModel, effort: claudeEffort, fast: fastMode }
@@ -1935,15 +1959,23 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           ?? "";
         if (!promptIsRunning) fastMode = isFastServiceTier(modelSettings.serviceTier);
       } else if (session.agent === "claude_code") {
-        const settings = await setClaudeSessionModelSettings(
-          session.id,
-          claudeModel.trim() || undefined,
-          claudeEffort || undefined,
-        );
-        claudeModels = settings.models;
-        claudeModel = settings.model;
-        claudeEffort = settings.reasoningEffort ?? "";
-        fastMode = await getSessionFastMode(session.id);
+        if (session.remote) {
+          const savedSettings = await setSessionModelSettings(session.id, claudeModel.trim(), claudeEffort);
+          claudeModels = savedSettings.models;
+          claudeModel = savedSettings.model;
+          claudeEffort = savedSettings.reasoningEffort ?? "";
+          fastMode = false;
+        } else {
+          const settings = await setClaudeSessionModelSettings(
+            session.id,
+            claudeModel.trim() || undefined,
+            claudeEffort || undefined,
+          );
+          claudeModels = settings.models;
+          claudeModel = settings.model;
+          claudeEffort = settings.reasoningEffort ?? "";
+          fastMode = await getSessionFastMode(session.id);
+        }
       }
     } catch (error) {
       controlsError = String(error).replace(/^Error:\s*/, "");
@@ -2051,8 +2083,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
 
   $effect(() => {
     const sessionId = session.id;
-    // A session on another computer offers no commands from here.
-    if (session.remote || slashCommandQuery(prompt, triggers.commands) === null) return;
+    if (slashCommandQuery(prompt, triggers.commands) === null) return;
     const retrying = agentCommandsFailedAt > 0 && Date.now() - agentCommandsFailedAt >= 3000;
     if (sessionId === agentCommandsSessionId && !retrying) return;
     agentCommandsSessionId = sessionId;
@@ -2413,9 +2444,9 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   /** Search all notes; the current project's matches appear first. */
   async function refreshNoteMention(query: string, request: number) {
     try {
-      const filters = { query: query.trim() };
+      const filters = { query: query.trim(), ...(session.remote ? { sessionId: session.id } : {}) };
       const [projectNotes, allNotes] = await Promise.all([
-        session.workingDirectory ? listNotes({ ...filters, project: session.workingDirectory }) : Promise.resolve([]),
+        !session.remote && session.workingDirectory ? listNotes({ ...filters, project: session.workingDirectory }) : Promise.resolve([]),
         listNotes(filters),
       ]);
       if (request !== mentionRequest) return;
@@ -2537,10 +2568,6 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     sendError = "";
     try {
       await confirmChatHandoff(handoff.id, edited);
-      if (editingHandoffId === handoff.id) {
-        editingHandoffId = null;
-        editingHandoffDraft = "";
-      }
       actionNotice = tr(`Sent to ${handoff.targetName}`, `Enviado para ${handoff.targetName}`);
     } catch (error) {
       sendError = String(error).replace(/^Error:\s*/, "");
@@ -2554,10 +2581,6 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     handoffActionBusy = handoff.id;
     try {
       await dismissChatHandoff(handoff.id);
-      if (editingHandoffId === handoff.id) {
-        editingHandoffId = null;
-        editingHandoffDraft = "";
-      }
     } catch (error) {
       sendError = String(error).replace(/^Error:\s*/, "");
     } finally {
@@ -3109,17 +3132,17 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     promptIndexError = "";
     stopFollowingTail();
     try {
-      let match = feed.findIndex((item) => item.kind === "entry" && matchesIndexedPrompt(item.entry.activity, target));
+      let match = timeline.findIndex((item) => item.kind === "entry" && matchesIndexedPrompt(item.entry.activity, target));
       if (match < 0) {
         await loadHistoryThroughPrompt(target, requestedSessionId);
         await tick();
-        match = feed.findIndex((item) => item.kind === "entry" && matchesIndexedPrompt(item.entry.activity, target));
+        match = timeline.findIndex((item) => item.kind === "entry" && matchesIndexedPrompt(item.entry.activity, target));
       }
       if (session.id !== requestedSessionId) return;
       if (match >= 0) {
-        visibleFeedLimit = Math.max(visibleFeedLimit, feed.length - match);
+        visibleFeedLimit = Math.max(visibleFeedLimit, timeline.length - match);
         await tick();
-        const matchingItem = feed[match];
+        const matchingItem = timeline[match];
         const activityId = matchingItem.kind === "entry" ? matchingItem.entry.activity.id : target.id;
         const row = [...(conversationContentElement?.querySelectorAll<HTMLElement>("[data-prompt-id]") ?? [])]
           .find((element) => element.dataset.promptId === activityId);
@@ -3399,6 +3422,22 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
             {onOpenReview}
           />
         </div>
+      {:else if feedItem.kind === "handoff"}
+        {@const handoff = feedItem.handoff}
+        <div class="conversation-row agent-row chat-handoff-row">
+          <span class="time-gutter"><time>{time(handoff.createdAt || handoff.updatedAt)}</time></span>
+          <div class="conversation-entry">
+            <ChatHandoffCard
+              {handoff}
+              {language}
+              busy={handoffActionBusy === handoff.id}
+              onConfirm={handleConfirmHandoff}
+              onDismiss={handleDismissHandoff}
+              onOpenSession={onOpenSessionAlongside ?? onOpenSession}
+              onSaveWorkflow={onSaveHandoffWorkflow}
+            />
+          </div>
+        </div>
       {:else}
         {@const entry = feedItem.entry}
         {@const item = entry.activity}
@@ -3419,7 +3458,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
               {/if}
               <section class="message user-message" class:with-tab={entry.sentDuringTurn || item.title === REMOTE_PROMPT_TITLE}>
                 {#if item.detail && isQuestionAnswerId(item.id)}<QuestionAnswerCard text={item.detail} {language} />
-                {:else if item.detail}<CollapsibleUserMessage text={item.detail} {language} {onOpenSession} composerTriggers={triggers} knownChats={knownMessageChats} />{/if}
+                {:else if item.detail}<CollapsibleUserMessage text={item.detail} {language} {onOpenSession} {onOpenSessionAlongside} composerTriggers={triggers} knownChats={knownMessageChats} />{/if}
                 {#if item.attachments?.length}
                   <div class="attachments">
                     {#each item.attachments as attachment}
@@ -3536,80 +3575,6 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           <span>{tr("Messages and activity will appear here in real time.", "Mensagens e atividades aparecerão aqui em tempo real.")}</span>
         </div>
       {/if}
-    {/each}
-    {#each outgoingChatHandoffs as handoff (handoff.id)}
-      <div class="conversation-row agent-row chat-handoff-row">
-        <span class="time-gutter"><time>{time(handoff.updatedAt)}</time></span>
-        <div class="conversation-entry">
-          <section class="chat-handoff-card status-{handoff.status}" aria-label={tr(`Handoff to ${handoff.targetName}`, `Handoff para ${handoff.targetName}`)}>
-            <header>
-              <ThreadAvatar seed={handoff.targetSeed} label={handoff.targetName} size={20} />
-              <strong>
-                {#if handoff.status === "sent"}
-                  {handoff.direct
-                    ? tr(`Sent to ${handoff.targetName}`, `Enviado para ${handoff.targetName}`)
-                    : tr(`Delegated to ${handoff.targetName}`, `Delegado para ${handoff.targetName}`)}
-                {:else if handoff.status === "pending_confirmation"}
-                  {tr(`Confirm handoff to ${handoff.targetName}`, `Confirmar envio para ${handoff.targetName}`)}
-                {:else}
-                  {tr(`Could not send to ${handoff.targetName}`, `Falha ao enviar para ${handoff.targetName}`)}
-                {/if}
-              </strong>
-              <span class="handoff-status-pill">
-                {handoff.status === "sent"
-                  ? tr("Sent", "Enviado")
-                  : handoff.status === "pending_confirmation"
-                    ? tr("Review", "Revisar")
-                    : tr("Failed", "Falhou")}
-              </span>
-            </header>
-            {#if editingHandoffId === handoff.id}
-              <textarea
-                class="handoff-edit-input"
-                bind:value={editingHandoffDraft}
-                rows="3"
-                aria-label={tr("Handoff instruction", "Instrução do handoff")}
-              ></textarea>
-            {:else}
-              <p class="handoff-instruction">{handoff.instruction}</p>
-            {/if}
-            {#if handoff.error}
-              <p class="handoff-error" role="alert">{handoff.error}</p>
-            {/if}
-            <footer>
-              {#if handoff.status === "pending_confirmation" || handoff.status === "failed"}
-                <button
-                  class="primary"
-                  type="button"
-                  disabled={handoffActionBusy === handoff.id}
-                  onclick={() => void handleConfirmHandoff(handoff, editingHandoffId === handoff.id ? editingHandoffDraft : undefined)}
-                >
-                  <LumeIcon name="send" size={12} />
-                  {handoff.status === "failed" ? tr("Retry", "Tentar de novo") : tr("Send now", "Enviar agora")}
-                </button>
-                {#if editingHandoffId === handoff.id}
-                  <button type="button" onclick={() => { editingHandoffId = null; editingHandoffDraft = ""; }}>{tr("Cancel", "Cancelar")}</button>
-                {:else}
-                  <button type="button" onclick={() => { editingHandoffId = handoff.id; editingHandoffDraft = handoff.instruction; }}>{tr("Edit", "Editar")}</button>
-                {/if}
-                <button type="button" disabled={handoffActionBusy === handoff.id} onclick={() => void handleDismissHandoff(handoff)}>{tr("Dismiss", "Descartar")}</button>
-              {/if}
-              {#if onOpenSession}
-                <button type="button" onclick={() => onOpenSession(handoff.targetSessionId)}>
-                  <LumeIcon name="external" size={12} />
-                  {tr(`Open ${handoff.targetName}`, `Abrir ${handoff.targetName}`)}
-                </button>
-              {/if}
-              {#if onSaveHandoffWorkflow}
-                <button type="button" onclick={() => void onSaveHandoffWorkflow(handoff.sourceSessionId, handoff.targetSessionId)}>
-                  <LumeIcon name="branch" size={12} />
-                  {tr("Save as workflow", "Salvar como workflow")}
-                </button>
-              {/if}
-            </footer>
-          </section>
-        </div>
-      </div>
     {/each}
     {#each outgoingPrompts as outgoing (outgoing.id)}
       {#if !outgoingMatches.has(outgoing.id) || !outgoing.flightComplete}
@@ -4019,6 +3984,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
             servers={mcpServers}
             agent={session.agent}
             cwd={session.workingDirectory}
+            sessionId={session.id}
             loading={mcpLoading}
             {language}
             onRefresh={() => void loadMcpPanel()}
@@ -4862,23 +4828,6 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .composer.drop-active .composer-field { border-color: var(--workspace-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 20%, transparent), 0 10px 26px rgba(17, 35, 27, .12); }
   .composer-drop-hint { max-width: 760px; margin: 0 auto 7px; padding: 6px 10px; display: flex; align-items: center; justify-content: center; gap: 6px; border: 1px dashed color-mix(in srgb, var(--workspace-accent) 62%, var(--workspace-line)); border-radius: 10px; color: var(--workspace-accent); background: color-mix(in srgb, var(--workspace-accent) 10%, var(--workspace-raised)); font-size: 10px; font-weight: 720; }
   .composer-feature-tip-dock { max-width: 760px; margin: 0 auto 8px; }
-  .chat-handoff-card { width: min(100%, 540px); padding: 10px 12px; display: grid; gap: 8px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 30%, var(--workspace-line)); border-radius: 12px; background: color-mix(in srgb, var(--workspace-accent) 6%, var(--workspace-raised)); }
-  .chat-handoff-card.status-pending_confirmation { border-color: color-mix(in srgb, #d0a142 52%, var(--workspace-line)); background: color-mix(in srgb, #d0a142 9%, var(--workspace-raised)); }
-  .chat-handoff-card.status-failed { border-color: color-mix(in srgb, #d85c64 52%, var(--workspace-line)); background: color-mix(in srgb, #d85c64 8%, var(--workspace-raised)); }
-  .chat-handoff-card > header { min-width: 0; display: flex; align-items: center; gap: 8px; }
-  .chat-handoff-card > header strong { min-width: 0; flex: 1; overflow: hidden; color: var(--workspace-strong); font-size: var(--workspace-chat-small-size); font-weight: 740; text-overflow: ellipsis; white-space: nowrap; }
-  .handoff-status-pill { padding: 2px 7px; border-radius: 999px; color: var(--workspace-accent); background: color-mix(in srgb, var(--workspace-accent) 14%, transparent); font-size: var(--workspace-chat-tiny-size); font-weight: 750; text-transform: uppercase; letter-spacing: .04em; }
-  .chat-handoff-card.status-pending_confirmation .handoff-status-pill { color: #b9852a; background: color-mix(in srgb, #d0a142 18%, transparent); }
-  .chat-handoff-card.status-failed .handoff-status-pill { color: #d85c64; background: color-mix(in srgb, #d85c64 16%, transparent); }
-  .handoff-instruction { margin: 0; color: var(--workspace-text); font-size: var(--workspace-chat-small-size); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .handoff-edit-input { width: 100%; min-width: 0; padding: 7px 9px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-strong); background: var(--workspace-pane); font: inherit; font-size: var(--workspace-chat-small-size); line-height: 1.45; resize: vertical; }
-  .handoff-error { margin: 0; color: #d85c64; font-size: var(--workspace-chat-tiny-size); line-height: 1.4; }
-  .chat-handoff-card > footer { display: flex; flex-wrap: wrap; gap: 6px; }
-  .chat-handoff-card > footer button { min-height: 26px; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-text); background: var(--workspace-raised); font-size: var(--workspace-chat-tiny-size); font-weight: 700; cursor: pointer; }
-  .chat-handoff-card > footer button:hover:not(:disabled) { border-color: var(--workspace-accent); color: var(--workspace-accent); }
-  .chat-handoff-card > footer button.primary { border-color: transparent; color: #f5fbf7; background: var(--workspace-accent); }
-  .chat-handoff-card > footer button.primary:hover:not(:disabled) { color: #f5fbf7; filter: brightness(1.06); }
-  .chat-handoff-card > footer button:disabled { opacity: .5; cursor: wait; }
   .history-indicator { position: absolute; right: 10px; bottom: calc(100% + 5px); padding: 2px 7px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-muted); background: var(--workspace-raised); font-size: var(--workspace-chat-tiny-size); font-weight: 720; font-variant-numeric: tabular-nums; pointer-events: none; }
   .slash-command-menu button > span small { overflow: hidden; color: var(--workspace-muted); font-size: var(--workspace-chat-tiny-size); font-weight: 650; text-overflow: ellipsis; text-transform: uppercase; }
   .plane-launch { width: 16px; height: 16px; display: grid; place-items: center; pointer-events: none; animation: plane-takeoff 450ms cubic-bezier(.22, .72, .26, 1) both; }

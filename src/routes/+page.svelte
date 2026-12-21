@@ -140,6 +140,7 @@
     openTerminalWindow,
     openWorkspaceWindow,
     loadVscodeStatus,
+    beginOverlayLayerDrag,
     moveOverlay,
     resizeOverlaySurface,
     activateOverlayWindow,
@@ -404,7 +405,13 @@
   let dismissedAgentAlertIds = $state<string[]>([]);
   let rateLimitRefreshRequested = false;
   let antigravityRateLimitRefreshRequested = false;
-  let suppressCompactToggle = false;
+  let suppressCompactToggleUntil = 0;
+  let layerDragSession: {
+    compact: boolean;
+    originX: number;
+    originY: number;
+    originDock: OrbDock;
+  } | null = null;
   let dragState: {
     pointerId: number;
     startX: number;
@@ -852,6 +859,8 @@
     let stopMobileRelayListening: (() => void) | undefined;
     let stopWorkspaceFailureListening: (() => void) | undefined;
     let stopShortcutStatusListening: (() => void) | undefined;
+    let stopLayerDragMoveListening: (() => void) | undefined;
+    let stopLayerDragEndListening: (() => void) | undefined;
     let stopUpdates: (() => void) | undefined;
     void startAppUpdatesOwner().then((stop) => {
       if (disposed) stop();
@@ -869,6 +878,21 @@
       }).then((stop) => {
         if (disposed) stop();
         else stopWorkspaceFailureListening = stop;
+      }).catch(() => undefined);
+      void listen<{ x: number; y: number }>("lume://overlay-drag-move", ({ payload }) => {
+        if (!disposed) handleLayerDragMove(payload);
+      }).then((stop) => {
+        if (disposed) stop();
+        else stopLayerDragMoveListening = stop;
+      }).catch(() => undefined);
+      void listen<{ x: number; y: number; moved: boolean; cancelled: boolean }>(
+        "lume://overlay-drag-end",
+        ({ payload }) => {
+          if (!disposed) void handleLayerDragEnd(payload);
+        },
+      ).then((stop) => {
+        if (disposed) stop();
+        else stopLayerDragEndListening = stop;
       }).catch(() => undefined);
     }
     let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -1029,6 +1053,8 @@
       stopMobileRelayListening?.();
       stopWorkspaceFailureListening?.();
       stopShortcutStatusListening?.();
+      stopLayerDragMoveListening?.();
+      stopLayerDragEndListening?.();
       colorScheme.removeEventListener("change", syncSystemTheme);
       window.removeEventListener("focus", refreshAfterResume);
       window.removeEventListener("pageshow", refreshAfterResume);
@@ -1186,8 +1212,8 @@
   }
 
   async function toggleExpanded() {
-    if (suppressCompactToggle) {
-      suppressCompactToggle = false;
+    if (performance.now() < suppressCompactToggleUntil) {
+      suppressCompactToggleUntil = 0;
       return;
     }
     if (!overlayReady) {
@@ -1442,6 +1468,50 @@
         });
       return;
     }
+    if (displayBackend === "wayland-layer-shell") {
+      interruptOrbSettlement();
+      const targetSize = compact ? compactSize : currentExpandedSize();
+      const maxX = Math.max(
+        overlayWorkArea.x,
+        overlayWorkArea.x + overlayWorkArea.width - Math.round(targetSize.width * monitorBounds.scale),
+      );
+      const maxY = Math.max(
+        overlayWorkArea.y,
+        overlayWorkArea.y + overlayWorkArea.height - Math.round(targetSize.height * monitorBounds.scale),
+      );
+      const session = {
+        compact,
+        originX: overlayPosition.x,
+        originY: overlayPosition.y,
+        originDock: { ...orbDock },
+      };
+      layerDragSession = session;
+      dragging = false;
+      void beginOverlayLayerDrag({
+        originX: overlayPosition.x,
+        originY: overlayPosition.y,
+        grabX: event.clientX,
+        grabY: event.clientY,
+        minX: overlayWorkArea.x,
+        maxX,
+        minY: overlayWorkArea.y,
+        maxY,
+        monitorId: preferences.monitorId,
+      })
+        .then((started) => {
+          if (!started && layerDragSession === session) {
+            layerDragSession = null;
+            dragging = false;
+          }
+        })
+        .catch(() => {
+          if (layerDragSession === session) {
+            layerDragSession = null;
+            dragging = false;
+          }
+        });
+      return;
+    }
     interruptOrbSettlement();
     const target = event.currentTarget as HTMLElement;
     target.setPointerCapture(event.pointerId);
@@ -1567,21 +1637,37 @@
     await waitForOverlayMoves();
   }
 
-  async function endOverlayDrag(event: PointerEvent, compact = false) {
-    if (!dragState || dragState.pointerId !== event.pointerId) return;
-    const completedDrag = dragState;
-    dragState = null;
-    const target = completedDrag.target;
-    if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId);
-    if (!dragging) return;
+  function handleLayerDragMove(payload: { x: number; y: number }) {
+    if (!layerDragSession) return;
+    if (!dragging) orbDock = freeOrbDock();
+    dragging = true;
+    overlayPosition = clampOverlayPosition(payload.x, payload.y);
+  }
+
+  async function handleLayerDragEnd(payload: { x: number; y: number; moved: boolean; cancelled: boolean }) {
+    const completed = layerDragSession;
+    layerDragSession = null;
+    if (!completed) {
+      dragging = false;
+      return;
+    }
+    if (!payload.moved) {
+      dragging = false;
+      return;
+    }
     dragging = false;
-    if (event.type === "pointercancel" || event.type === "lostpointercapture") {
-      overlayPosition = { x: completedDrag.originX, y: completedDrag.originY };
-      orbDock = completedDrag.originDock;
+    if (payload.cancelled) {
+      overlayPosition = { x: completed.originX, y: completed.originY };
+      orbDock = completed.originDock;
       queueOverlayMove(overlayPosition.x, overlayPosition.y);
       return;
     }
-    if (compact) suppressCompactToggle = true;
+    overlayPosition = clampOverlayPosition(payload.x, payload.y);
+    await finishOverlayDragDrop(completed.compact);
+  }
+
+  async function finishOverlayDragDrop(compact: boolean) {
+    if (compact) suppressCompactToggleUntil = performance.now() + 250;
     const drop = snapOrbPosition(overlayPosition, compactSize, overlayWorkArea, monitorBounds.scale);
     const persistedPosition = expanded
       ? compactPositionFromExpanded(overlayPosition)
@@ -1602,6 +1688,23 @@
     } else {
       await Promise.all([settleOrbPosition(drop.position), savePreferences(preferences)]);
     }
+  }
+
+  async function endOverlayDrag(event: PointerEvent, compact = false) {
+    if (!dragState || dragState.pointerId !== event.pointerId) return;
+    const completedDrag = dragState;
+    dragState = null;
+    const target = completedDrag.target;
+    if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId);
+    if (!dragging) return;
+    dragging = false;
+    if (event.type === "pointercancel" || event.type === "lostpointercapture") {
+      overlayPosition = { x: completedDrag.originX, y: completedDrag.originY };
+      orbDock = completedDrag.originDock;
+      queueOverlayMove(overlayPosition.x, overlayPosition.y);
+      return;
+    }
+    await finishOverlayDragDrop(compact);
   }
 
   function openSession(session: AgentSession) {

@@ -14,7 +14,7 @@ registerHooks({
   },
 });
 
-const { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses, isCompactCommand } =
+const { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand } =
   await import("../src/lib/sessionConversation.ts");
 
 const activity = (id, kind, createdAt, detail = id, overrides = {}) => ({
@@ -616,4 +616,65 @@ test("legacy restored chat without persisted results infers final responses, dur
   const feed = buildConversationFeed(entries, { workingDirectory: "/work" });
   const files = fileChangesForFinalResponses(feed, "/work").get(byId.get("m1").id);
   assert.deepEqual(files, [{ path: "notes.md", added: 0, removed: 0 }]);
+});
+
+test("interleaveChatHandoffs keeps delegated cards anchored in place even after later prompts and status updates", () => {
+  const activities = [
+    activity("p1", "prompt", 1_000, "Delegue para @ipg"),
+    activity("m1", "message", 5_000, "Deleguei para o ipg."),
+    activity("p2", "prompt", 10_000, "Agora faça outra coisa"),
+    activity("m2", "message", 14_000, "Feito."),
+  ];
+  const session = {
+    id: "claude:1",
+    status: "waiting_for_input",
+    workingDirectory: "/work",
+    updatedAt: 14_000,
+    results: [
+      { id: "res-1", response: "Deleguei para o ipg.", createdAt: 5_000, files: [] },
+      { id: "res-2", response: "Feito.", createdAt: 14_000, files: [] },
+    ],
+  };
+  const entries = entriesFor(activities, session);
+  const feed = buildConversationFeed(entries, { workingDirectory: "/work" });
+
+  const delegated = {
+    id: "handoff:5100:ipg",
+    sourceSessionId: "claude:1",
+    sourceName: "Claude",
+    sourceSeed: "claude:1",
+    targetSessionId: "codex:ipg",
+    targetName: "ipg",
+    targetSeed: "codex:ipg",
+    instruction: "Execute IPG-1538",
+    status: "sent",
+    direct: false,
+    chainDepth: 1,
+    sourceResultId: "res-1",
+    createdAt: 5_100,
+    // Even if updatedAt is much newer than later prompts (e.g. confirmed/retried later), card must stay anchored.
+    updatedAt: 99_000,
+  };
+  const direct = {
+    id: "handoff:11000:web",
+    sourceSessionId: "claude:1",
+    sourceName: "Claude",
+    sourceSeed: "claude:1",
+    targetSessionId: "codex:web",
+    targetName: "web",
+    targetSeed: "codex:web",
+    instruction: "Confira a tela",
+    status: "sent",
+    direct: true,
+    chainDepth: 1,
+    sourceResultId: null,
+    createdAt: 11_000,
+    updatedAt: 11_000,
+  };
+
+  const timeline = interleaveChatHandoffs(feed, [direct, delegated]);
+  assert.deepEqual(
+    timeline.map((item) => (item.kind === "handoff" ? `handoff:${item.handoff.targetName}` : item.entry.activity.id)),
+    ["p1", "m1", "handoff:ipg", "p2", "handoff:web", "m2"],
+  );
 });

@@ -350,6 +350,173 @@ fn take_claude_interrupt(session_id: &str) -> Option<ClaudeInterrupt> {
         .and_then(|mut interrupts| interrupts.remove(session_id))
 }
 
+/// Sessions with a `claude --print` prompt running, and how many.
+fn claude_print_runs() -> &'static Mutex<HashMap<String, usize>> {
+    static RUNS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    RUNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Held for as long as a `claude --print` prompt of a session runs.
+struct ClaudePrintRun(String);
+
+impl ClaudePrintRun {
+    fn begin(session_id: &str) -> Self {
+        if let Ok(mut runs) = claude_print_runs().lock() {
+            *runs.entry(session_id.to_string()).or_default() += 1;
+        }
+        Self(session_id.to_string())
+    }
+}
+
+impl Drop for ClaudePrintRun {
+    fn drop(&mut self) {
+        if let Ok(mut runs) = claude_print_runs().lock() {
+            if let Some(count) = runs.get_mut(&self.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    runs.remove(&self.0);
+                }
+            }
+        }
+    }
+}
+
+/// Whether a Claude process Lume started is working on a turn of this conversation. False means
+/// a chat that reads as running has nothing behind it: its turn ended without Lume hearing it.
+pub fn claude_turn_alive(session_id: &str) -> bool {
+    claude_print_runs()
+        .lock()
+        .is_ok_and(|runs| runs.contains_key(session_id))
+        || crate::claude_session::get(session_id).is_some_and(|live| live.is_running())
+}
+
+/// After a cancel, the queue waits for you instead of running on by itself.
+pub fn pause_claude_queue(session_id: &str) {
+    set_claude_queue_paused(session_id, true);
+}
+
+/// What is behind a Lume Claude chat that reads as running.
+#[derive(Debug, PartialEq)]
+enum ClaudeTurnStall {
+    /// No process at all: it died or was closed without its turn being reported.
+    NoProcess,
+    /// The process is there but idle: the turn ended and something marked the chat running again
+    /// (a hook of a background task, an event that arrived late).
+    IdleProcess,
+}
+
+/// A chat with nothing behind it waits this long, since its last update, before its turn is ended.
+const STALLED_TURN_GRACE_MS: i64 = 30_000;
+/// A chat whose process is idle waits much longer: Claude may be working on its own (a background
+/// task it woke up for) in a long, quiet tool call.
+const IDLE_TURN_GRACE_MS: i64 = 10 * 60_000;
+
+fn stalled_claude_turn(
+    status: &crate::domain::SessionStatus,
+    quiet_for_ms: i64,
+    process: Option<bool>,
+    print_run: bool,
+    interrupt_pending: bool,
+) -> Option<ClaudeTurnStall> {
+    use crate::domain::SessionStatus;
+    if print_run || interrupt_pending {
+        return None;
+    }
+    match (status, process) {
+        (SessionStatus::Running | SessionStatus::PermissionRequired, None)
+            if quiet_for_ms >= STALLED_TURN_GRACE_MS =>
+        {
+            Some(ClaudeTurnStall::NoProcess)
+        }
+        (SessionStatus::Running, Some(false)) if quiet_for_ms >= IDLE_TURN_GRACE_MS => {
+            Some(ClaudeTurnStall::IdleProcess)
+        }
+        _ => None,
+    }
+}
+
+/// Ends the turns of Lume Claude chats that read as running with nothing working on them, so the
+/// chat shows what happened and takes the next message instead of running forever.
+pub fn reconcile_stalled_claude_turns(state: &AppState, app: &AppHandle) {
+    static LAST_RUN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    {
+        let Ok(mut last_run) = LAST_RUN.get_or_init(|| Mutex::new(None)).lock() else {
+            return;
+        };
+        if last_run.is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        *last_run = Some(Instant::now());
+    }
+    let Ok(sessions) = state.sessions() else {
+        return;
+    };
+    let now = crate::state::now_millis();
+    for session in sessions {
+        if session.agent != AgentKind::ClaudeCode
+            || session.control_origin != crate::domain::SessionControlOrigin::Lume
+            || !matches!(
+                session.source,
+                crate::domain::SessionSource::Desktop | crate::domain::SessionSource::Cli
+            )
+            || crate::remote_sessions::is_remote(&session.id)
+        {
+            continue;
+        }
+        let Some(native_id) = session.native_session_id.as_deref() else {
+            continue;
+        };
+        let process = crate::claude_session::get(&session.id).map(|live| live.is_running());
+        // A process bound to the chat that is not Lume's (the CLI open in a terminal) is not ours to judge.
+        if process.is_none() && session.process_id.is_some() {
+            continue;
+        }
+        let print_run = claude_print_runs()
+            .lock()
+            .is_ok_and(|runs| runs.contains_key(&session.id));
+        let stall = stalled_claude_turn(
+            &session.status,
+            now - session.updated_at,
+            process,
+            print_run,
+            claude_interrupt_pending(&session.id),
+        );
+        match stall {
+            Some(ClaudeTurnStall::NoProcess) => {
+                end_stalled_claude_turn(app, state, &session.id, native_id)
+            }
+            // The reply, if Claude recorded one, is shown; otherwise the turn reads as ended without one.
+            Some(ClaudeTurnStall::IdleProcess) => {
+                settle_claude_prompt(app, state, &session.id, native_id, Ok(String::new()), true)
+            }
+            None => {}
+        }
+    }
+}
+
+/// Whether a Lume Claude chat reads as running with nothing of Lume's behind it, so a new message
+/// would wait forever for a turn that already ended.
+pub fn claude_turn_stalled(session: &crate::domain::AgentSession) -> bool {
+    session.agent == AgentKind::ClaudeCode
+        && session.control_origin == SessionControlOrigin::Lume
+        && matches!(
+            session.status,
+            crate::domain::SessionStatus::Running | crate::domain::SessionStatus::PermissionRequired
+        )
+        && session.process_id.is_none()
+        && !claude_interrupt_pending(&session.id)
+        && !claude_turn_alive(&session.id)
+        && crate::claude_session::get(&session.id).is_none()
+}
+
+/// Ends a turn whose process is gone with a notice saying so, and lets the chat take messages again.
+pub fn end_stalled_claude_turn(app: &AppHandle, state: &AppState, session_id: &str, native_id: &str) {
+    finish_claude_prompt(app, state, session_id, native_id, Err(STALLED_TURN_NOTICE.into()));
+}
+
+const STALLED_TURN_NOTICE: &str =
+    "O processo do Claude parou sem concluir a resposta. Envie a mensagem de novo para continuar.";
+
 fn set_claude_queue_paused(session_id: &str, paused: bool) {
     if let Ok(mut queues) = claude_queues().lock() {
         if let Some(queue) = queues.get_mut(session_id) {
@@ -444,6 +611,47 @@ impl Drop for InFlight {
 /// Claude's own message when two of its processes refresh the login at the same moment. It passes by itself.
 const OAUTH_COLLISION: &str = "failed to refresh oauth token";
 const OAUTH_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(1_500), Duration::from_millis(4_000)];
+
+/// How long the output may keep arriving after Claude exited.
+const EXIT_OUTPUT_DRAIN: Duration = Duration::from_secs(2);
+
+/// Waits for the process to exit, not for its output to close: a command the agent left running
+/// (a dev server, a `&` job) inherits the output and would otherwise hold the turn open forever.
+fn wait_for_exit_output(mut child: Child) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            let _ = thread::Builder::new()
+                .name("lume-claude-output".into())
+                .spawn(move || {
+                    let mut buffer = [0u8; 8192];
+                    while let Ok(read) = pipe.read(&mut buffer) {
+                        if read == 0 || sender.send(buffer[..read].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                });
+        }
+        receiver
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let status = child.wait()?;
+    let deadline = Instant::now() + EXIT_OUTPUT_DRAIN;
+    let collect = |receiver: std::sync::mpsc::Receiver<Vec<u8>>| {
+        let mut bytes = Vec::new();
+        while let Ok(chunk) =
+            receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            bytes.extend(chunk);
+        }
+        bytes
+    };
+    let stdout = collect(stdout);
+    let stderr = collect(stderr);
+    Ok(std::process::Output { status, stdout, stderr })
+}
 
 fn is_oauth_collision(output: &std::process::Output) -> bool {
     [&output.stdout, &output.stderr]
@@ -755,6 +963,56 @@ fn finish_claude_prompt(
     native_id: &str,
     outcome: Result<String, String>,
 ) {
+    settle_claude_prompt(app, state, session_id, native_id, outcome, false);
+}
+
+/// How long an empty result waits for Claude to keep going before the turn reads as failed.
+const EMPTY_RESULT_GRACE: Duration = Duration::from_secs(5);
+
+/// Gives Claude a moment after an empty result: if it starts working again, that turn's own result
+/// ends it; otherwise the turn ends now, with the reply if one was recorded meanwhile.
+fn defer_empty_claude_result(app: &AppHandle, state: &AppState, session_id: &str, native_id: &str) {
+    let last_prompt = |state: &AppState, session_id: &str| {
+        state.connected_session(session_id).ok().and_then(|session| {
+            session
+                .activities
+                .iter()
+                .rposition(|activity| activity.kind == "prompt")
+                .map(|index| session.activities[index].id.clone())
+        })
+    };
+    let prompt = last_prompt(state, session_id);
+    let (app, state) = (app.clone(), state.clone());
+    let (session_id, native_id) = (session_id.to_string(), native_id.to_string());
+    let _ = thread::Builder::new()
+        .name("lume-claude-empty-result".into())
+        .spawn(move || {
+            thread::sleep(EMPTY_RESULT_GRACE);
+            if crate::claude_session::get(&session_id).is_some_and(|live| live.is_running()) {
+                return;
+            }
+            let still_this_turn = state.connected_session(&session_id).is_ok_and(|session| {
+                matches!(
+                    session.status,
+                    crate::domain::SessionStatus::Running
+                        | crate::domain::SessionStatus::PermissionRequired
+                )
+            }) && last_prompt(&state, &session_id) == prompt;
+            if still_this_turn {
+                settle_claude_prompt(&app, &state, &session_id, &native_id, Ok(String::new()), true);
+            }
+        });
+}
+
+/// `settled`: the grace after an empty result already ran, so an empty turn now fails.
+fn settle_claude_prompt(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: &str,
+    native_id: &str,
+    outcome: Result<String, String>,
+    settled: bool,
+) {
     let mut event = claude_prompt_event(session_id, native_id);
     match outcome {
         Ok(response) => {
@@ -774,6 +1032,11 @@ fn finish_claude_prompt(
                     // Compacting answers with a notice, not a message: nothing went wrong.
                     event.event = HookEventKind::Completed;
                     event.status_label = Some("Contexto compactado".into());
+                } else if !settled {
+                    // An empty result can belong to something Claude ran on its own (a background
+                    // task notice) that took your message along: the reply comes right after it.
+                    defer_empty_claude_result(app, state, session_id, native_id);
+                    return;
                 } else {
                     event.event = HookEventKind::Failed;
                     let detail = "Claude terminou sem enviar uma resposta";
@@ -835,17 +1098,19 @@ fn launch_claude_print_prompt(
     let payload = claude_prompt_payload(&request, permission_mode.as_deref(), &native_id)?;
     let child = spawn_claude_prompt(&payload)?;
     let in_flight = InFlight::begin();
+    let print_run = ClaudePrintRun::begin(&session_id);
     thread::Builder::new()
         .name("lume-claude-prompt".into())
         .spawn(move || {
             let _in_flight = in_flight;
+            let _print_run = print_run;
             let mut child = child;
             let mut _owned = crate::claude_control::OwnedProcess::new(child.id());
             let mut retries = OAUTH_RETRY_DELAYS.iter();
             // Two Claude processes refreshing the login together make one of them fail with a message that says
             // to retry in a minute. Retrying right away succeeds, so the person never sees it.
             let output = loop {
-                let output = child.wait_with_output();
+                let output = wait_for_exit_output(child);
                 let collided = output.as_ref().is_ok_and(is_oauth_collision);
                 let Some(delay) = retries.next().filter(|_| collided && !claude_interrupt_pending(&session_id)) else {
                     break output;
@@ -1386,6 +1651,22 @@ fn command_available(command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_job_left_running_does_not_hold_the_turn_open() {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "echo reply; sleep 30 &"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let output = super::wait_for_exit_output(child).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "reply");
+    }
+
     #[test]
     fn a_compact_turn_with_no_reply_is_recognized() {
         let activity = |kind: &str, detail: &str| SessionActivity {
@@ -1419,6 +1700,50 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_chat_running_with_nothing_behind_it_is_ended_after_a_grace() {
+        use crate::domain::SessionStatus::{PermissionRequired, Running, WaitingForInput};
+        let long = IDLE_TURN_GRACE_MS;
+        let short = STALLED_TURN_GRACE_MS;
+        // The process is gone: the turn ends once the chat has been quiet for a moment.
+        assert_eq!(
+            stalled_claude_turn(&Running, short, None, false, false),
+            Some(ClaudeTurnStall::NoProcess)
+        );
+        assert_eq!(
+            stalled_claude_turn(&PermissionRequired, short, None, false, false),
+            Some(ClaudeTurnStall::NoProcess)
+        );
+        assert_eq!(stalled_claude_turn(&Running, short - 1, None, false, false), None);
+        // A `claude --print` run or a stop on its way is something working on it.
+        assert_eq!(stalled_claude_turn(&Running, long, None, true, false), None);
+        assert_eq!(stalled_claude_turn(&Running, long, None, false, true), None);
+        // A process in the middle of a turn is never judged, however quiet.
+        assert_eq!(stalled_claude_turn(&Running, long * 10, Some(true), false, false), None);
+        // An idle process waits much longer: Claude may be working on its own.
+        assert_eq!(stalled_claude_turn(&Running, short, Some(false), false, false), None);
+        assert_eq!(
+            stalled_claude_turn(&Running, long, Some(false), false, false),
+            Some(ClaudeTurnStall::IdleProcess)
+        );
+        // A permission Claude asked for on its own holds the turn.
+        assert_eq!(stalled_claude_turn(&PermissionRequired, long, Some(false), false, false), None);
+        assert_eq!(stalled_claude_turn(&WaitingForInput, long, None, false, false), None);
+    }
+
+    #[test]
+    fn a_print_run_counts_as_a_turn_until_it_ends() {
+        let session = "test-print-run-session";
+        assert!(!claude_turn_alive(session));
+        let first = ClaudePrintRun::begin(session);
+        let second = ClaudePrintRun::begin(session);
+        assert!(claude_turn_alive(session));
+        drop(first);
+        assert!(claude_turn_alive(session), "one run is still going");
+        drop(second);
+        assert!(!claude_turn_alive(session));
+    }
 
     #[test]
     fn claude_reply_must_belong_to_current_prompt() {

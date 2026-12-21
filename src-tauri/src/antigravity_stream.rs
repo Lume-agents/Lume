@@ -118,7 +118,7 @@ impl AntigravityStream {
             .env("LUME_ANTIGRAVITY_STREAM", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if let Some(model) = cli_model.as_deref() {
             command.args(["--model", model]);
         }
@@ -158,6 +158,7 @@ impl AntigravityStream {
             .stdout
             .take()
             .ok_or("Antigravity stdout unavailable")?;
+        let stderr_tail = crate::stderr_tail::collect(child.stderr.take());
         let active = Arc::new(AtomicBool::new(false));
         let turn = Arc::new(AtomicU64::new(0));
         let (init_sender, init_receiver) = mpsc::channel();
@@ -175,6 +176,7 @@ impl AntigravityStream {
                     reader_turn,
                     reader_state,
                     reader_app,
+                    stderr_tail,
                 )
             })
             .map_err(|error| error.to_string())?;
@@ -1493,6 +1495,7 @@ fn read_stream(
     turn: Arc<AtomicU64>,
     state: AppState,
     app: AppHandle,
+    stderr_tail: crate::stderr_tail::Tail,
 ) {
     let mut reader = BufReader::new(output);
     let mut id: Option<String> = None;
@@ -1564,7 +1567,12 @@ fn read_stream(
     }
     if let Some(id) = id.as_deref().filter(|_| active.load(Ordering::SeqCst)) {
         let mut event = base_event(id, HookEventKind::Failed);
-        event.status_label = Some("Conexão do Antigravity encerrada".into());
+        let mut label = "Conexão do Antigravity encerrada".to_string();
+        if let Some(reason) = crate::stderr_tail::last_lines(&stderr_tail, 3) {
+            label.push_str(": ");
+            label.push_str(&reason);
+        }
+        event.status_label = Some(label.chars().take(240).collect());
         let _ = event_server::publish_event(&state, &app, event);
     } else if id.is_none() {
         let _ = init.send(Err("Antigravity CLI closed before initialization".into()));

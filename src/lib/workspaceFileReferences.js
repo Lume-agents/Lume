@@ -31,12 +31,17 @@ function localFileReference(raw, parenthesized) {
 
 /** @param {string} path @param {string | undefined} workingDirectory */
 function openablePath(path, workingDirectory) {
-  const withoutLine = path.replace(/:\d+(?::\d+)?$/, "");
-  if (/^(?:\/|\\\\|[a-z]:[\\/])/i.test(withoutLine)) return withoutLine;
+  // The line the agent named stays on the path so the editor opens there.
+  const position = /:\d+(?::\d+)?$/.exec(path)?.[0] ?? "";
+  const withoutLine = position ? path.slice(0, -position.length) : path;
+  if (/^(?:\/|\\\\|[a-z]:[\\/])/i.test(withoutLine)) return withoutLine + position;
   if (!workingDirectory) return "";
   const separator = workingDirectory.includes("\\") ? "\\" : "/";
-  return `${workingDirectory.replace(/[\\/]+$/, "")}${separator}${withoutLine.replace(/[\\/]/g, separator).replace(/^\.\//, "")}`;
+  return `${workingDirectory.replace(/[\\/]+$/, "")}${separator}${withoutLine.replace(/[\\/]/g, separator).replace(/^\.\//, "")}${position}`;
 }
+
+/** A path an agent wrote as inline code: `src/app.ts` or `src/app.ts:42`. */
+const codePath = /^(?:\.{0,2}[\\/]|[a-z]:[\\/])?[\w.@-]+(?:[\\/][\w.@ -]+)*\.[a-z\d]{1,10}(?::\d+(?::\d+)?)?$/i;
 
 /**
  * Decorate local file references after safe Markdown rendering so paths never
@@ -63,7 +68,17 @@ export function renderWorkspaceMarkdownWithFileBadges(source, renderIcon, workin
     }
     if (inFence) return line;
     return line.replace(inlineReference, (match, image, _label, markdownPath, parenthesizedPath) => {
-      if (match.startsWith("`")) return match;
+      if (match.startsWith("`")) {
+        const code = match.slice(1, -1).trim();
+        // A bare name with no folder could be anything (`index.js`, `v1.2`); a path is a file.
+        if (badges.length >= 16 || !codePath.test(code) || !/[\\/]/.test(code)) return match;
+        const reference = localFileReference(code, false);
+        const path = reference && openablePath(reference.path, workingDirectory);
+        if (!reference || !path) return match;
+        const label = /:\d+(?::\d+)?$/.exec(code)?.[0] ?? "";
+        const badge = `<button class="inline-file-badge" type="button" data-local-file="${escapeHtml(path)}" title="${escapeHtml(code)}">${renderIcon(reference.name)}<span class="inline-file-name">${escapeHtml(reference.name + label)}</span></button>`;
+        return `${tokenPrefix}${badges.push(badge) - 1}\uE101`;
+      }
       if (image === "!") {
         const reference = localFileReference(markdownPath ?? "", false);
         return reference ? "" : match;

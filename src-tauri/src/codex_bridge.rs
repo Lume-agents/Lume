@@ -13,7 +13,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 #[cfg(target_os = "macos")]
 use std::io::Write;
@@ -279,14 +279,14 @@ pub struct PreparedThread {
     pub service_tier: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexReasoningEffortOption {
     pub value: String,
     pub description: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexModelOption {
     pub model: String,
@@ -297,25 +297,25 @@ pub struct CodexModelOption {
     pub supported_reasoning_efforts: Vec<CodexReasoningEffortOption>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexThreadModelSettings {
     pub model: String,
     pub reasoning_effort: Option<String>,
     pub service_tier: Option<String>,
     pub models: Vec<CodexModelOption>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_modes: Option<SessionModeSettings>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionModeSettings {
     pub current_mode: String,
     pub options: Vec<SessionModeOption>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SessionModeOption {
     pub value: String,
     pub label: String,
@@ -1046,7 +1046,13 @@ impl CodexBridge {
         ) {
             if let Ok(mut queues) = self.queued_prompts.lock() {
                 let queue = queues.entry(thread_id.to_string()).or_default();
-                queue.insert(queue_index.min(queue.len()), queued);
+                // With no turn to join it is sent next, as asked, once the chat is free.
+                let index = if error.contains("does not have a prompt running") {
+                    0
+                } else {
+                    queue_index.min(queue.len())
+                };
+                queue.insert(index, queued);
             }
             return Err(error);
         }

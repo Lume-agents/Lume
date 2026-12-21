@@ -19,6 +19,8 @@
     forgetRelayLumeNode,
     forgetRemoteLumeNode,
     finishNodeOtpEnrollment,
+    getRemoteNodeLaunchOptions,
+    launchRemoteNodeSession,
     loadNodePairRequests,
     loadRelayLumeNodeOverview,
     loadRelayLumeNodes,
@@ -33,7 +35,9 @@
     saveNodeShareConversations,
     setNodeAllowApprovals,
     setNodeAllowPrompts,
+    setNodeShareActivityDetails,
     setThisNodeOn,
+    type RemoteLaunchOptions,
     type ThisNode,
   } from "$lib/lume";
 
@@ -58,6 +62,14 @@
   let busy = $state(false);
   let message = $state("");
   let failed = $state(false);
+  let launcherNode = $state<string | null>(null);
+  let launchLoading = $state(false);
+  let launchSubmitting = $state(false);
+  let launchOptions = $state<RemoteLaunchOptions | null>(null);
+  let launchAgent = $state("");
+  let launchProject = $state("");
+  let launchPrompt = $state("");
+  let launchError = $state("");
   let otpSetup = $state<{ qr: string; expiresAt: number } | null>(null);
   let otpSetupCode = $state("");
   let otpSetupError = $state("");
@@ -221,10 +233,60 @@
     await refreshComputers();
   });
 
-  const setSwitch = (key: "shareConversations" | "allowPrompts" | "allowApprovals", value: boolean) => perform(async () => {
-    const saved = key === "shareConversations" ? await saveNodeShareConversations(value) : key === "allowPrompts" ? await setNodeAllowPrompts(value) : await setNodeAllowApprovals(value);
+  const setSwitch = (key: "shareConversations" | "shareActivityDetails" | "allowPrompts" | "allowApprovals", value: boolean) => perform(async () => {
+    const saved = key === "shareConversations"
+      ? await saveNodeShareConversations(value)
+      : key === "shareActivityDetails"
+        ? await setNodeShareActivityDetails(value)
+        : key === "allowPrompts"
+          ? await setNodeAllowPrompts(value)
+          : await setNodeAllowApprovals(value);
     if (me) me = { ...me, [key]: saved };
   });
+
+  async function openRemoteLauncher(nodeId: string) {
+    if (launcherNode === nodeId) {
+      launcherNode = null;
+      launchError = "";
+      return;
+    }
+    launcherNode = nodeId;
+    launchLoading = true;
+    launchError = "";
+    launchOptions = null;
+    launchAgent = "";
+    launchProject = "";
+    launchPrompt = "";
+    try {
+      const options = await getRemoteNodeLaunchOptions(nodeId);
+      if (launcherNode !== nodeId) return;
+      launchOptions = options;
+      launchAgent = options.agents[0]?.kind ?? "";
+      launchProject = options.projects[0]?.id ?? "";
+    } catch (error) {
+      if (launcherNode === nodeId) launchError = errorMessage(error);
+    } finally {
+      if (launcherNode === nodeId) launchLoading = false;
+    }
+  }
+
+  async function submitRemoteLaunch(nodeId: string) {
+    if (!launchAgent || !launchProject || launchSubmitting) return;
+    launchSubmitting = true;
+    launchError = "";
+    try {
+      await launchRemoteNodeSession(nodeId, launchAgent, launchProject, launchPrompt);
+      launcherNode = null;
+      launchPrompt = "";
+      failed = false;
+      message = tr("New chat started on the remote computer.", "Novo chat iniciado no computador remoto.");
+      await refreshComputers();
+    } catch (error) {
+      launchError = errorMessage(error);
+    } finally {
+      launchSubmitting = false;
+    }
+  }
 
   const answer = (request: PendingPairRequest, approve: boolean) => perform(async () => {
     await decideNodePairRequest(request.requestId, approve);
@@ -334,7 +396,7 @@
           <button class="primary" type="button" disabled={busy} onclick={() => void answer(request, true)}>{tr("Allow", "Permitir")}</button>
         </div>
       {/each}
-      {#each [["shareConversations", tr("Read conversations", "Ler conversas")], ["allowPrompts", tr("Send prompts", "Enviar prompts")], ["allowApprovals", tr("Answer permissions", "Responder permissões")]] as [key, label] (key)}
+      {#each [["shareConversations", tr("Read conversations", "Ler conversas")], ["shareActivityDetails", tr("Share tools & diffs", "Compartilhar ferramentas e diffs")], ["allowPrompts", tr("Send prompts", "Enviar prompts")], ["allowApprovals", tr("Answer permissions", "Responder permissões")]] as [key, label] (key)}
         <label class="row switch-row compact">
           <span>{label}</span>
           <input type="checkbox" checked={Boolean(me?.[key as "shareConversations"])} disabled={!desktop || busy} onchange={(event) => void setSwitch(key as "shareConversations", event.currentTarget.checked)} />
@@ -413,11 +475,54 @@
           </span>
           {#if computer?.needsOtp && otpReconnectNode !== nodeId}
             <button class="primary" type="button" disabled={busy} onclick={() => void openOtpReconnect(nodeId)}>{tr("Connect", "Conectar")}</button>
+          {:else if computer?.online}
+            <button class="primary" type="button" disabled={busy || launchSubmitting} onclick={() => void openRemoteLauncher(nodeId)}>{launcherNode === nodeId ? tr("Close", "Fechar") : tr("New chat", "Novo chat")}</button>
+            {#if computer?.authenticated}
+              <button type="button" disabled={busy} onclick={() => void disconnect(nodeId)}>{tr("Disconnect", "Desconectar")}</button>
+            {/if}
           {:else if computer?.authenticated}
             <button type="button" disabled={busy} onclick={() => void disconnect(nodeId)}>{tr("Disconnect", "Desconectar")}</button>
           {/if}
           <button type="button" disabled={busy} onclick={() => void forget(nodeId)}>{tr("Forget", "Esquecer")}</button>
         </div>
+        {#if launcherNode === nodeId}
+          <form class="remote-launcher" onsubmit={(event) => { event.preventDefault(); void submitRemoteLaunch(nodeId); }}>
+            {#if launchLoading}
+              <small class="remote-launcher-hint">{tr("Loading agents and projects…", "Carregando agentes e projetos…")}</small>
+            {:else if launchError}
+              <small class="otp-error" role="alert">{launchError}</small>
+            {:else if !launchOptions?.agents.length}
+              <small class="remote-launcher-hint">{tr("No launchable agent found on that computer.", "Nenhum agente iniciável encontrado naquele computador.")}</small>
+            {:else if !launchOptions?.projects.length}
+              <small class="remote-launcher-hint">{tr("Open a project on that computer or configure allowed project roots first.", "Abra um projeto naquele computador ou configure pastas permitidas primeiro.")}</small>
+            {:else}
+              <div class="remote-launcher-fields">
+                <select aria-label={tr("Remote agent", "Agente remoto")} bind:value={launchAgent} disabled={launchSubmitting}>
+                  {#each launchOptions.agents as item (item.kind)}
+                    <option value={item.kind}>{item.label}</option>
+                  {/each}
+                </select>
+                <select aria-label={tr("Remote project", "Projeto remoto")} bind:value={launchProject} disabled={launchSubmitting}>
+                  {#each launchOptions.projects as project (project.id)}
+                    <option value={project.id}>{project.name}</option>
+                  {/each}
+                </select>
+              </div>
+              <div class="remote-launcher-actions">
+                <input
+                  type="text"
+                  aria-label={tr("Optional first prompt", "Primeiro prompt opcional")}
+                  placeholder={tr("Optional first prompt…", "Primeiro prompt opcional…")}
+                  bind:value={launchPrompt}
+                  disabled={launchSubmitting}
+                />
+                <button class="primary" type="submit" disabled={launchSubmitting || !launchAgent || !launchProject}>
+                  {launchSubmitting ? tr("Starting…", "Iniciando…") : tr("Start", "Iniciar")}
+                </button>
+              </div>
+            {/if}
+          </form>
+        {/if}
         {#if otpReconnectNode === nodeId}
           <form class="otp-reconnect" onsubmit={(event) => { event.preventDefault(); void reconnectOtp(nodeId); }}>
             <label for="remote-otp-input">{tr("Code from your authenticator", "Código do aplicativo autenticador")}</label>
@@ -451,6 +556,10 @@
   .state.starting i { background: #d6a441; }
   .state.locked i { background: #d6a441; }
   .computer { display: grid; gap: 6px; min-width: 0; }
+  .remote-launcher { display: grid; gap: 6px; padding: 8px 9px; border: 1px solid var(--line); border-radius: 9px; background: color-mix(in srgb, var(--surface) 45%, transparent); }
+  .remote-launcher-fields, .remote-launcher-actions { display: flex; gap: 6px; min-width: 0; }
+  .remote-launcher select { flex: 1; min-width: 0; height: 28px; padding: 0 7px; border: 1px solid var(--line); border-radius: 7px; color: inherit; background: transparent; font: inherit; }
+  .remote-launcher-hint { color: var(--muted); line-height: 1.4; }
   .otp-setting { padding-top: 4px; border-top: 1px solid var(--line); }
   .otp-setup { display: flex; align-items: start; gap: 10px; min-width: 0; padding-top: 5px; border-top: 1px solid var(--line); }
   .otp-copy, .otp-reconnect { min-width: 0; flex: 1; display: grid; gap: 5px; }

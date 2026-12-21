@@ -21,12 +21,14 @@
     text,
     language = "en",
     onOpenSession,
+    onOpenSessionAlongside,
     composerTriggers = defaultComposerTriggers,
     knownChats = [],
   } = $props<{
     text: string;
     language?: Language;
     onOpenSession?: (sessionId: string) => void;
+    onOpenSessionAlongside?: (sessionId: string) => void;
     composerTriggers?: ComposerTriggers;
     knownChats?: readonly KnownMessageChat[];
   }>();
@@ -80,10 +82,14 @@
     </div>
     <p class="workflow-objective chat-handoff-instruction">{chatHandoff.instruction}</p>
     <div class="chat-handoff-actions">
-      {#if chatHandoff.fromSessionId && onOpenSession}
-        <button type="button" onclick={() => onOpenSession(chatHandoff.fromSessionId!)}>
-          <LumeIcon name="external" size={11} />
-          <span>{tr("Open chat", "Abrir chat")}</span>
+      {#if chatHandoff.fromSessionId && (onOpenSessionAlongside || onOpenSession)}
+        <button
+          type="button"
+          title={tr(`Open ${chatHandoff.fromName} side by side`, `Abrir ${chatHandoff.fromName} ao lado`)}
+          onclick={() => (onOpenSessionAlongside ?? onOpenSession)?.(chatHandoff.fromSessionId!)}
+        >
+          <LumeIcon name="split" size={11} />
+          <span>{tr(`Open ${chatHandoff.fromName}`, `Abrir ${chatHandoff.fromName}`)}</span>
         </button>
       {/if}
       {#if chatHandoff.context}

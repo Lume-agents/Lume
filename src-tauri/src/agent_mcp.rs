@@ -28,7 +28,7 @@ pub const MCP_CHANGED_EVENT: &str = "lume://mcp-changed";
 const MCP_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const MCP_ACTION_TIMEOUT: Duration = Duration::from_secs(45);
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServer {
     pub name: String,
@@ -44,7 +44,7 @@ pub struct McpServer {
     pub tools: Vec<McpTool>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpTool {
     pub name: String,
@@ -83,7 +83,7 @@ pub struct McpAddRequest {
     pub cwd: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpActionResult {
     pub ok: bool,

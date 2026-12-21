@@ -896,3 +896,63 @@ export interface DockPreviewEvent {
     proximity: number;
   } | null;
 }
+
+export interface GlobalMessageHit {
+  id: string;
+  threadKey: string;
+  sessionId?: string;
+  nativeSessionId?: string;
+  sessionName?: string;
+  agent?: AgentKind;
+  project?: string;
+  role: "prompt" | "response" | string;
+  excerpt: string;
+  createdAt: number;
+}
+
+export interface WorkspaceFileHit {
+  directory: string;
+  project: string;
+  path: string;
+  isDirectory: boolean;
+}
+
+export type ScheduledTaskTarget = "new_session" | "existing_session";
+export type ScheduleKind = "interval" | "daily" | "weekly" | "once";
+
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  prompt: string;
+  enabled: boolean;
+  targetKind: ScheduledTaskTarget;
+  agent: AgentKind;
+  workingDirectory: string;
+  sessionId?: string | null;
+  scheduleKind: ScheduleKind;
+  intervalMinutes?: number | null;
+  timeOfDay?: string | null;
+  weekdays: number[];
+  runAt?: number | null;
+  timezoneOffsetMinutes: number;
+  notifyMobile: boolean;
+  notifyDesktop: boolean;
+  createdAt: number;
+  updatedAt: number;
+  lastRunAt?: number | null;
+  lastRunStatus?: "triggered" | "failed" | string | null;
+  lastRunSummary?: string | null;
+  lastSessionId?: string | null;
+  nextRunAt?: number | null;
+}
+
+export interface ScheduledTaskRun {
+  id: string;
+  taskId: string;
+  taskName: string;
+  status: "triggered" | "failed" | string;
+  summary: string;
+  sessionId?: string | null;
+  startedAt: number;
+  finishedAt: number;
+}

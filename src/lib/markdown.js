@@ -72,7 +72,13 @@ function renderInline(source) {
       /(^|[\s(])(https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:pull|issues)\/(\d+))(?=[\s).,;:!?]|$)/g,
       (match, lead, href, owner, repo, number) =>
         `${lead}${stash(`<a class="github-ref" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(`${owner}/${repo}#${number}`)}</a>`)}`,
-    );
+    )
+    // Any other bare http(s) address is a link as well; trailing punctuation stays text.
+    .replace(/(^|[\s(])(https?:\/\/[^\s<>()`]+[^\s<>()`.,;:!?'"])/gi, (match, lead, href) => {
+      const safeHref = safeLink(href);
+      if (!safeHref || safeHref.includes(tokenPrefix)) return match;
+      return `${lead}${stash(`<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(href)}</a>`)}`;
+    });
 
   value = formatEmphasis(escapeHtml(value));
   // A link label can contain an earlier inline-code token. Resolve nested

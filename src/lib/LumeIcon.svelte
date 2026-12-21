@@ -65,7 +65,9 @@
     | "pin"
     | "pin-off"
     | "grip"
-    | "folder-plus";
+    | "folder-plus"
+    | "clock"
+    | "play";
 </script>
 
 <script lang="ts">
@@ -272,6 +274,11 @@
     <circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none" />
     <circle cx="9" cy="17.5" r="1.2" fill="currentColor" stroke="none" />
     <circle cx="15" cy="17.5" r="1.2" fill="currentColor" stroke="none" />
+  {:else if name === "clock"}
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M12 7.5V12l3.2 2" />
+  {:else if name === "play"}
+    <path d="M7.5 5.8 18.5 12 7.5 18.2Z" fill="currentColor" stroke="none" />
   {/if}
 </svg>
 

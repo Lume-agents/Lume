@@ -398,6 +398,7 @@ pub fn start(state: AppState, app: AppHandle) -> Result<(), String> {
                 if internal_changed || sessions_changed {
                     crate::protocol::emit_sessions_changed(&app);
                 }
+                crate::launcher::reconcile_stalled_claude_turns(&state, &app);
                 thread::sleep(Duration::from_secs(2));
             }
         })

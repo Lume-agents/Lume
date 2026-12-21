@@ -473,7 +473,7 @@ impl AcpBridge {
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                .stderr(Stdio::piped());
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
@@ -482,6 +482,7 @@ impl AcpBridge {
             let mut child = command
                 .spawn()
                 .map_err(|error| format!("Could not launch {label} ACP: {error}"))?;
+            let stderr_tail = crate::stderr_tail::collect(child.stderr.take());
             let writer = Arc::new(Mutex::new(
                 child.stdin.take().ok_or("ACP stdin unavailable")?,
             ));
@@ -515,6 +516,7 @@ impl AcpBridge {
                         loading_sessions,
                         reader_generation,
                         generation,
+                        stderr_tail,
                     )
                 })
                 .map_err(|error| error.to_string())?;
@@ -1450,6 +1452,7 @@ fn read_messages(
     loading_sessions: LoadingSessions,
     reader_generation: Arc<AtomicU64>,
     generation: u64,
+    stderr_tail: crate::stderr_tail::Tail,
 ) {
     let mut reader = BufReader::new(output);
     while let Ok(Some(line)) = read_bounded_line(&mut reader) {
@@ -1506,8 +1509,16 @@ fn read_messages(
         }
     }
     if let Ok(mut requests) = pending.lock() {
-        for (_, sender) in requests.drain() {
-            let _ = sender.send(Err(format!("{} ACP process disconnected", agent.label)));
+        if !requests.is_empty() {
+            // What the agent printed before it went away is the only clue to why a turn stopped.
+            let mut message = format!("{} ACP process disconnected", agent.label);
+            if let Some(reason) = crate::stderr_tail::last_lines(&stderr_tail, 6) {
+                message.push_str(": ");
+                message.push_str(&reason);
+            }
+            for (_, sender) in requests.drain() {
+                let _ = sender.send(Err(message.clone()));
+            }
         }
     }
     if generation != reader_generation.load(Ordering::SeqCst) {

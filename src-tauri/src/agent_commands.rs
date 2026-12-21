@@ -12,13 +12,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const DESCRIPTION_LIMIT: usize = 320;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSlashCommand {
     pub name: String,

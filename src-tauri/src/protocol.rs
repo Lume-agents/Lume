@@ -42,6 +42,7 @@ pub const PROTOCOL_FEATURES: &[&str] = &[
     "session_model_settings",
     "workflows",
     "workflow_history",
+    "scheduled_tasks",
 ];
 pub const STREAM_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 
@@ -1973,7 +1974,19 @@ impl HubCommandResponse {
 pub enum HubEvent {
     SessionsChanged,
     WorkflowsChanged,
-    UsageReset { agent: AgentKind, window_id: String, window_label: String, remaining_percent: u8 },
+    UsageReset {
+        agent: AgentKind,
+        window_id: String,
+        window_label: String,
+        remaining_percent: u8,
+    },
+    ScheduledTask {
+        task_id: String,
+        task_name: String,
+        status: String,
+        summary: String,
+        session_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2074,6 +2087,25 @@ pub fn emit_workflows_changed(app: &AppHandle) {
 /// authenticated stream, with no conversation or account information in the event.
 pub fn emit_usage_reset(app: &AppHandle, agent: AgentKind, window_id: String, window_label: String, remaining_percent: u8) {
     let event = record_hub_event(HubEvent::UsageReset { agent, window_id, window_label, remaining_percent });
+    let _ = app.emit("lume://hub-event", event);
+}
+
+/// A scheduled automation ran or failed; Mobile receives it over its authenticated stream.
+pub fn emit_scheduled_task(
+    app: &AppHandle,
+    task_id: String,
+    task_name: String,
+    status: String,
+    summary: String,
+    session_id: Option<String>,
+) {
+    let event = record_hub_event(HubEvent::ScheduledTask {
+        task_id,
+        task_name,
+        status,
+        summary,
+        session_id,
+    });
     let _ = app.emit("lume://hub-event", event);
 }
 

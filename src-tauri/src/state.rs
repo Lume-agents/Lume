@@ -17,12 +17,12 @@ use crate::{
     codex_identity_probe::ProcessIdentity,
     discovery::{DiscoveredProcess, ExternalWriterAttempt},
     domain::{
-        AccessMode, AgentKind, AgentRateLimit, AgentSession, FileChangeStat, HistoryEntry,
-        HookEvent, HookEventKind, PairedDevice, PermissionAction, PermissionProfile,
+        AccessMode, AgentKind, AgentRateLimit, AgentSession, FileChangeStat, GlobalMessageHit,
+        HistoryEntry, HookEvent, HookEventKind, PairedDevice, PermissionAction, PermissionProfile,
         PermissionRequest, Preferences, PromptAttachment, PromptTokenUsage, QuestionAnswer,
-        ResultNote, ReviewDecision, ReviewDecisionKind, ReviewNote, SessionActivity,
-        SessionControlOrigin, SessionModelOverride, SessionNote, SessionNoteLinks, SessionResult,
-        SessionSource, SessionStatus, WorkflowHistoryRecord,
+        ResultNote, ReviewDecision, ReviewDecisionKind, ReviewNote, ScheduledTask,
+        ScheduledTaskRun, SessionActivity, SessionControlOrigin, SessionModelOverride, SessionNote,
+        SessionNoteLinks, SessionResult, SessionSource, SessionStatus, WorkflowHistoryRecord,
     },
     integrations::{self, IntegrationKind},
     store::Store,
@@ -2890,6 +2890,89 @@ impl AppState {
             .lock()
             .map_err(|_| "Could not delete the session note".to_string())?
             .delete_session_note(id)
+    }
+
+    /// Global message search across archived SQLite transcripts, enriched with live session metadata.
+    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<GlobalMessageHit>, String> {
+        let mut hits = self
+            .store
+            .lock()
+            .map_err(|_| "Could not search conversation history".to_string())?
+            .search_messages(query, limit)?;
+        if hits.is_empty() {
+            return Ok(hits);
+        }
+        let sessions = self.sessions().unwrap_or_default();
+        let aliases = self
+            .preferences()
+            .map(|prefs| prefs.session_aliases)
+            .unwrap_or_default();
+        for hit in &mut hits {
+            if let Some(native_id) = hit.native_session_id.as_deref() {
+                if let Some(session) = sessions
+                    .iter()
+                    .find(|session| session.native_session_id.as_deref() == Some(native_id))
+                {
+                    hit.session_id = Some(session.id.clone());
+                    hit.session_name = aliases
+                        .get(&session.id)
+                        .cloned()
+                        .or_else(|| {
+                            (!session.session_name.trim().is_empty())
+                                .then(|| session.session_name.clone())
+                        });
+                    hit.agent = Some(session.agent.clone());
+                    hit.project = Some(session.project.clone());
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    pub fn list_scheduled_tasks(&self) -> Result<Vec<ScheduledTask>, String> {
+        self.store
+            .lock()
+            .map_err(|_| "Could not read scheduled tasks".to_string())?
+            .list_scheduled_tasks()
+    }
+
+    pub fn scheduled_task(&self, id: &str) -> Result<Option<ScheduledTask>, String> {
+        self.store
+            .lock()
+            .map_err(|_| "Could not read scheduled task".to_string())?
+            .scheduled_task(id)
+    }
+
+    pub fn save_scheduled_task(&self, task: &ScheduledTask) -> Result<(), String> {
+        self.store
+            .lock()
+            .map_err(|_| "Could not save scheduled task".to_string())?
+            .save_scheduled_task(task)
+    }
+
+    pub fn delete_scheduled_task(&self, id: &str) -> Result<(), String> {
+        self.store
+            .lock()
+            .map_err(|_| "Could not delete scheduled task".to_string())?
+            .delete_scheduled_task(id)
+    }
+
+    pub fn record_scheduled_task_run(&self, run: &ScheduledTaskRun) -> Result<(), String> {
+        self.store
+            .lock()
+            .map_err(|_| "Could not record scheduled task run".to_string())?
+            .record_scheduled_task_run(run)
+    }
+
+    pub fn list_scheduled_task_runs(
+        &self,
+        task_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScheduledTaskRun>, String> {
+        self.store
+            .lock()
+            .map_err(|_| "Could not load scheduled task runs".to_string())?
+            .list_scheduled_task_runs(task_id, limit)
     }
 
     fn session_native_id(&self, session_id: &str) -> Result<String, String> {

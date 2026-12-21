@@ -8,7 +8,7 @@
   import LumeSelect, { type LumeSelectOption } from "$lib/LumeSelect.svelte";
   import { renderSafeMarkdown } from "$lib/markdown.js";
   import { deleteSessionNote, listNotes, NOTE_CONFLICT, openNotesFolder, saveSessionNote, watchNoteFiles } from "$lib/lume";
-  import { filterNotes, noteExcerpt, noteTags, parseNoteTags, projectLabel, toggleTask } from "$lib/notes";
+  import { filterNotes, noteExcerpt, noteTags, noteTaskProgress, parseNoteTags, projectLabel, toggleTask } from "$lib/notes";
 
   /** The Notes tab: every note and saved plan, by project, agent and tag, with a markdown editor. */
   let { language = "en", project, canOpenLinked, onOpenLinked, onClose } = $props<{
@@ -40,6 +40,8 @@
   let conflict = $state(false);
   let titleInput = $state<HTMLInputElement | null>(null);
   let bodyInput = $state<HTMLTextAreaElement | null>(null);
+  /** A tag being typed, not yet turned into a chip. */
+  let tagText = $state("");
   let request = 0;
 
   const shown = $derived(filterNotes(notes, { agent: agentFilter, tag: tagFilter }));
@@ -56,7 +58,9 @@
   ]);
   const dirty = $derived(Boolean(draft && (!selected
     ? draft.body.trim() || draft.title.trim()
-    : draft.title !== selected.title || draft.body !== selected.body || draft.tags !== (selected.tags ?? []).join(", ") || draft.pinned !== selected.pinned)));
+    : draft.title !== selected.title || draft.body !== selected.body || draft.tags !== (selected.tags ?? []).join(", ") || draft.pinned !== selected.pinned || Boolean(tagText.trim()))));
+  const draftTags = $derived(draft ? parseNoteTags(draft.tags) : []);
+  const planCount = $derived(notes.filter((note) => note.kind === "plan").length);
 
   function tr(english: string, portuguese: string) {
     return language === "pt-BR" ? portuguese : english;
@@ -64,6 +68,7 @@
   function agentLabel(agent: string) {
     return ({ claude_code: "Claude Code", codex: "Codex", opencode: "OpenCode", gemini: "Gemini", omp: "Oh My Pi" } as Record<string, string>)[agent] ?? agent;
   }
+  const count = (value: number, one: string, many: string) => `${value} ${value === 1 ? one : many}`;
   const date = (value: number) => new Date(value).toLocaleString(language, { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
 
   async function load() {
@@ -99,8 +104,42 @@
     return { id: note.id, title: note.title, body: note.body, tags: (note.tags ?? []).join(", "), pinned: note.pinned, kind: note.kind, revision: note.revision };
   }
 
+  /** Turns typed text into tag chips; a space, comma or Enter ends a tag. */
+  function commitTags(text = tagText) {
+    if (!draft) return;
+    draft = { ...draft, tags: parseNoteTags(`${draft.tags} ${text}`).join(", ") };
+    tagText = "";
+  }
+
+  function typeTag(event: Event) {
+    const field = event.currentTarget as HTMLInputElement;
+    if (/[\s,]/.test(field.value)) {
+      const parts = field.value.split(/[\s,]+/);
+      const rest = parts.pop() ?? "";
+      commitTags(parts.join(" "));
+      tagText = rest;
+      field.value = rest;
+    } else {
+      tagText = field.value;
+    }
+  }
+
+  function tagKeydown(event: KeyboardEvent) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitTags();
+    } else if (event.key === "Backspace" && !tagText && draftTags.length) {
+      removeTag(draftTags[draftTags.length - 1]);
+    }
+  }
+
+  function removeTag(tag: string) {
+    if (draft) draft = { ...draft, tags: draftTags.filter((item) => item !== tag).join(", ") };
+  }
+
   function open(note: SessionNote) {
     if (dirty && !window.confirm(tr("Discard the unsaved changes?", "Descartar as alterações não salvas?"))) return;
+    tagText = "";
     selectedId = note.id;
     previewing = true;
     conflict = false;
@@ -155,12 +194,14 @@
     if (dirty && !window.confirm(tr("Discard the unsaved changes?", "Descartar as alterações não salvas?"))) return;
     selectedId = null;
     previewing = false;
+    tagText = "";
     draft = { title: "", body: "", tags: tagFilter, pinned: false, kind: "note" };
     await tick();
     titleInput?.focus();
   }
 
   async function save(overwrite = false) {
+    if (draft && tagText.trim()) commitTags();
     if (!draft || !draft.body.trim() || saving) return;
     saving = true;
     error = "";
@@ -251,10 +292,12 @@
 
   <aside class="notes-list">
     <div class="filters">
-      <LumeSelect value={projectFilter} options={projectOptions} ariaLabel={tr("Project", "Projeto")} minWidth={0} onValueChange={(value) => (projectFilter = value)} />
-      {#if agents.length > 1}
-        <LumeSelect value={agentFilter} options={agentOptions} ariaLabel={tr("Agent", "Agente")} minWidth={0} onValueChange={(value) => (agentFilter = value)} />
-      {/if}
+      <div class="filter-selects" class:pair={agents.length > 1}>
+        <LumeSelect value={projectFilter} options={projectOptions} ariaLabel={tr("Project", "Projeto")} minWidth={0} onValueChange={(value) => (projectFilter = value)} />
+        {#if agents.length > 1}
+          <LumeSelect value={agentFilter} options={agentOptions} ariaLabel={tr("Agent", "Agente")} minWidth={0} onValueChange={(value) => (agentFilter = value)} />
+        {/if}
+      </div>
       {#if tags.length}
         <div class="tag-filter" role="group" aria-label={tr("Tags", "Tags")}>
           {#each tags.slice(0, 14) as tag (tag)}
@@ -278,6 +321,7 @@
         {/each}
       {:else}
         {#each shown as note (note.id)}
+          {@const progress = noteTaskProgress(note.body)}
           <li>
             <button class="note-row" class:on={note.id === selectedId} type="button" onclick={() => open(note)}>
               <span class="row-top">
@@ -288,6 +332,7 @@
               <small>{noteExcerpt(note.body, 90)}</small>
               <span class="row-meta">
                 {#if note.kind === "plan"}<b class="kind-plan">{tr("Plan", "Plano")}</b>{/if}
+                {#if progress}<b class="progress" class:complete={progress.done === progress.total} title={tr(`${progress.done} of ${progress.total} done`, `${progress.done} de ${progress.total} feitos`)}><LumeIcon name="check" size={10} />{progress.done}/{progress.total}</b>{/if}
                 {#if note.project}<em>{projectLabel(note.project)}</em>{/if}
                 {#each (note.tags ?? []).slice(0, 3) as tag (tag)}<em class="tag">#{tag}</em>{/each}
                 <time>{date(note.updatedAt)}</time>
@@ -317,8 +362,19 @@
           <button type="button" class:on={!previewing} aria-pressed={!previewing} onclick={() => (previewing = false)}>{tr("Edit", "Editar")}</button>
           <button type="button" class:on={previewing} aria-pressed={previewing} onclick={() => (previewing = true)}>{tr("Preview", "Visualizar")}</button>
         </span>
+        {#if selected}
+          <button type="button" class="bar-icon pin-toggle" class:on={selected.pinned} aria-pressed={selected.pinned} title={selected.pinned ? tr("Unpin", "Desafixar") : tr("Pin to the top", "Fixar no topo")} aria-label={selected.pinned ? tr("Unpin", "Desafixar") : tr("Pin", "Fixar")} onclick={() => void togglePin(selected)}><LumeIcon name={selected.pinned ? "pin-off" : "pin"} size={15} /></button>
+          <button type="button" class="bar-icon ghost danger" title={tr("Delete", "Excluir")} aria-label={tr("Delete", "Excluir")} onclick={() => void remove(selected)}><LumeIcon name="trash" size={14} /></button>
+        {/if}
       </div>
-      <input bind:value={draft.tags} class="tags-input" placeholder={tr("Tags, separated by commas", "Tags, separadas por vírgulas")} aria-label={tr("Tags", "Tags")} />
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div class="tags-field" onclick={(event) => (event.currentTarget.querySelector("input") as HTMLInputElement | null)?.focus()}>
+        <span class="tags-hash">#</span>
+        {#each draftTags as tag (tag)}
+          <span class="tag-chip">{tag}<button type="button" aria-label={tr(`Remove tag ${tag}`, `Remover a tag ${tag}`)} onclick={(event) => { event.stopPropagation(); removeTag(tag); }}><LumeIcon name="close" size={9} /></button></span>
+        {/each}
+        <input value={tagText} oninput={typeTag} onkeydown={tagKeydown} onblur={() => tagText.trim() && commitTags()} class="tags-input" placeholder={draftTags.length ? tr("Add tag", "Adicionar tag") : tr("Add tags", "Adicionar tags")} aria-label={tr("Tags", "Tags")} />
+      </div>
       {#if selected && (selected.promptExcerpt || selected.nativeSessionId)}
         <div class="linked">
           <LumeIcon name="attachment" size={13} />
@@ -338,16 +394,28 @@
       {/if}
       <footer class="editor-actions">
         {#if selected}
-          <button type="button" class="ghost" onclick={() => void togglePin(selected)}>{selected.pinned ? tr("Unpin", "Desafixar") : tr("Pin", "Fixar")}</button>
-          <button type="button" class="ghost danger" onclick={() => void remove(selected)}><LumeIcon name="trash" size={13} /><span>{tr("Delete", "Excluir")}</span></button>
-          <small>{tr("Updated", "Atualizada")} {date(selected.updatedAt)}</small>
+          <small>{selected.project ? `${projectLabel(selected.project)} · ` : ""}{tr("updated", "atualizada")} {date(selected.updatedAt)}</small>
         {:else}
           <small>{projectFilter || project ? tr(`New note in ${projectLabel(projectFilter || project)}`, `Nova nota em ${projectLabel(projectFilter || project)}`) : tr("New note", "Nova nota")}</small>
         {/if}
-        <button type="button" class="primary" disabled={!draft.body.trim() || saving || !dirty} onclick={() => void save()}>{saving ? tr("Saving…", "Salvando…") : tr("Save", "Salvar")}</button>
+        {#if dirty || !selected}
+          <span class="save-group" in:fade={{ duration: 120 }}>
+            <kbd>{typeof navigator !== "undefined" && navigator.platform.includes("Mac") ? "⌘S" : "Ctrl S"}</kbd>
+            <button type="button" class="primary" disabled={!draft.body.trim() || saving} onclick={() => void save()}><LumeIcon name="check" size={13} />{saving ? tr("Saving…", "Salvando…") : tr("Save", "Salvar")}</button>
+          </span>
+        {:else}
+          <span class="saved-mark"><LumeIcon name="check" size={12} />{tr("Saved", "Salva")}</span>
+        {/if}
       </footer>
     {:else}
-      <div class="editor-empty"><LumeIcon name="note" size={26} /><span>{tr("Choose a note or create a new one.", "Escolha uma nota ou crie uma nova.")}</span></div>
+      <div class="editor-empty">
+        <span class="empty-mark"><LumeIcon name="note" size={22} /></span>
+        <strong>{notes.length ? tr("Pick a note", "Escolha uma nota") : tr("Nothing saved yet", "Nada salvo ainda")}</strong>
+        <span>{notes.length
+          ? tr(`${count(notes.length - planCount, "note", "notes")}${planCount ? ` and ${count(planCount, "plan", "plans")}` : ""} here. Click one to read it, double-click the text to edit.`, `${count(notes.length - planCount, "nota", "notas")}${planCount ? ` e ${count(planCount, "plano", "planos")}` : ""} aqui. Clique em uma para ler e dê dois cliques no texto para editar.`)
+          : tr("Save an answer from a chat with “Save to note”, or write one here.", "Salve uma resposta de um chat com “Salvar em nota” ou escreva uma aqui.")}</span>
+        <button type="button" class="new-note" onclick={() => void create()}><LumeIcon name="plus" size={13} /><span>{tr("New note", "Nova nota")}</span></button>
+      </div>
     {/if}
   </div>
 </section>
@@ -373,8 +441,13 @@
   :is(.notes button, .notes input, .notes textarea):focus-visible { outline: 2px solid var(--workspace-accent); outline-offset: 1px; }
 
   .notes-list { min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); border-right: 1px solid var(--workspace-line); }
-  .filters { padding: 12px 12px 8px; display: grid; gap: 7px; border-bottom: 1px solid var(--workspace-line); }
-  .tag-filter { display: flex; flex-wrap: wrap; gap: 4px; }
+  .filters { min-width: 0; padding: 10px 12px 8px; display: grid; gap: 8px; border-bottom: 1px solid var(--workspace-line); }
+  .filter-selects { min-width: 0; display: grid; gap: 6px; }
+  .filter-selects.pair { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  /* One line of tags that scrolls sideways and fades at the edge. */
+  .tag-filter { min-width: 0; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent); }
+  .tag-filter::-webkit-scrollbar { display: none; }
+  .tag-filter button { flex: 0 0 auto; }
   .tag-filter button { height: 22px; padding: 0 7px; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: transparent; font: 650 10px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
   .tag-filter button.on { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); background: var(--workspace-accent-soft); }
   .notes-list ul { min-height: 0; margin: 0; padding: 8px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; list-style: none; }
@@ -394,13 +467,22 @@
   .row-meta b.kind-plan { padding: 1px 5px; border-radius: 5px; color: #315f86; background: #cbdff0; font-weight: 720; }
   :global(.workspace.dark) .row-meta b.kind-plan, :global(.dark) .row-meta b.kind-plan { color: #b4d3ee; background: #29445d; }
   .row-meta time { margin-left: auto; }
+  .row-meta b.progress { display: inline-flex; align-items: center; gap: 3px; padding: 1px 5px; border-radius: 5px; color: var(--workspace-muted); background: var(--workspace-subtle); font-weight: 720; font-variant-numeric: tabular-nums; }
+  .row-meta b.progress.complete { color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .notes-list li.empty { padding: 18px 10px; color: var(--workspace-faint); font-size: 11px; line-height: 1.45; text-align: center; }
 
   .notes-editor { min-width: 0; min-height: 0; padding: 18px 22px 16px; display: flex; flex-direction: column; gap: 9px; }
   .editor-head { display: flex; align-items: center; gap: 10px; }
   .notes .title-input:focus-visible { outline: none; }
   .title-input { min-width: 0; flex: 1; padding: 4px 0; border: 0; outline: 0; color: var(--workspace-strong); background: transparent; font: 720 18px/1.25 var(--lume-font-ui, Inter, sans-serif); letter-spacing: -.015em; }
-  .tags-input { height: 28px; padding: 0 9px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-text); background: var(--workspace-raised); font: 11px var(--lume-font-ui, Inter, sans-serif); outline: 0; }
+  .tags-field { min-height: 28px; margin-top: -4px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; cursor: text; }
+  .tags-hash { color: var(--workspace-faint); font: 700 12px/1 var(--lume-font-ui, Inter, sans-serif); }
+  .tag-chip { height: 22px; padding: 0 3px 0 8px; display: inline-flex; align-items: center; gap: 2px; border-radius: 999px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); }
+  .tag-chip button { width: 16px; height: 16px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 50%; color: inherit; background: transparent; opacity: .55; cursor: pointer; }
+  .tag-chip button:hover { opacity: 1; background: color-mix(in srgb, var(--workspace-accent) 18%, transparent); }
+  .tags-input { min-width: 90px; height: 24px; padding: 0 4px; flex: 1; border: 0; color: var(--workspace-text); background: transparent; font: 11.5px var(--lume-font-ui, Inter, sans-serif); outline: 0; }
+  .tags-input::placeholder { color: var(--workspace-faint); }
+  .notes .tags-input:focus-visible { outline: none; }
   .linked { display: flex; align-items: center; gap: 7px; padding: 6px 9px; border-radius: 8px; color: var(--workspace-muted); background: var(--workspace-subtle); font-size: 11px; }
   .linked span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .linked button { flex: 0 0 auto; padding: 0; border: 0; color: var(--workspace-accent); background: transparent; font: 700 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
@@ -418,12 +500,23 @@
   .markdown :global(a) { color: var(--workspace-accent); }
   .placeholder { color: var(--workspace-faint); }
   .editor-actions { display: flex; align-items: center; gap: 8px; }
-  .editor-actions small { color: var(--workspace-faint); font-size: 10.5px; }
+  .editor-actions small { min-width: 0; overflow: hidden; color: var(--workspace-faint); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+  .editor-actions { min-height: 30px; }
+  .save-group { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
+  .save-group .primary { margin-left: 0; }
+  .save-group kbd { padding: 2px 5px; border: 1px solid var(--workspace-line); border-radius: 5px; color: var(--workspace-faint); font: 600 10px/1 var(--lume-font-ui, Inter, sans-serif); }
+  .saved-mark { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--workspace-faint); font: 650 10.5px/1 var(--lume-font-ui, Inter, sans-serif); }
+  .pin-toggle.on { color: var(--workspace-accent); }
+  .bar-icon.ghost { height: 30px; padding: 0; border: 0; }
+  .bar-icon.ghost.danger:hover { color: #c0554f; background: color-mix(in srgb, #c0554f 12%, transparent); }
   .ghost { height: 28px; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-muted); background: transparent; font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
   .ghost:hover { color: var(--workspace-strong); background: var(--workspace-subtle); }
   .ghost.danger:hover { color: #c0554f; }
   .notes-conflict { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 10px; border-radius: 8px; color: var(--workspace-strong); background: color-mix(in srgb, #d49a2a 16%, transparent); font-size: 11px; }
   .notes-conflict span { min-width: 0; flex: 1; }
   .notes-error { margin: 0; padding: 7px 10px; border-radius: 8px; color: #a8463f; background: color-mix(in srgb, #c0554f 12%, transparent); font-size: 11px; }
-  .editor-empty { margin: auto; display: grid; justify-items: center; gap: 10px; color: var(--workspace-faint); font-size: 11.5px; }
+  .editor-empty { max-width: 340px; margin: auto; display: grid; justify-items: center; gap: 8px; color: var(--workspace-muted); font-size: 11.5px; line-height: 1.5; text-align: center; }
+  .editor-empty strong { color: var(--workspace-strong); font: 700 14px/1.3 var(--lume-font-ui, Inter, sans-serif); }
+  .editor-empty .new-note { margin-top: 6px; }
+  .empty-mark { width: 44px; height: 44px; margin-bottom: 4px; display: grid; place-items: center; border-radius: 14px; color: var(--workspace-accent); background: var(--workspace-accent-soft); }
 </style>

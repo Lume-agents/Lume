@@ -1,9 +1,10 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::HashMap,
         ffi::CString,
+        rc::Rc,
         sync::{Mutex, OnceLock},
         time::{Duration, Instant},
     };
@@ -15,13 +16,41 @@ mod linux {
         prelude::{GtkWindowExt, WidgetExt},
     };
     use libloading::Library;
-    use tauri::WebviewWindow;
+    use tauri::{Emitter, WebviewWindow};
     use x11_dl::xlib;
 
     type GtkWindow = *mut gtk::ffi::GtkWindow;
 
+    #[derive(Default)]
+    struct LayerDragHost {
+        hooks_installed: bool,
+        button1_down: bool,
+        last_press: Option<(f64, f64)>,
+        latest_motion: Option<(f64, f64)>,
+        active: Option<ActiveLayerDrag>,
+        next_drag_id: u64,
+    }
+
+    struct ActiveLayerDrag {
+        id: u64,
+        window: WebviewWindow,
+        controller: super::LayerDragController,
+        monitor_id: Option<String>,
+        commit_gen: u64,
+        frame_handler: Option<(gtk::gdk::FrameClock, gtk::glib::SignalHandlerId)>,
+    }
+
+    impl ActiveLayerDrag {
+        fn disconnect_frame_handler(&mut self) {
+            if let Some((clock, handler_id)) = self.frame_handler.take() {
+                clock.disconnect(handler_id);
+            }
+        }
+    }
+
     thread_local! {
         static WORKFLOW_CONNECTORS: RefCell<HashMap<String, Vec<gtk::Window>>> = RefCell::new(HashMap::new());
+        static LAYER_DRAG_HOSTS: RefCell<HashMap<String, LayerDragHost>> = RefCell::new(HashMap::new());
     }
 
     struct LayerApi {
@@ -331,6 +360,422 @@ mod linux {
             .map(|(_, scale)| scale)
     }
 
+    pub fn is_layer_window_label(label: &str) -> bool {
+        layer_monitors()
+            .lock()
+            .ok()
+            .is_some_and(|monitors| monitors.contains_key(label))
+    }
+
+    fn resolve_layer_scale(window: &WebviewWindow, monitor_id: Option<&str>) -> f64 {
+        if let Some(scale) = cached_layer_scale(window, monitor_id) {
+            return scale;
+        }
+        if let Some(display) = gtk::gdk::Display::default() {
+            let selected_index = monitor_index(window, monitor_id);
+            let monitor = selected_index
+                .and_then(|index| display.monitor(index as i32))
+                .or_else(|| display.primary_monitor())
+                .or_else(|| display.monitor(0));
+            if let Some(monitor) = monitor {
+                let scale = f64::from(monitor.scale_factor()).max(1.0);
+                remember_layer_monitor(window, monitor_id, scale);
+                return scale;
+            }
+        }
+        window.scale_factor().unwrap_or(1.0).max(1.0)
+    }
+
+    fn apply_layer_margin_logical(
+        window: &WebviewWindow,
+        left: i32,
+        top: i32,
+        scale: f64,
+        monitor_id: Option<&str>,
+    ) -> bool {
+        let Some(api) = api() else {
+            return false;
+        };
+        let Ok(gtk_window) = window.gtk_window() else {
+            return false;
+        };
+        unsafe {
+            let application_pointer: *mut gtk::ffi::GtkApplicationWindow =
+                gtk_window.to_glib_none().0;
+            let pointer = application_pointer.cast::<gtk::ffi::GtkWindow>();
+            if (api.is_layer_window)(pointer) == 0 {
+                return false;
+            }
+            if cached_layer_scale(window, monitor_id).is_none() {
+                if let Some(display) = gtk::gdk::Display::default() {
+                    let selected_index = monitor_index(window, monitor_id);
+                    let monitor = selected_index
+                        .and_then(|index| display.monitor(index as i32))
+                        .or_else(|| display.primary_monitor())
+                        .or_else(|| display.monitor(0));
+                    if let Some(monitor) = monitor {
+                        (api.set_monitor)(pointer, monitor.to_glib_none().0);
+                        remember_layer_monitor(
+                            window,
+                            monitor_id,
+                            f64::from(monitor.scale_factor()).max(1.0),
+                        );
+                    }
+                }
+            }
+            (api.set_margin)(pointer, 0, left.max(0));
+            (api.set_margin)(pointer, 2, top);
+        }
+        let (phys_x, phys_y) = super::LayerDragController::physical_from_logical(left, top, scale);
+        remember_layer_position(window, phys_x, phys_y);
+        true
+    }
+
+    fn schedule_layer_drag_commit_ack(label: String, drag_id: u64, commit_gen: u64, window: &WebviewWindow) {
+        let acked = Rc::new(Cell::new(false));
+        let trigger_ack = {
+            let label = label.clone();
+            let acked = Rc::clone(&acked);
+            move || {
+                if acked.replace(true) {
+                    return;
+                }
+                if let Some(display) = gtk::gdk::Display::default() {
+                    // Roundtrip with the Wayland compositor so every pre-commit
+                    // wl_pointer::motion event is queued in GDK before we unlock.
+                    display.sync();
+                }
+                let label_idle = label.clone();
+                // DEFAULT_IDLE runs strictly below GDK_PRIORITY_EVENTS, so GLib drains
+                // every stale pre-commit motion event while `pending_target` is still set.
+                gtk::glib::idle_add_local_once(move || {
+                    LAYER_DRAG_HOSTS.with(|hosts| {
+                        let mut hosts = hosts.borrow_mut();
+                        let Some(host) = hosts.get_mut(&label_idle) else {
+                            return;
+                        };
+                        let Some(active) = host.active.as_mut() else {
+                            return;
+                        };
+                        if active.id == drag_id && active.commit_gen == commit_gen {
+                            active.disconnect_frame_handler();
+                            active.controller.acknowledge_commit();
+                        }
+                    });
+                });
+            }
+        };
+
+        if let Ok(gtk_window) = window.gtk_window() {
+            if let Some(clock) = gtk_window.frame_clock() {
+                let trigger_on_frame = trigger_ack.clone();
+                let label_frame = label.clone();
+                let handler_id = clock.connect_after_paint(move |_| {
+                    LAYER_DRAG_HOSTS.with(|hosts| {
+                        if let Some(active) = hosts
+                            .borrow_mut()
+                            .get_mut(&label_frame)
+                            .and_then(|host| host.active.as_mut())
+                        {
+                            if active.id == drag_id && active.commit_gen == commit_gen {
+                                active.disconnect_frame_handler();
+                            }
+                        }
+                    });
+                    trigger_on_frame();
+                });
+                LAYER_DRAG_HOSTS.with(|hosts| {
+                    if let Some(active) = hosts
+                        .borrow_mut()
+                        .get_mut(&label)
+                        .and_then(|host| host.active.as_mut())
+                    {
+                        if active.id == drag_id && active.commit_gen == commit_gen {
+                            active.disconnect_frame_handler();
+                            active.frame_handler = Some((clock.clone(), handler_id));
+                        } else {
+                            clock.disconnect(handler_id);
+                        }
+                    } else {
+                        clock.disconnect(handler_id);
+                    }
+                });
+                if let Some(surface) = gtk_window.window() {
+                    surface.invalidate_rect(Some(&gtk::gdk::Rectangle::new(0, 0, 1, 1)), false);
+                }
+                clock.request_phase(gtk::gdk::FrameClockPhase::PAINT);
+            }
+        }
+
+        // Safety fallback in case the compositor throttles frame callbacks.
+        gtk::glib::timeout_add_local_once(Duration::from_millis(32), move || {
+            trigger_ack();
+        });
+    }
+
+    fn process_layer_drag_motion(label: &str, surf_x: f64, surf_y: f64) -> bool {
+        let mut emit_move: Option<(WebviewWindow, i32, i32, bool)> = None;
+        let mut schedule_ack: Option<(u64, u64, WebviewWindow)> = None;
+        let mut stop_propagation = false;
+
+        LAYER_DRAG_HOSTS.with(|hosts| {
+            let mut hosts = hosts.borrow_mut();
+            let Some(host) = hosts.get_mut(label) else {
+                return;
+            };
+            host.latest_motion = Some((surf_x, surf_y));
+            let Some(active) = host.active.as_mut() else {
+                return;
+            };
+            let was_moved = active.controller.moved();
+            match active.controller.on_motion(surf_x, surf_y) {
+                super::LayerDragStep::Ignore => {
+                    stop_propagation = was_moved;
+                }
+                super::LayerDragStep::Move {
+                    left,
+                    top,
+                    started_now,
+                } => {
+                    stop_propagation = true;
+                    let scale = active.controller.scale();
+                    let (phys_x, phys_y) =
+                        super::LayerDragController::physical_from_logical(left, top, scale);
+                    if active.controller.has_pending_commit() {
+                        apply_layer_margin_logical(
+                            &active.window,
+                            left,
+                            top,
+                            scale,
+                            active.monitor_id.as_deref(),
+                        );
+                        active.commit_gen = active.commit_gen.wrapping_add(1);
+                        schedule_ack = Some((active.id, active.commit_gen, active.window.clone()));
+                    }
+                    emit_move = Some((active.window.clone(), phys_x, phys_y, started_now));
+                }
+            }
+        });
+
+        if let Some((drag_id, commit_gen, window)) = schedule_ack {
+            schedule_layer_drag_commit_ack(label.to_string(), drag_id, commit_gen, &window);
+        }
+        if let Some((window, x, y, _started_now)) = emit_move {
+            let _ = window.emit(
+                "lume://overlay-drag-move",
+                super::LayerDragMovePayload { x, y },
+            );
+        }
+        stop_propagation
+    }
+
+    fn end_layer_drag(label: &str, release_coords: Option<(f64, f64)>, cancelled: bool) -> bool {
+        let mut finish_emit: Option<(WebviewWindow, super::LayerDragEndPayload)> = None;
+        let mut was_moved = false;
+
+        LAYER_DRAG_HOSTS.with(|hosts| {
+            let mut hosts = hosts.borrow_mut();
+            let Some(host) = hosts.get_mut(label) else {
+                return;
+            };
+            let Some(mut active) = host.active.take() else {
+                return;
+            };
+            active.disconnect_frame_handler();
+            let (moved, x, y) = if cancelled {
+                let (moved, ox, oy) = active.controller.cancel();
+                if moved {
+                    let scale = active.controller.scale();
+                    let (ol, ot) = active.controller.origin_logical();
+                    apply_layer_margin_logical(
+                        &active.window,
+                        ol,
+                        ot,
+                        scale,
+                        active.monitor_id.as_deref(),
+                    );
+                }
+                (moved, ox, oy)
+            } else {
+                let before = active.controller.committed_logical();
+                let (moved, fx, fy) = active.controller.finish(release_coords);
+                let after = active.controller.committed_logical();
+                if moved && after != before {
+                    apply_layer_margin_logical(
+                        &active.window,
+                        after.0,
+                        after.1,
+                        active.controller.scale(),
+                        active.monitor_id.as_deref(),
+                    );
+                }
+                (moved, fx, fy)
+            };
+            was_moved = moved;
+            finish_emit = Some((
+                active.window,
+                super::LayerDragEndPayload {
+                    x,
+                    y,
+                    moved,
+                    cancelled,
+                },
+            ));
+        });
+
+        if let Some((window, payload)) = finish_emit {
+            let _ = window.emit("lume://overlay-drag-end", payload);
+        }
+        was_moved
+    }
+
+    fn install_layer_drag_hooks(window: &WebviewWindow) {
+        let label = window.label().to_string();
+        let already_installed = LAYER_DRAG_HOSTS.with(|hosts| {
+            hosts
+                .borrow()
+                .get(&label)
+                .is_some_and(|host| host.hooks_installed)
+        });
+        if already_installed {
+            return;
+        }
+        let label_for_install = label.clone();
+        let installed = window
+            .with_webview(move |webview| {
+                let widget = webview.inner();
+                let press_label = label_for_install.clone();
+                widget.connect_button_press_event(move |_, event| {
+                    if event.button() == 1 {
+                        let coords = event.position();
+                        LAYER_DRAG_HOSTS.with(|hosts| {
+                            let mut hosts = hosts.borrow_mut();
+                            let host = hosts.entry(press_label.clone()).or_default();
+                            host.button1_down = true;
+                            host.last_press = Some(coords);
+                            host.latest_motion = Some(coords);
+                        });
+                    }
+                    gtk::glib::Propagation::Proceed
+                });
+
+                let motion_label = label_for_install.clone();
+                widget.connect_motion_notify_event(move |_, event| {
+                    let coords = event.position();
+                    let button1_held = event
+                        .state()
+                        .contains(gtk::gdk::ModifierType::BUTTON1_MASK);
+                    let active_exists = LAYER_DRAG_HOSTS.with(|hosts| {
+                        hosts
+                            .borrow()
+                            .get(&motion_label)
+                            .is_some_and(|host| host.active.is_some())
+                    });
+                    if active_exists && !button1_held {
+                        LAYER_DRAG_HOSTS.with(|hosts| {
+                            if let Some(host) = hosts.borrow_mut().get_mut(&motion_label) {
+                                host.button1_down = false;
+                            }
+                        });
+                        end_layer_drag(&motion_label, Some(coords), false);
+                        return gtk::glib::Propagation::Proceed;
+                    }
+                    if process_layer_drag_motion(&motion_label, coords.0, coords.1) {
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                });
+
+                let release_label = label_for_install.clone();
+                widget.connect_button_release_event(move |_, event| {
+                    if event.button() == 1 {
+                        let coords = event.position();
+                        LAYER_DRAG_HOSTS.with(|hosts| {
+                            if let Some(host) = hosts.borrow_mut().get_mut(&release_label) {
+                                host.button1_down = false;
+                            }
+                        });
+                        if end_layer_drag(&release_label, Some(coords), false) {
+                            return gtk::glib::Propagation::Stop;
+                        }
+                    }
+                    gtk::glib::Propagation::Proceed
+                });
+
+                let broken_label = label_for_install.clone();
+                widget.connect_grab_broken_event(move |_, _| {
+                    LAYER_DRAG_HOSTS.with(|hosts| {
+                        if let Some(host) = hosts.borrow_mut().get_mut(&broken_label) {
+                            host.button1_down = false;
+                        }
+                    });
+                    end_layer_drag(&broken_label, None, true);
+                    gtk::glib::Propagation::Proceed
+                });
+            })
+            .is_ok();
+
+        if installed {
+            LAYER_DRAG_HOSTS.with(|hosts| {
+                hosts.borrow_mut().entry(label).or_default().hooks_installed = true;
+            });
+        }
+    }
+
+    pub fn begin_layer_drag(window: &WebviewWindow, config: super::LayerDragConfig) -> bool {
+        let label = window.label().to_string();
+        if !is_layer_window_label(&label) {
+            return false;
+        }
+        install_layer_drag_hooks(window);
+        let scale = resolve_layer_scale(window, config.monitor_id.as_deref());
+        let (origin_x, origin_y) =
+            layer_position(window).unwrap_or((config.origin_x, config.origin_y));
+
+        let mut immediate_motion: Option<(f64, f64)> = None;
+        let started = LAYER_DRAG_HOSTS.with(|hosts| {
+            let mut hosts = hosts.borrow_mut();
+            let host = hosts.entry(label.clone()).or_default();
+            if !host.button1_down {
+                return false;
+            }
+            if let Some(mut previous) = host.active.take() {
+                previous.disconnect_frame_handler();
+            }
+            let (grab_x, grab_y) = host.last_press.unwrap_or((config.grab_x, config.grab_y));
+            host.next_drag_id = host.next_drag_id.wrapping_add(1);
+            let drag_id = host.next_drag_id;
+            host.active = Some(ActiveLayerDrag {
+                id: drag_id,
+                window: window.clone(),
+                controller: super::LayerDragController::new(
+                    origin_x,
+                    origin_y,
+                    grab_x,
+                    grab_y,
+                    config.min_x,
+                    config.max_x,
+                    config.min_y,
+                    config.max_y,
+                    scale,
+                ),
+                monitor_id: config.monitor_id,
+                commit_gen: 0,
+                frame_handler: None,
+            });
+            immediate_motion = host.latest_motion;
+            true
+        });
+
+        if started {
+            if let Some((mx, my)) = immediate_motion {
+                process_layer_drag_motion(&label, mx, my);
+            }
+        }
+        started
+    }
+
     fn rounded_window_region(width: i32, height: i32, radius: i32) -> gtk::cairo::Region {
         let radius = radius.clamp(0, width.min(height) / 2);
         let radius_squared = f64::from(radius * radius);
@@ -634,6 +1079,13 @@ mod linux {
 
     pub fn forget_window(label: &str) {
         destroy_workflow_connectors(label);
+        LAYER_DRAG_HOSTS.with(|hosts| {
+            if let Some(mut host) = hosts.borrow_mut().remove(label) {
+                if let Some(mut active) = host.active.take() {
+                    active.disconnect_frame_handler();
+                }
+            }
+        });
         if let Ok(mut monitors) = layer_monitors().lock() {
             monitors.remove(label);
         }
@@ -903,14 +1355,18 @@ mod linux {
         position_x: Option<i32>,
         position_y: Option<i32>,
     ) -> bool {
-        configure_layer(
+        let configured = configure_layer(
             window,
             show_over_fullscreen,
             monitor_id,
             position_x,
             position_y,
             "lume",
-        )
+        );
+        if configured {
+            install_layer_drag_hooks(window);
+        }
+        configured
     }
 
     pub fn configure_terminal(
@@ -1141,6 +1597,238 @@ mod linux {
         let lume_uses_xwayland =
             std::env::var("LUME_LINUX_BACKEND").ok().as_deref() == Some("xwayland-fallback");
         session_is_x11 || lume_uses_xwayland
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerDragConfig {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub grab_x: f64,
+    pub grab_y: f64,
+    pub min_x: i32,
+    pub max_x: i32,
+    pub min_y: i32,
+    pub max_y: i32,
+    pub monitor_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct LayerDragMovePayload {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct LayerDragEndPayload {
+    pub x: i32,
+    pub y: i32,
+    pub moved: bool,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerDragBounds {
+    pub min_left: i32,
+    pub max_left: i32,
+    pub min_top: i32,
+    pub max_top: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerDragStep {
+    Ignore,
+    Move {
+        left: i32,
+        top: i32,
+        started_now: bool,
+    },
+}
+
+/// Wayland `zwlr_layer_surface_v1` drag state machine.
+///
+/// On native Wayland (such as COSMIC), `wl_pointer::motion` only delivers
+/// surface-local coordinates relative to the moving layer surface. Computing
+/// `origin + (screenX - startX)` therefore teleports the surface back toward
+/// its origin whenever the compositor moves the surface under the cursor.
+/// Instead, this controller tracks the last compositor-committed logical margin
+/// and gates each step behind a Wayland compositor sync barrier so every motion
+/// event is resolved against the exact margin the compositor used to compute it.
+#[derive(Clone, Debug)]
+pub struct LayerDragController {
+    grab_x: f64,
+    grab_y: f64,
+    origin_left: i32,
+    origin_top: i32,
+    committed_left: i32,
+    committed_top: i32,
+    pending_target: Option<(i32, i32)>,
+    bounds: LayerDragBounds,
+    scale: f64,
+    moved: bool,
+    threshold: f64,
+}
+
+impl LayerDragController {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        origin_x_phys: i32,
+        origin_y_phys: i32,
+        grab_x: f64,
+        grab_y: f64,
+        min_x_phys: i32,
+        max_x_phys: i32,
+        min_y_phys: i32,
+        max_y_phys: i32,
+        scale: f64,
+    ) -> Self {
+        let scale = scale.max(1.0);
+        let to_logical = |value: i32| (f64::from(value) / scale).round() as i32;
+        let min_left = to_logical(min_x_phys).max(0);
+        let max_left = to_logical(max_x_phys).max(min_left);
+        let min_top = to_logical(min_y_phys).max(0);
+        let max_top = to_logical(max_y_phys).max(min_top);
+        let origin_left = to_logical(origin_x_phys).clamp(min_left, max_left);
+        let origin_top = to_logical(origin_y_phys).clamp(min_top, max_top);
+        Self {
+            grab_x,
+            grab_y,
+            origin_left,
+            origin_top,
+            committed_left: origin_left,
+            committed_top: origin_top,
+            pending_target: None,
+            bounds: LayerDragBounds {
+                min_left,
+                max_left,
+                min_top,
+                max_top,
+            },
+            scale,
+            moved: false,
+            threshold: 3.0,
+        }
+    }
+
+    pub fn physical_from_logical(left: i32, top: i32, scale: f64) -> (i32, i32) {
+        let scale = scale.max(1.0);
+        (
+            (f64::from(left) * scale).round() as i32,
+            (f64::from(top) * scale).round() as i32,
+        )
+    }
+
+    pub fn moved(&self) -> bool {
+        self.moved
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub fn has_pending_commit(&self) -> bool {
+        self.pending_target.is_some()
+    }
+
+    pub fn origin_logical(&self) -> (i32, i32) {
+        (self.origin_left, self.origin_top)
+    }
+
+    pub fn committed_logical(&self) -> (i32, i32) {
+        (self.committed_left, self.committed_top)
+    }
+
+    pub fn on_motion(&mut self, surf_x: f64, surf_y: f64) -> LayerDragStep {
+        if self.pending_target.is_some() {
+            return LayerDragStep::Ignore;
+        }
+        let dx = surf_x - self.grab_x;
+        let dy = surf_y - self.grab_y;
+        if !self.moved && dx.hypot(dy) < self.threshold {
+            return LayerDragStep::Ignore;
+        }
+        let next_left = (self.committed_left + dx.round() as i32)
+            .clamp(self.bounds.min_left, self.bounds.max_left);
+        let next_top = (self.committed_top + dy.round() as i32)
+            .clamp(self.bounds.min_top, self.bounds.max_top);
+        let started_now = !self.moved;
+        self.moved = true;
+        if next_left == self.committed_left && next_top == self.committed_top {
+            if started_now {
+                return LayerDragStep::Move {
+                    left: next_left,
+                    top: next_top,
+                    started_now: true,
+                };
+            }
+            return LayerDragStep::Ignore;
+        }
+        self.pending_target = Some((next_left, next_top));
+        LayerDragStep::Move {
+            left: next_left,
+            top: next_top,
+            started_now,
+        }
+    }
+
+    pub fn acknowledge_commit(&mut self) {
+        if let Some((left, top)) = self.pending_target.take() {
+            self.committed_left = left;
+            self.committed_top = top;
+        }
+    }
+
+    pub fn finish(&mut self, release_coords: Option<(f64, f64)>) -> (bool, i32, i32) {
+        if let Some((left, top)) = self.pending_target.take() {
+            self.committed_left = left;
+            self.committed_top = top;
+        } else if self.moved {
+            if let Some((rx, ry)) = release_coords {
+                let dx = (rx - self.grab_x).round() as i32;
+                let dy = (ry - self.grab_y).round() as i32;
+                self.committed_left = (self.committed_left + dx)
+                    .clamp(self.bounds.min_left, self.bounds.max_left);
+                self.committed_top = (self.committed_top + dy)
+                    .clamp(self.bounds.min_top, self.bounds.max_top);
+            }
+        }
+        let (x, y) =
+            Self::physical_from_logical(self.committed_left, self.committed_top, self.scale);
+        (self.moved, x, y)
+    }
+
+    pub fn cancel(&self) -> (bool, i32, i32) {
+        let (x, y) = Self::physical_from_logical(self.origin_left, self.origin_top, self.scale);
+        (self.moved, x, y)
+    }
+}
+
+pub fn is_layer_window_label(label: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::is_layer_window_label(label)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = label;
+        false
+    }
+}
+
+pub fn begin_layer_drag(window: &tauri::WebviewWindow, config: LayerDragConfig) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::begin_layer_drag(window, config)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (window, config);
+        false
     }
 }
 
@@ -1822,6 +2510,88 @@ mod tests {
         assert!(!is_overlay_window_label("workspace"));
         assert!(!is_overlay_window_label("workspace-abc"));
         assert!(!is_overlay_window_label("mainframe"));
+    }
+
+    #[test]
+    fn layer_drag_tracks_cursor_right_and_left_without_teleporting() {
+        // Simulate a 1920x1080 Wayland output with the 78x44 Orb starting at (900, 44).
+        // The user grabs the Orb at surface-local (40, 22), i.e. global cursor (940, 66).
+        let mut controller = LayerDragController::new(900, 44, 40.0, 22.0, 0, 1842, 0, 1036, 1.0);
+        let mut compositor_x = 900;
+        let mut compositor_y = 44;
+
+        // Drag smoothly rightward to global cursor x = 1340 (+400px right), then back left to 540.
+        for global_x in [960, 1040, 1180, 1340, 1200, 900, 540] {
+            let surf_x = f64::from(global_x - compositor_x);
+            let surf_y = f64::from(66 - compositor_y);
+            match controller.on_motion(surf_x, surf_y) {
+                LayerDragStep::Move { left, top, .. } => {
+                    assert_eq!(
+                        left,
+                        global_x - 40,
+                        "Orb must track the cursor 1:1 without teleporting back toward origin"
+                    );
+                    assert_eq!(top, 44);
+                    // Simulate stale pre-commit motion events arriving before compositor ack.
+                    assert_eq!(
+                        controller.on_motion(surf_x + 5.0, surf_y),
+                        LayerDragStep::Ignore,
+                        "stale events before compositor commit must not double-count delta"
+                    );
+                    compositor_x = left;
+                    compositor_y = top;
+                    controller.acknowledge_commit();
+                }
+                LayerDragStep::Ignore => panic!("expected move for global_x={global_x}"),
+            }
+        }
+
+        let (moved, final_x, final_y) = controller.finish(Some((40.0, 22.0)));
+        assert!(moved);
+        assert_eq!((final_x, final_y), (500, 44));
+    }
+
+    #[test]
+    fn layer_drag_preserves_clicks_below_threshold_and_supports_hidpi_and_cancel() {
+        let mut click = LayerDragController::new(1800, 88, 39.0, 22.0, 0, 3684, 0, 2072, 2.0);
+        assert_eq!(click.on_motion(40.5, 22.5), LayerDragStep::Ignore);
+        assert_eq!(click.finish(Some((40.5, 22.5))), (false, 1800, 88));
+
+        // HiDPI scale=2: origin physical (1800, 88) -> logical (900, 44).
+        let mut hidpi = LayerDragController::new(1800, 88, 40.0, 22.0, 0, 3684, 0, 2072, 2.0);
+        assert_eq!(
+            hidpi.on_motion(90.0, 72.0),
+            LayerDragStep::Move {
+                left: 950,
+                top: 94,
+                started_now: true,
+            }
+        );
+        hidpi.acknowledge_commit();
+        // Cancel restores exact physical origin.
+        assert_eq!(hidpi.cancel(), (true, 1800, 88));
+
+        // Clamping against the left edge must not get stuck with pending commit.
+        let mut clamped = LayerDragController::new(0, 44, 40.0, 22.0, 0, 1842, 0, 1036, 1.0);
+        assert_eq!(
+            clamped.on_motion(-10.0, 22.0),
+            LayerDragStep::Move {
+                left: 0,
+                top: 44,
+                started_now: true,
+            }
+        );
+        assert!(!clamped.has_pending_commit());
+        assert_eq!(clamped.on_motion(-20.0, 22.0), LayerDragStep::Ignore);
+        // Pulling right away from the clamped edge moves immediately without needing an ack.
+        assert_eq!(
+            clamped.on_motion(80.0, 22.0),
+            LayerDragStep::Move {
+                left: 40,
+                top: 44,
+                started_now: false,
+            }
+        );
     }
 
     #[cfg(target_os = "linux")]

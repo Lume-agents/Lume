@@ -25,6 +25,7 @@
     servers = [],
     agent,
     cwd = null,
+    sessionId = null,
     loading = false,
     language = "en",
     onRefresh,
@@ -33,6 +34,7 @@
     servers: McpServer[];
     agent: string;
     cwd?: string | null;
+    sessionId?: string | null;
     loading?: boolean;
     language?: Language;
     onRefresh?: () => void;
@@ -88,7 +90,7 @@
   async function handleLogin(server: McpServer, event?: Event) {
     event?.stopPropagation();
     try {
-      await beginMcpLogin(agent, server.name, cwd);
+      await beginMcpLogin(agent, server.name, cwd, sessionId);
     } catch (error) {
       onError?.(String(error));
     }
@@ -98,7 +100,7 @@
     if (busyKey) return;
     busyKey = `logout:${key}`;
     try {
-      const res = await performMcpLogout(agent, server.name, cwd);
+      const res = await performMcpLogout(agent, server.name, cwd, sessionId);
       if (!res.ok) {
         onError?.(res.message || tr("Could not sign out of this MCP server.", "Não foi possível sair deste servidor MCP."));
       } else {
@@ -138,7 +140,7 @@
     if (busyKey) return;
     busyKey = `toggle:${key}`;
     try {
-      const res = await performMcpToggle(agent, server.name, server.status === "disabled", cwd);
+      const res = await performMcpToggle(agent, server.name, server.status === "disabled", cwd, sessionId);
       if (!res.ok) {
         onError?.(res.message || tr("Could not update this MCP server.", "Não foi possível atualizar este servidor MCP."));
       } else {

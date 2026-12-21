@@ -61,12 +61,16 @@
   import { hasOpenWorkspacePane, resolveLiveResumableSession, resolveWorkspaceSessionId, type WorkspaceSessionReference } from "$lib/sessionIdentity";
   import { noteSubagentInteraction, parentWaitingForSubagents, subagentsForSession } from "$lib/workspaceAgents";
   import { WorkspaceStartup } from "$lib/workspaceStartup";
+  import { openPaneAlongside } from "$lib/workspacePaneLayout";
   import { sidebarGroupsKey } from "$lib/sidebarGroups";
   import { keepInView } from "$lib/keepInView";
   import { defaultComposerTriggers, normalizeComposerTriggers, validateComposerTriggers, type ComposerTriggerKey } from "$lib/composerTriggers";
   import type { PromptJumpRequest, PromptJumpTarget } from "$lib/tokenUsage";
   import WorkspaceNotes from "$lib/WorkspaceNotes.svelte";
-  import type { SessionNote } from "$lib/domain";
+  import WorkspaceAutomations from "$lib/WorkspaceAutomations.svelte";
+  import CommandPalette from "$lib/CommandPalette.svelte";
+  import type { PaletteCommand } from "$lib/commandPalette";
+  import type { GlobalMessageHit, SessionNote, WorkspaceFileHit } from "$lib/domain";
   import type { AgentKind, CompanionStatus, ContextCompactionSettings as ContextCompactionConfig, ExternalAgentPlugin, IntegrationDiagnostic, IntegrationStatus, InternalService, MobileGatewayStatus, MobilePairingOffer, MobileScope, PairedDevice, PendingPairRequest, Preferences, ResumableSession, WorkflowGroupDefinition, WorkflowRole, WorkflowRoleContract, WorkflowRun } from "$lib/domain";
   import type { ExternalWriterConflict, HubSession } from "$lib/hubProtocol";
   import type { Language } from "$lib/i18n";
@@ -96,6 +100,7 @@
     loadOverlayPosition,
     loadPairedDevices,
     loadPreferences,
+    openWorkspaceFile,
     markWorkspaceFrontendReady,
     reportWorkspaceFrontendFailure,
     loadVscodeStatus,
@@ -329,6 +334,9 @@
   let boardOpen = $state(false);
   let extensionsOpen = $state(false);
   let notesOpen = $state(false);
+  let automationsOpen = $state(false);
+  let paletteOpen = $state(false);
+  let automationBanners = $state<SystemBannerItem[]>([]);
   // A prompt a chat should scroll to; the pane showing that session handles it.
   let promptJumpRequest = $state<PromptJumpRequest | null>(null);
   let promptJumpNonce = 0;
@@ -337,8 +345,8 @@
   }
   let activeTour = $state<"workspace" | "board" | null>(null);
   let boardTourTimer = 0;
-  // The board and the extensions take over the stage: the chats, inspector and review step aside.
-  const stageTakeover = $derived(boardOpen || extensionsOpen || notesOpen);
+  // The board, extensions, notes and automations take over the stage: the chats, inspector and review step aside.
+  const stageTakeover = $derived(boardOpen || extensionsOpen || notesOpen || automationsOpen);
   let boardMounted = $state(false);
   let inspectorSection = $state<"session" | "repository">("session");
   let reviewOpen = $state(false);
@@ -989,7 +997,7 @@
   }
 
   const systemBanners = $derived.by<SystemBannerItem[]>(() => {
-    const items: SystemBannerItem[] = [...remoteAuthBanners, ...pairRequestBanners];
+    const items: SystemBannerItem[] = [...automationBanners, ...remoteAuthBanners, ...pairRequestBanners];
     if (settingsError) items.push({ id: "settings-error", message: settingsError, tone: "error", onDismiss: () => { settingsError = ""; } });
     if (shortcutRegistrationError) items.push({
       id: "shortcut-registration-error",
@@ -1599,6 +1607,21 @@
     if (target) selectSession(target);
   }
 
+  function openSessionAlongside(sessionId: string, sourceSessionId?: string) {
+    if (!sessions.some((item) => item.id === sessionId)) return;
+    const previous = currentPaneIds();
+    const next = openPaneAlongside(previous, sessionId, sourceSessionId ?? focusedPaneId);
+    [primaryId, secondaryId, tertiaryId] = [next[0] ?? null, next[1] ?? null, next[2] ?? null];
+    if (previous.length < 2 && next.length === 2) splitRatio = 0.5;
+    if (previous.length < 3 && next.length === 3) {
+      splitRatio = 0.5;
+      tertiaryRatio = 0.34;
+    }
+    focusedPaneId = sessionId;
+    maximizedPaneId = null;
+    persistWorkspaceLayout();
+  }
+
   async function saveHandoffAsWorkflow(sourceSessionId: string, targetSessionId: string) {
     const source = sessions.find((item) => item.id === sourceSessionId);
     const target = sessions.find((item) => item.id === targetSessionId);
@@ -2174,6 +2197,7 @@
       boardMounted = true;
       extensionsOpen = false;
       notesOpen = false;
+      automationsOpen = false;
     }
     try { localStorage.setItem("lume:workflow-board:open", String(open)); }
     catch { /* Opening the board is still available when storage is disabled. */ }
@@ -2243,6 +2267,8 @@
     else { if (boardOpen) showWorkflowBoard(false); enterTourDemo(); }
     if (extensionsOpen) showExtensions(false);
     if (notesOpen) showNotes(false);
+    if (automationsOpen) showAutomations(false);
+    if (paletteOpen) paletteOpen = false;
     if (settingsOpen) closeSettings();
     headerControl = null;
     launcherOpen = false;
@@ -2251,13 +2277,234 @@
   function showExtensions(open: boolean) {
     finishSidebarSessionDrag();
     extensionsOpen = open;
-    if (open) { showWorkflowBoard(false); notesOpen = false; }
+    if (open) { showWorkflowBoard(false); notesOpen = false; automationsOpen = false; }
   }
 
   function showNotes(open: boolean) {
     finishSidebarSessionDrag();
-    if (open) { showWorkflowBoard(false); extensionsOpen = false; }
+    if (open) { showWorkflowBoard(false); extensionsOpen = false; automationsOpen = false; }
     notesOpen = open;
+  }
+
+  function showAutomations(open: boolean) {
+    finishSidebarSessionDrag();
+    if (open) { showWorkflowBoard(false); extensionsOpen = false; notesOpen = false; }
+    automationsOpen = open;
+  }
+
+  const paletteProjectDirectories = $derived.by(() => {
+    const dirs: string[] = [];
+    const seen = new Set<string>();
+    const add = (dir?: string | null) => {
+      const value = dir?.trim();
+      if (!value || seen.has(value)) return;
+      seen.add(value);
+      dirs.push(value);
+    };
+    add(focusedSession?.workingDirectory);
+    for (const session of orderedSessions) {
+      if (!session.remote) add(session.workingDirectory);
+    }
+    return dirs;
+  });
+
+  const paletteCommands = $derived.by<PaletteCommand[]>(() => {
+    const items: PaletteCommand[] = [
+      {
+        id: "open-automations",
+        title: tr("Open Automations (Scheduled Tasks)", "Abrir Automações (Tarefas agendadas)"),
+        subtitle: tr("Schedule recurring prompts & Mobile alerts", "Agendar prompts recorrentes e alertas no Mobile"),
+        keywords: ["schedule", "cron", "agenda", "agendar", "automacao", "tarefa", "recorrente"],
+        icon: "clock",
+      },
+      {
+        id: "open-notes",
+        title: tr("Open Notes & Plans", "Abrir Notas e Planos"),
+        subtitle: tr("Browse saved notes and markdown plans", "Navegar por notas e planos salvos"),
+        keywords: ["notes", "notas", "plan", "plano", "markdown"],
+        icon: "note",
+      },
+      {
+        id: "open-board",
+        title: tr("Open Workflow Board", "Abrir Board de Workflow"),
+        subtitle: tr("Chain agents in automated multi-step flows", "Encadear agentes em fluxos automatizados"),
+        keywords: ["workflow", "board", "pipeline", "fluxo"],
+        icon: "split",
+      },
+      {
+        id: "open-extensions",
+        title: tr("Open Extensions & MCP", "Abrir Extensões e MCP"),
+        subtitle: tr("Manage plugins, skills and MCP servers", "Gerenciar plugins, skills e servidores MCP"),
+        keywords: ["extensions", "extensoes", "mcp", "plugin", "skill"],
+        icon: "plug",
+      },
+      {
+        id: "open-remote-computers",
+        title: tr("Remote Computers (LAN / Relay)", "Computadores Remotos (LAN / Relay)"),
+        subtitle: tr("Pair, authenticate and launch sessions on other PCs", "Parear, autenticar e abrir sessões em outros PCs"),
+        keywords: ["remote", "remoto", "node", "relay", "lan", "pc", "computador"],
+        icon: "server",
+      },
+      {
+        id: "open-settings",
+        title: tr("Workspace Settings", "Ajustes do Workspace"),
+        subtitle: tr("Theme, triggers, compaction, shortcuts and Mobile", "Tema, gatilhos, compactação, atalhos e Mobile"),
+        keywords: ["settings", "config", "ajustes", "preferencias"],
+        icon: "settings",
+      },
+      {
+        id: "toggle-theme",
+        title: darkMode ? tr("Switch to Light Mode", "Mudar para modo claro") : tr("Switch to Dark Mode", "Mudar para modo escuro"),
+        subtitle: tr("Toggle Workspace appearance", "Alternar aparência do Workspace"),
+        keywords: ["theme", "tema", "dark", "light", "escuro", "claro"],
+        icon: "bolt",
+      },
+      {
+        id: "toggle-inspector",
+        title: inspectorOpen ? tr("Hide Inspector", "Ocultar Inspector") : tr("Show Inspector", "Mostrar Inspector"),
+        subtitle: tr("Session details, files and git repository", "Detalhes da sessão, arquivos e repositório git"),
+        keywords: ["inspector", "git", "repository", "arquivos"],
+        icon: "inspector",
+      },
+      {
+        id: "toggle-sidebar",
+        title: sidebarCollapsed ? tr("Expand Sidebar", "Expandir barra lateral") : tr("Collapse Sidebar", "Recolher barra lateral"),
+        subtitle: tr("Show or hide the agents list", "Mostrar ou ocultar a lista de agentes"),
+        keywords: ["sidebar", "barra", "lateral"],
+        icon: "columns",
+      },
+      {
+        id: "reload-agents",
+        title: tr("Reload Agents", "Recarregar agentes"),
+        subtitle: tr("Refresh active sessions and remote computers", "Atualizar sessões ativas e computadores remotos"),
+        keywords: ["reload", "refresh", "recarregar", "atualizar"],
+        icon: "refresh",
+      },
+      {
+        id: "return-orb",
+        title: tr("Return to Orb", "Voltar ao Orb"),
+        subtitle: tr("Switch back to compact floating Orb mode", "Voltar para o modo compacto do Orb"),
+        keywords: ["orb", "compact", "flutuante"],
+        icon: "orb",
+      },
+    ];
+
+    if (focusedSession) {
+      items.unshift({
+        id: "open-review",
+        title: tr("Open Review Center", "Abrir Central de Revisão"),
+        subtitle: `${sessionName(focusedSession)} · ${focusedSession.project}`,
+        keywords: ["review", "revisao", "diff", "alteracoes"],
+        icon: "diff",
+      });
+    }
+
+    for (const integration of integrations.filter((item) => item.installed && item.canLaunch)) {
+      items.push({
+        id: `launch:${integration.kind}`,
+        title: tr(`New ${integration.label} chat`, `Novo chat ${integration.label}`),
+        subtitle: tr("Choose a project folder and start a session", "Escolher uma pasta e iniciar uma sessão"),
+        keywords: ["new", "novo", "chat", "session", "sessao", integration.label, integration.kind],
+        icon: "plus",
+        agent: integration.kind === "claude" ? "claude_code" : integration.kind,
+      });
+    }
+
+    return items;
+  });
+
+  function openPalette() {
+    if (!integrations.length) {
+      void loadIntegrationStatuses()
+        .then((list) => { integrations = list; })
+        .catch(() => undefined);
+    }
+    paletteOpen = true;
+  }
+
+  function closeStageOverlays() {
+    if (boardOpen) showWorkflowBoard(false);
+    if (extensionsOpen) showExtensions(false);
+    if (notesOpen) showNotes(false);
+    if (automationsOpen) showAutomations(false);
+  }
+
+  function handlePaletteChat(session: HubSession, beside: boolean) {
+    closeStageOverlays();
+    if (beside) openSessionAlongside(session.id);
+    else selectSession(session);
+  }
+
+  function handlePaletteMessage(hit: GlobalMessageHit) {
+    closeStageOverlays();
+    const target =
+      (hit.sessionId ? sessions.find((item) => item.id === hit.sessionId) : null)
+      ?? (hit.nativeSessionId ? sessions.find((item) => item.nativeSessionId === hit.nativeSessionId) : null);
+    if (target) {
+      selectSession(target);
+      if (hit.id.startsWith("live:")) {
+        const parts = hit.id.split(":");
+        const activityId = parts.slice(2).join(":");
+        if (activityId) requestPromptJump(target.id, { activityId });
+      }
+    }
+  }
+
+  function handlePaletteNote(note: SessionNote) {
+    const linked = noteSession(note);
+    if (linked) {
+      openNoteLink(note);
+    } else {
+      showNotes(true);
+    }
+  }
+
+  function handlePaletteFile(file: WorkspaceFileHit) {
+    void openWorkspaceFile(file.directory, file.path).catch((reason) => {
+      settingsError = String(reason).replace(/^Error:\s*/, "");
+    });
+  }
+
+  function handlePaletteCommand(commandId: string) {
+    if (commandId.startsWith("launch:")) {
+      const kind = commandId.slice("launch:".length) as IntegrationStatus["kind"];
+      void startSession(kind);
+      return;
+    }
+    switch (commandId) {
+      case "open-automations": showAutomations(true); break;
+      case "open-notes": showNotes(true); break;
+      case "open-board": showWorkflowBoard(true); break;
+      case "open-extensions": showExtensions(true); break;
+      case "open-review":
+        closeStageOverlays();
+        openReview();
+        break;
+      case "open-remote-computers":
+        openSettings();
+        setSettingsSectionOpen("remoteComputers", true);
+        break;
+      case "open-settings": openSettings(); break;
+      case "toggle-theme": void updatePreference("darkMode", !darkMode); break;
+      case "toggle-inspector":
+        closeStageOverlays();
+        toggleInspector();
+        break;
+      case "toggle-sidebar": void toggleSidebar(); break;
+      case "reload-agents": void reloadAgents(); break;
+      case "return-orb": void returnToOrb(); break;
+    }
+  }
+
+  function handlePaletteComputer(computerId: string) {
+    const remoteSession = orderedSessions.find((session) => session.remote?.computerId === computerId);
+    if (remoteSession) {
+      closeStageOverlays();
+      selectSession(remoteSession);
+    } else {
+      openSettings();
+      setSettingsSectionOpen("remoteComputers", true);
+    }
   }
 
   /** The chat a note was saved from, if it is still in the workspace. */
@@ -2897,6 +3144,21 @@
     const handleWorkspaceKeydown = (event: KeyboardEvent) => {
       // The tour owns the keyboard while it is open.
       if (activeTour) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (paletteOpen) paletteOpen = false;
+        else openPalette();
+        return;
+      }
+      if (paletteOpen) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          paletteOpen = false;
+        }
+        return;
+      }
       if (boardOpen && !settingsOpen && !launcherOpen && !sessionContextMenu && !headerControl && !searchOpen) return;
       if (event.key === "Escape" && (settingsOpen || launcherOpen || sessionContextMenu || headerControl || searchOpen)) {
         event.preventDefault();
@@ -3131,6 +3393,18 @@
           preferences = payload;
           language = payload.language;
         })),
+        startup.subscribe(() => listen<{ taskId: string; taskName: string; status: string; summary: string; sessionId?: string | null; occurredAt: number }>("lume://scheduled-task-triggered", ({ payload }) => {
+          const id = `automation:${payload.taskId}:${payload.occurredAt}`;
+          const tone = payload.status === "failed" ? ("error" as const) : ("success" as const);
+          const message = `${payload.taskName}: ${payload.summary}`;
+          automationBanners = [{
+            id,
+            message,
+            tone,
+            duration: 8_000,
+            onDismiss: () => { automationBanners = automationBanners.filter((item) => item.id !== id); },
+          }, ...automationBanners.filter((item) => item.id !== id)].slice(0, 3);
+        })),
       ]);
       if (!startup.active) return;
       const remoteAuthRevisionAtRequest = remoteAuthRevision;
@@ -3228,9 +3502,10 @@
       </div>
     <div class:expanded={headerControl !== null} class="header-selectors">
         <button class:active={extensionsOpen} class="inspector-button" data-tour="extensions" type="button" title={tr("Extensions", "Extensões")} aria-label={tr("Extensions", "Extensões")} aria-pressed={extensionsOpen} onclick={() => showExtensions(!extensionsOpen)}><WorkspaceHeaderIcon name="extensions" size={22} /></button>
-        <button class:active={inspectorOpen && !stageTakeover} class="inspector-button" data-tour="inspector" type="button" title={tr("Toggle inspector", "Alternar inspector")} aria-label={tr("Toggle inspector", "Alternar inspector")} aria-pressed={inspectorOpen && !stageTakeover} onclick={() => { if (stageTakeover) { showWorkflowBoard(false); showExtensions(false); showNotes(false); if (!inspectorOpen) toggleInspector(); } else toggleInspector(); }}><WorkspaceHeaderIcon name="inspector" size={23} /></button>
+        <button class:active={inspectorOpen && !stageTakeover} class="inspector-button" data-tour="inspector" type="button" title={tr("Toggle inspector", "Alternar inspector")} aria-label={tr("Toggle inspector", "Alternar inspector")} aria-pressed={inspectorOpen && !stageTakeover} onclick={() => { if (stageTakeover) { showWorkflowBoard(false); showExtensions(false); showNotes(false); showAutomations(false); if (!inspectorOpen) toggleInspector(); } else toggleInspector(); }}><WorkspaceHeaderIcon name="inspector" size={23} /></button>
         <button class:active={boardOpen} class="inspector-button" data-tour="board" type="button" title={tr("Workflow board", "Board de workflow")} aria-label={tr("Workflow board", "Board de workflow")} aria-pressed={boardOpen} onclick={() => showWorkflowBoard(!boardOpen)}><WorkspaceHeaderIcon name="workflow" size={22} /></button>
         <button class:active={notesOpen} class="inspector-button" type="button" title={tr("Notes", "Notas")} aria-label={tr("Notes", "Notas")} aria-pressed={notesOpen} onclick={() => showNotes(!notesOpen)}><WorkspaceHeaderIcon name="notes" size={22} /></button>
+        <button class:active={automationsOpen} class="inspector-button" type="button" title={tr("Automations (Scheduled tasks)", "Automações (Tarefas agendadas)")} aria-label={tr("Automations", "Automações")} aria-pressed={automationsOpen} onclick={() => showAutomations(!automationsOpen)}><WorkspaceHeaderIcon name="automations" size={22} /></button>
       {#if headerControl === null}
       <div class="header-utilities">
         <button class:active={settingsOpen} class="settings-button" data-tour="settings" type="button" title={tr("Workspace settings", "Ajustes do Workspace")} aria-label={tr("Workspace settings", "Ajustes do Workspace")} aria-expanded={settingsOpen} onclick={() => settingsOpen ? closeSettings() : void openSettings()}><WorkspaceHeaderIcon name="settings" size={22} /></button>
@@ -3252,6 +3527,7 @@
         </div>
       {/if}
       <div class="heading-actions" inert={searchOpen}>
+      {#if !sidebarCollapsed}<button class="palette-trigger" type="button" aria-label={tr("Command palette (Ctrl+K)", "Paleta de comandos (Ctrl+K)")} title={tr("Global search & commands · Ctrl+K", "Busca global e comandos · Ctrl+K")} onclick={openPalette}><kbd>Ctrl+K</kbd></button>{/if}
       {#if !sidebarCollapsed}<button class="heading-icon" type="button" aria-label={tr("New group", "Novo grupo")} title={tr("New group", "Novo grupo")} onclick={createSidebarGroup}><LumeIcon name="folder-plus" size={18} /></button>{/if}
       <button class="heading-icon refresh-agents" class:spinning={reloadingAgents} type="button" disabled={reloadingAgents} aria-label={tr("Reload agents", "Recarregar agentes")} title={tr("Reload agents", "Recarregar agentes")} onclick={() => void reloadAgents()}><LumeIcon name="refresh" size={15} /></button>
       <div class="session-launcher" data-tour="new-chat" bind:this={launcherRoot}>
@@ -4098,9 +4374,16 @@
           workflow={activeWorkflowStep(maximizedSession)}
           onWorkflowAction={runWorkflowStripAction}
           onOpenWorkflow={(groupId) => openWorkflowOnBoard(groupId)}
+          availableSessions={sessions}
           composerTriggers={resolvedComposerTriggers}
           contextCompaction={resolvedContextCompaction}
           onUpdateContextCompaction={updateContextCompaction}
+          {draggingSessionId}
+          onComposerDragOver={handleComposerDragOver}
+          onDropSessionMention={finishSidebarSessionDrag}
+          onOpenSession={openMentionedSession}
+          onOpenSessionAlongside={(targetId) => openSessionAlongside(targetId, maximizedSession.id)}
+          onSaveHandoffWorkflow={saveHandoffAsWorkflow}
         />
       {/key}
     {:else if primary}
@@ -4132,6 +4415,7 @@
           onComposerDragOver={handleComposerDragOver}
           onDropSessionMention={finishSidebarSessionDrag}
           onOpenSession={openMentionedSession}
+          onOpenSessionAlongside={(targetId) => openSessionAlongside(targetId, primary.id)}
           onSaveHandoffWorkflow={saveHandoffAsWorkflow}
         />
       {/key}
@@ -4183,6 +4467,7 @@
           onComposerDragOver={handleComposerDragOver}
           onDropSessionMention={finishSidebarSessionDrag}
           onOpenSession={openMentionedSession}
+          onOpenSessionAlongside={(targetId) => openSessionAlongside(targetId, secondary.id)}
           onSaveHandoffWorkflow={saveHandoffAsWorkflow}
           />
         {/key}
@@ -4234,6 +4519,7 @@
           onComposerDragOver={handleComposerDragOver}
           onDropSessionMention={finishSidebarSessionDrag}
           onOpenSession={openMentionedSession}
+          onOpenSessionAlongside={(targetId) => openSessionAlongside(targetId, tertiary.id)}
           onSaveHandoffWorkflow={saveHandoffAsWorkflow}
             />
           {/key}
@@ -4282,7 +4568,7 @@
         {preferences}
         {language}
         active={boardOpen}
-        keyboardEnabled={!activeTour && !settingsOpen && !launcherOpen && !sessionContextMenu && !headerControl && !searchOpen}
+        keyboardEnabled={!activeTour && !paletteOpen && !settingsOpen && !launcherOpen && !sessionContextMenu && !headerControl && !searchOpen}
         onSaveGroup={saveWorkflowBoardGroup}
         onDeleteGroup={deleteWorkflowBoardGroup}
         onOpenChat={(session) => { showWorkflowBoard(false); selectSession(session); }}
@@ -4298,6 +4584,23 @@
     {/if}
     {#if notesOpen}
       <WorkspaceNotes {language} project={focusedSession?.workingDirectory} canOpenLinked={(note) => Boolean(noteSession(note))} onOpenLinked={openNoteLink} onClose={() => showNotes(false)} />
+    {/if}
+    {#if automationsOpen}
+      <WorkspaceAutomations
+        {language}
+        defaultProject={focusedSession?.workingDirectory ?? ""}
+        sessions={orderedSessions}
+        {integrations}
+        sessionNameOf={sessionName}
+        onOpenSession={(sessionId) => {
+          const found = sessions.find((item) => item.id === sessionId);
+          if (found) {
+            showAutomations(false);
+            selectSession(found);
+          }
+        }}
+        onClose={() => showAutomations(false)}
+      />
     {/if}
     </section>
     <div class:open={inspectorOpen && !stageTakeover} class="inspector-shell" aria-hidden={!inspectorOpen || stageTakeover} inert={!inspectorOpen || stageTakeover}>
@@ -4315,6 +4618,23 @@
       {/if}
     </div>
   </section>
+  {#if paletteOpen}
+    <CommandPalette
+      {language}
+      sessions={orderedSessions}
+      commands={paletteCommands}
+      projectDirectories={paletteProjectDirectories}
+      sessionNameOf={sessionName}
+      statusLabelOf={statusLabel}
+      onSelectChat={handlePaletteChat}
+      onSelectMessage={handlePaletteMessage}
+      onSelectNote={handlePaletteNote}
+      onSelectFile={handlePaletteFile}
+      onRunCommand={handlePaletteCommand}
+      onSelectComputer={handlePaletteComputer}
+      onClose={() => { paletteOpen = false; }}
+    />
+  {/if}
   {#if showDragPreview && draggingSessionId && !dragOverBoard}
     {@const dragSession = sessions.find((session) => session.id === draggingSessionId)}
     {#if dragSession}
@@ -4535,6 +4855,9 @@
   .search-inline button:hover { color: var(--workspace-accent); background: var(--workspace-subtle); }
   .search-toggle { width: 26px; height: 26px; padding: 0; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; cursor: pointer; }
   .search-toggle:hover, .search-toggle.active { color: var(--workspace-accent); background: var(--workspace-subtle); }
+  .palette-trigger { height: 22px; padding: 0 6px; border: 1px solid var(--workspace-line); border-radius: 6px; display: inline-flex; align-items: center; background: var(--workspace-subtle); color: var(--workspace-muted); cursor: pointer; transition: color 130ms ease, border-color 130ms ease, background-color 130ms ease; }
+  .palette-trigger kbd { font-family: inherit; font-size: 9.5px; font-weight: 700; letter-spacing: 0.01em; }
+  .palette-trigger:hover { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 42%, var(--workspace-line)); background: color-mix(in srgb, var(--workspace-accent) 10%, var(--workspace-subtle)); }
   .session-launcher { position: relative; }
   .heading-fold { min-width: 0; max-width: 220px; display: flex; align-items: center; gap: 4px; overflow: hidden; white-space: nowrap; transition: max-width 220ms cubic-bezier(.16, 1, .3, 1), opacity 160ms ease; }
   .heading-actions { margin-left: auto; max-width: 120px; display: flex; align-items: center; gap: 2px; transition: max-width 220ms cubic-bezier(.16, 1, .3, 1), opacity 160ms ease, transform 220ms cubic-bezier(.16, 1, .3, 1); }

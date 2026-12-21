@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_PATHS: usize = 50_000;
@@ -24,7 +24,7 @@ const SKIPPED_DIRECTORIES: [&str; 8] = [
     "__pycache__",
 ];
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PathMention {
     pub path: String,

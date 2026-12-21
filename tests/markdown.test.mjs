@@ -99,10 +99,12 @@ assert.equal(
 console.log("markdown test suite passed");
 
 {
-  const html = renderSafeMarkdown("See https://github.com/Lume-agents/Lume/pull/26, and [the issue](https://github.com/o/r/issues/3). Plain https://example.com/x stays.");
+  const html = renderSafeMarkdown("See https://github.com/Lume-agents/Lume/pull/26, and [the issue](https://github.com/o/r/issues/3). Plain https://example.com/x is a link too.");
   assert.match(html, /<a class="github-ref" href="https:\/\/github.com\/Lume-agents\/Lume\/pull\/26"[^>]*>Lume-agents\/Lume#26<\/a>/);
   assert.match(html, /<a class="github-ref" href="https:\/\/github.com\/o\/r\/issues\/3"/);
-  assert.doesNotMatch(html, /example\.com[^<]*<\/a>/);
+  assert.match(html, /<a href="https:\/\/example.com\/x"[^>]*>https:\/\/example.com\/x<\/a> is a link/);
+  // Trailing punctuation is not part of the address.
+  assert.match(renderSafeMarkdown("Open http://127.0.0.1:4180/."), /href="http:\/\/127.0.0.1:4180\/"/);
 }
 
 // Lists: numbering survives nested bullets and blank lines, and each kind stays what it was written as.
@@ -127,4 +129,13 @@ console.log("markdown list tests passed");
   assert.equal(notes.includes("disabled"), false);
   assert.match(renderSafeMarkdown("- [ ] after"), /disabled/, "interactive items are not left on for the next render");
   assert.match(renderSafeMarkdown("- [ ] <img src=x onerror=alert(1)>"), /&lt;img/, "the item's text is escaped");
+}
+
+// A path written as inline code opens the file at the line named; plain code stays code.
+{
+  const html = renderWorkspaceMarkdownWithFileBadges("Changed `src/app/launcher.rs:640`, ran `npm run build`, kept `index.js`", () => "", "/repo");
+  assert.match(html, /data-local-file="\/repo\/src\/app\/launcher.rs:640"/);
+  assert.match(html, /<code>npm run build<\/code>/);
+  assert.match(html, /<code>index.js<\/code>/);
+  assert.doesNotMatch(renderWorkspaceMarkdownWithFileBadges("`~/.ssh/id_rsa.pub`", () => "", "/repo"), /data-local-file/);
 }

@@ -57,8 +57,23 @@ export function projectLabel(project: string | undefined): string {
 
 /** A first line to show in the list when the note has no distinct title. */
 export function noteExcerpt(body: string, limit = 120): string {
-  const line = body.replace(/\[[ xX]\]/g, " ").replace(/[#>*_`[\]-]+/g, " ").replace(/\s+/g, " ").trim();
+  const line = body
+    .replace(/^\s*(`{3,}|~{3,}).*$/gm, " ")
+    .replace(/^\s{0,3}(#{1,6}|>+|[-*+])\s+/gm, "")
+    .replace(/\[[ xX]\]\s*/g, "")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\*\*|__|`/g, "")
+    .replace(/(^|\s)[*_](\S(?:.*?\S)?)[*_](?=[\s.,;:!?]|$)/gm, "$1$2")
+    .replace(/\s+/g, " ")
+    .trim();
   return line.length > limit ? `${line.slice(0, limit - 1).trimEnd()}…` : line;
+}
+
+/** How many of a note's checklist items are done, or null when it has none. */
+export function noteTaskProgress(body: string): { done: number; total: number } | null {
+  const boxes = body.match(/^\s*[-*+]\s+\[[ xX]\]/gm) ?? [];
+  if (!boxes.length) return null;
+  return { done: boxes.filter((box) => /\[[xX]\]/.test(box)).length, total: boxes.length };
 }
 
 /** A note's title from the start of what it saves, for "Save to note". */

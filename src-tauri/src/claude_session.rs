@@ -25,6 +25,29 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 /// How long to wait for a running process to answer a usage request.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a process whose output ended may take to exit before it is killed.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Waits for the process to exit, killing it when it outlives its output, and returns its exit
+/// code. The lock is let go between checks so a kill from another thread is never blocked.
+fn reap(child: &Mutex<Child>, grace: Duration) -> Option<i32> {
+    let deadline = Instant::now() + grace;
+    loop {
+        {
+            let mut child = child.lock().ok()?;
+            match child.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    return child.wait().ok().and_then(|status| status.code());
+                }
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// Flags that turn a `claude --print` command line into a streaming session.
 pub const STREAM_FLAGS: [&str; 7] = [
@@ -62,7 +85,10 @@ pub enum Incoming {
         id: String,
         response: Result<Value, String>,
     },
-    /// Any other message: the model is working.
+    /// The model's output or a tool's result: a turn is under way, maybe one Claude started on
+    /// its own (a background task it was waiting for finished).
+    Work,
+    /// Any other message.
     Other,
 }
 
@@ -111,6 +137,7 @@ pub fn parse_line(line: &str) -> Option<Incoming> {
             };
             Incoming::ControlResponse { id, response }
         }
+        "assistant" | "user" | "stream_event" => Incoming::Work,
         _ => Incoming::Other,
     })
 }
@@ -254,6 +281,9 @@ pub struct Live {
     started: AtomicBool,
     alive: AtomicBool,
     closed_by_lume: AtomicBool,
+    /// Set from an interrupt until the turn's result: the last output of a stopped turn must not
+    /// read as a new one.
+    interrupted: AtomicBool,
     last_used: Mutex<Instant>,
     pub controls: Controls,
     /// Held while a turn runs so background probes stay out of its way.
@@ -288,6 +318,7 @@ impl Live {
             started: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             closed_by_lume: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
             last_used: Mutex::new(Instant::now()),
             controls: Controls::default(),
             in_flight: Mutex::new(None),
@@ -319,8 +350,22 @@ impl Live {
         thread::Builder::new()
             .name("lume-claude-session".into())
             .spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    match parse_line(&line) {
+                let mut output = BufReader::new(stdout);
+                let mut bytes = Vec::new();
+                // A line that is not valid UTF-8 must not end the reading: the turn would never
+                // finish and the chat would read as running with nothing behind it.
+                while output
+                    .read_until(b'\n', &mut bytes)
+                    .is_ok_and(|read| read > 0)
+                {
+                    let line = String::from_utf8_lossy(&bytes).into_owned();
+                    bytes.clear();
+                    let incoming = parse_line(&line);
+                    if incoming.is_some() {
+                        // Output is use: a process that is talking is not idle.
+                        reader.touch();
+                    }
+                    match incoming {
                         Some(Incoming::Init) => reader.started.store(true, Ordering::SeqCst),
                         Some(Incoming::Result {
                             is_error,
@@ -331,6 +376,7 @@ impl Live {
                             if queued > 0 {
                                 continue;
                             }
+                            reader.interrupted.store(false, Ordering::SeqCst);
                             reader.set_running(false);
                             events.turn_finished(&reader, is_error, text);
                         }
@@ -340,21 +386,31 @@ impl Live {
                         Some(Incoming::ControlResponse { id, response }) => {
                             reader.controls.resolve(&id, response);
                         }
+                        Some(Incoming::Work) => {
+                            reader.started.store(true, Ordering::SeqCst);
+                            // Claude woke up by itself after its turn ended: the turn it runs now
+                            // keeps the process from being closed as idle, and its result ends it.
+                            if !reader.is_running()
+                                && !reader.interrupted.load(Ordering::SeqCst)
+                                && !reader.closed_by_lume.load(Ordering::SeqCst)
+                            {
+                                reader.set_running(true);
+                            }
+                        }
                         Some(Incoming::Other) => reader.started.store(true, Ordering::SeqCst),
                         None => {}
                     }
                 }
+                drop(output);
+                // Read before the process reads as gone: the reaper closes gone processes, and that
+                // close must not pass for Lume having stopped a turn it never heard the end of.
+                let by_lume = reader.closed_by_lume.load(Ordering::SeqCst);
                 reader.alive.store(false, Ordering::SeqCst);
                 let was_running = reader.running.swap(false, Ordering::SeqCst);
                 if let Ok(mut in_flight) = reader.in_flight.lock() {
                     in_flight.take();
                 }
-                let code = reader
-                    .child
-                    .lock()
-                    .ok()
-                    .and_then(|mut child| child.wait().ok())
-                    .and_then(|status| status.code());
+                let code = reap(&reader.child, EXIT_GRACE);
                 // Give the stderr reader a moment to collect the last lines.
                 thread::sleep(Duration::from_millis(100));
                 let stderr = stderr_tail
@@ -364,7 +420,7 @@ impl Live {
                 let exit = Exit {
                     started: reader.started.load(Ordering::SeqCst),
                     was_running,
-                    by_lume: reader.closed_by_lume.load(Ordering::SeqCst),
+                    by_lume,
                     code,
                     stderr,
                 };
@@ -389,6 +445,10 @@ impl Live {
         if let Ok(mut in_flight) = self.in_flight.lock() {
             *in_flight = running.then(crate::launcher::InFlight::begin);
         }
+        self.touch();
+    }
+
+    fn touch(&self) {
         if let Ok(mut last_used) = self.last_used.lock() {
             *last_used = Instant::now();
         }
@@ -414,6 +474,7 @@ impl Live {
 
     pub fn send_prompt(&self, prompt: &str) -> Result<(), String> {
         self.write_line(&user_message_line(prompt))?;
+        self.interrupted.store(false, Ordering::SeqCst);
         self.set_running(true);
         Ok(())
     }
@@ -445,6 +506,7 @@ impl Live {
             &id,
             json!({ "subtype": "interrupt" }),
         ))?;
+        self.interrupted.store(true, Ordering::SeqCst);
         self.set_running(false);
         let live = self.clone();
         thread::spawn(move || {
@@ -627,6 +689,10 @@ mod tests {
         );
         assert_eq!(
             parse_line(r#"{"type":"assistant","message":{}}"#),
+            Some(Incoming::Work)
+        );
+        assert_eq!(
+            parse_line(r#"{"type":"system","subtype":"status"}"#),
             Some(Incoming::Other)
         );
         assert_eq!(parse_line("not json"), None);
@@ -911,5 +977,84 @@ mod tests {
         // It started and was idle when it ended: nothing to report.
         assert_eq!(recorder.exits.lock().unwrap().len(), 1);
         remove("test-session", &first);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_stop_the_reading() {
+        let recorder = Arc::new(Recorder {
+            exits: Mutex::new(Vec::new()),
+            results: Mutex::new(Vec::new()),
+        });
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(
+            r#"echo '{"type":"system","subtype":"init"}'; printf '{"type":"assistant","text":"\377\376"}\n'; echo '{"type":"result","is_error":false,"result":"OK"}'"#,
+        );
+        let live = Live::start(command, vec![], recorder.clone()).unwrap();
+        wait_until(|| !live.is_alive());
+        assert_eq!(
+            *recorder.results.lock().unwrap(),
+            vec![(false, Some("OK".into()))]
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_turn_claude_starts_on_its_own_reads_as_running_until_its_result() {
+        let recorder = Arc::new(Recorder {
+            exits: Mutex::new(Vec::new()),
+            results: Mutex::new(Vec::new()),
+        });
+        // The turn Lume sent ends; a while later a background task wakes Claude up and it answers again.
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(
+            r#"echo '{"type":"system","subtype":"init"}'; echo '{"type":"result","is_error":false,"result":"first"}'; sleep 0.4; echo '{"type":"assistant","message":{}}'; sleep 0.6; echo '{"type":"result","is_error":false,"result":"second"}'; sleep 30"#,
+        );
+        let live = Live::start(command, vec![], recorder.clone()).unwrap();
+        wait_until(|| recorder.results.lock().unwrap().len() == 1);
+        wait_until(|| live.is_running());
+        assert!(live.is_running(), "Claude working on its own is a running turn, not an idle process");
+        assert!(live.idle_for() < Duration::from_millis(500));
+        wait_until(|| recorder.results.lock().unwrap().len() == 2);
+        assert!(!live.is_running());
+        live.kill();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_last_output_of_an_interrupted_turn_does_not_start_another() {
+        let recorder = Arc::new(Recorder {
+            exits: Mutex::new(Vec::new()),
+            results: Mutex::new(Vec::new()),
+        });
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(
+            r#"read message; read interrupt; echo '{"type":"assistant","message":{}}'; sleep 30"#,
+        );
+        let live = Live::start(command, vec![], recorder).unwrap();
+        live.send_prompt("hi").unwrap();
+        live.interrupt().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(!live.is_running());
+        live.kill();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_turn_cut_short_is_reported_even_when_the_process_outlives_its_output() {
+        let recorder = Arc::new(Recorder {
+            exits: Mutex::new(Vec::new()),
+            results: Mutex::new(Vec::new()),
+        });
+        // Closes its output in the middle of a turn and lingers: it is killed and the turn reported.
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(
+            r#"echo '{"type":"system","subtype":"init"}'; exec 1>&-; sleep 30"#,
+        );
+        let live = Live::start(command, vec![], recorder.clone()).unwrap();
+        live.set_running(true);
+        wait_until(|| !recorder.exits.lock().unwrap().is_empty());
+        assert_eq!(*recorder.exits.lock().unwrap(), vec![true]);
+        assert!(!live.is_running());
     }
 }

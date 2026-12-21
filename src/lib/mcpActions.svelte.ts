@@ -98,7 +98,7 @@ export function clearMcpLoginState(agent: string, serverName: string) {
   delete loginStates[mcpLoginKey(agent, serverName)];
 }
 
-export async function beginMcpLogin(agent: string, serverName: string, cwd?: string | null): Promise<string> {
+export async function beginMcpLogin(agent: string, serverName: string, cwd?: string | null, sessionId?: string | null): Promise<string> {
   ensureListeners();
   const key = mcpLoginKey(agent, serverName);
   const existing = loginStates[key];
@@ -115,7 +115,7 @@ export async function beginMcpLogin(agent: string, serverName: string, cwd?: str
     updatedAt: Date.now(),
   };
   try {
-    const loginId = await startMcpLogin(agent, serverName, cwd);
+    const loginId = await startMcpLogin(agent, serverName, cwd, sessionId);
     const current = loginStates[key];
     if (!current || !current.loginId) {
       loginStates[key] = {
@@ -164,9 +164,10 @@ export async function performMcpLogout(
   agent: string,
   serverName: string,
   cwd?: string | null,
+  sessionId?: string | null,
 ): Promise<McpActionResult> {
   ensureListeners();
-  return logoutMcpServer(agent, serverName, cwd);
+  return logoutMcpServer(agent, serverName, cwd, sessionId);
 }
 
 export async function performMcpRemove(
@@ -184,9 +185,10 @@ export async function performMcpToggle(
   serverName: string,
   enabled: boolean,
   cwd?: string | null,
+  sessionId?: string | null,
 ): Promise<McpActionResult> {
   ensureListeners();
-  return toggleMcpServer(agent, serverName, enabled, cwd);
+  return toggleMcpServer(agent, serverName, enabled, cwd, sessionId);
 }
 
 export function disposeMcpListeners() {

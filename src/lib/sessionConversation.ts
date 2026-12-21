@@ -1,4 +1,5 @@
 import type { AgentSession, SessionActivity } from "$lib/domain";
+import type { ChatHandoffRecord } from "$lib/lume";
 import type { FileChangeSummary } from "$lib/fileChanges";
 import { addFileChanges, isSeparateEdit, mergeFileChanges, normalizeFileChangePath, summarizeFileChanges } from "$lib/fileChanges";
 import { cleanPromptTransport, isSyntheticPromptText, promptTextKey, sameAttachment } from "$lib/chatAttachments";
@@ -12,6 +13,8 @@ export type ConversationEntry = {
   sequence: number;
   durationMs?: number;
   isFinalResponse?: boolean;
+  /** Result id from `session.results` matched to or backing this entry, used to anchor handoffs. */
+  resultId?: string;
   /** Sent while the agent was still working on the previous prompt. */
   sentDuringTurn?: boolean;
 };
@@ -23,6 +26,10 @@ const codexTurn = (id: string) => /:turn:([^:]+):/.exec(id)?.[1];
 export type ConversationFeedItem =
   | { kind: "entry"; id: string; entry: ConversationEntry }
   | { kind: "trace"; id: string; entries: ConversationEntry[]; files: FileChangeSummary[] };
+
+export type ConversationTimelineItem =
+  | ConversationFeedItem
+  | { kind: "handoff"; id: string; handoff: ChatHandoffRecord };
 
 /** Claude's note that two of its processes refreshed the login at once; Lume retries, so it passes by itself. */
 function isTransientAuthNotice(text?: string): boolean {
@@ -298,6 +305,7 @@ export function buildConversationEntries(
       mergeFileChanges(matchingMessage.files, resultFiles, session?.workingDirectory);
       matchingMessage.durationMs = durationMs;
       matchingMessage.isFinalResponse = true;
+      matchingMessage.resultId = result.id;
       matchingMessage.activity.files = Array.from(new Set([
         ...matchingMessage.activity.files,
         ...result.files,
@@ -325,6 +333,7 @@ export function buildConversationEntries(
         sequence: sequence++,
         durationMs,
         isFinalResponse: true,
+        resultId: result.id,
       });
     }
   }
@@ -499,4 +508,76 @@ export function fileChangesForFinalResponses(
     }
   }
   return byResponse;
+}
+
+function feedItemTimestamp(item: ConversationFeedItem): number {
+  if (item.kind === "trace") {
+    return item.entries[item.entries.length - 1]?.activity.createdAt ?? 0;
+  }
+  return item.entry.activity.createdAt;
+}
+
+function matchesHandoffSource(item: ConversationFeedItem, sourceResultId: string): boolean {
+  if (item.kind !== "entry") return false;
+  const { entry } = item;
+  return (
+    entry.resultId === sourceResultId
+    || entry.activity.id === sourceResultId
+    || entry.id === `result:${sourceResultId}`
+    || entry.id === `activity:${sourceResultId}`
+  );
+}
+
+/**
+ * Anchors outgoing chat handoffs at the exact point in the conversation where they happened
+ * (immediately after their source response, or chronologically by `createdAt`) so later prompts
+ * and replies always appear below them instead of pushing old handoffs to the bottom.
+ */
+export function interleaveChatHandoffs(
+  feed: readonly ConversationFeedItem[],
+  handoffs: readonly ChatHandoffRecord[],
+): ConversationTimelineItem[] {
+  if (!handoffs.length) return [...feed];
+  const sortedHandoffs = [...handoffs].sort(
+    (left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id),
+  );
+  const leading: ChatHandoffRecord[] = [];
+  const afterSlot = new Map<number, ChatHandoffRecord[]>();
+
+  for (const handoff of sortedHandoffs) {
+    let slot = -1;
+    if (handoff.sourceResultId) {
+      slot = feed.findLastIndex((item) => matchesHandoffSource(item, handoff.sourceResultId!));
+    }
+    if (slot < 0) {
+      const anchorTime = handoff.createdAt;
+      for (let index = 0; index < feed.length; index += 1) {
+        if (feedItemTimestamp(feed[index]) <= anchorTime) {
+          slot = index;
+        }
+      }
+    }
+    if (slot < 0) {
+      leading.push(handoff);
+    } else {
+      const bucket = afterSlot.get(slot);
+      if (bucket) bucket.push(handoff);
+      else afterSlot.set(slot, [handoff]);
+    }
+  }
+
+  const timeline: ConversationTimelineItem[] = [];
+  for (const handoff of leading) {
+    timeline.push({ kind: "handoff", id: `handoff:${handoff.id}`, handoff });
+  }
+  for (let index = 0; index < feed.length; index += 1) {
+    timeline.push(feed[index]);
+    const attached = afterSlot.get(index);
+    if (attached) {
+      for (const handoff of attached) {
+        timeline.push({ kind: "handoff", id: `handoff:${handoff.id}`, handoff });
+      }
+    }
+  }
+  return timeline;
 }

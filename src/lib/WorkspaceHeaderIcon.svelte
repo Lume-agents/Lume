@@ -1,6 +1,6 @@
 <script lang="ts">
   let { name, size = 20 }: {
-    name: "project" | "layout" | "extensions" | "workflow" | "inspector" | "settings" | "orb" | "notes";
+    name: "project" | "layout" | "extensions" | "workflow" | "inspector" | "settings" | "orb" | "notes" | "automations";
     size?: number;
   } = $props();
   const uid = $props.id();
@@ -25,6 +25,8 @@
   class:inspector={name === "inspector"}
   class:settings={name === "settings"}
   class:orb={name === "orb"}
+  class:notes={name === "notes"}
+  class:automations={name === "automations"}
   aria-hidden="true"
   focusable="false"
 >
@@ -65,9 +67,20 @@
     </g>
   {:else if name === "notes"}
     <!-- A page with a folded corner and two lines of writing. -->
-    <path class="dim" fill="currentColor" stroke="none" d="M6.5 3.5h7.8l4.2 4.2v11.3a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5Z" />
-    <path fill="currentColor" stroke="none" d="M14.3 3.5v3.2a1 1 0 0 0 1 1h3.2Z" />
-    <path stroke-width="1.8" d="M8.4 12.2h7.2M8.4 15.8h4.6" />
+    <g class="note-page">
+      <path class="dim" fill="currentColor" stroke="none" d="M6.5 3.5h7.8l4.2 4.2v11.3a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5Z" />
+      <path class="note-fold" fill="currentColor" stroke="none" d="M14.3 3.5v3.2a1 1 0 0 0 1 1h3.2Z" />
+      <!-- On hover the two lines are written again, one after the other. -->
+      <path class="note-line" stroke-width="1.8" pathLength="1" d="M8.4 12.2h7.2" />
+      <path class="note-line second" stroke-width="1.8" pathLength="1" d="M8.4 15.8h4.6" />
+    </g>
+  {:else if name === "automations"}
+    <!-- Two-tone clock dial with crisp hands for scheduled tasks. -->
+    <circle class="dim" cx="12" cy="12" r="8.5" fill="currentColor" stroke="none" />
+    <path stroke-width="2" d="M12 12l3 1.9" />
+    <!-- On hover the minute hand sweeps a full turn and the alert dot rings. -->
+    <path class="clock-minute" stroke-width="2" d="M12 7.6V12" />
+    <circle class="clock-alert" cx="17.8" cy="6.2" r="2.1" fill="currentColor" stroke="none" />
   {:else if name === "inspector"}
     <g fill="currentColor" stroke="none" transform="translate(12 12.2) scale(1.12) translate(-12 -12.2)">
       <g class="detective-face">
@@ -125,7 +138,23 @@
   .gear { transform-box: view-box; transform-origin: 12px 12px; transition: transform 560ms cubic-bezier(.16, 1, .3, 1); }
   :global(button:is(:hover, :focus-visible)) .header-icon.settings .gear { transform: rotate(120deg); }
   :global(button:is(:hover, :focus-visible)) .header-icon.orb .lume-head { transform: rotate(-7deg) translateY(-1px); }
+  .note-page { transform-box: view-box; transform-origin: 12px 20px; transition: transform 200ms cubic-bezier(.16, 1, .3, 1); }
+  .note-fold { transform-box: fill-box; transform-origin: 0 100%; transition: transform 200ms cubic-bezier(.16, 1, .3, 1); }
+  .note-line { stroke-dasharray: 1 1; stroke-dashoffset: 0; }
+  :global(button:is(:hover, :focus-visible)) .header-icon.notes .note-page { transform: rotate(-5deg) translateY(-.5px); }
+  :global(button:is(:hover, :focus-visible)) .header-icon.notes .note-fold { transform: scale(1.18); }
+  :global(button:is(:hover, :focus-visible)) .header-icon.notes .note-line { animation: note-write 360ms cubic-bezier(.45, 0, .3, 1) both; }
+  :global(button:is(:hover, :focus-visible)) .header-icon.notes .note-line.second { animation-delay: 200ms; }
+  @keyframes note-write { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+  .clock-minute { transform-box: view-box; transform-origin: 12px 12px; }
+  .clock-alert { transform-box: fill-box; transform-origin: center; }
+  :global(button:is(:hover, :focus-visible)) .header-icon.automations .clock-minute { animation: clock-sweep 700ms cubic-bezier(.65, 0, .35, 1) 1; }
+  :global(button:is(:hover, :focus-visible)) .header-icon.automations .clock-alert { animation: clock-ring 520ms cubic-bezier(.34, 1.56, .64, 1) 1; }
+  @keyframes clock-sweep { to { transform: rotate(360deg); } }
+  @keyframes clock-ring { 0% { transform: scale(1); } 40% { transform: scale(1.45); } 70% { transform: scale(.9); } 100% { transform: scale(1); } }
   @media (prefers-reduced-motion: reduce) {
+    .note-line, .clock-minute, .clock-alert { animation: none !important; }
+    .note-page, .note-fold { transition: none !important; transform: none !important; }
     .puzzle-corner, .gear, .folder-front, .folder-paper, .layout-vertical, .layout-horizontal, .detective-face, .detective-hat, .lume-head, .board-node-one, .board-node-two, .board-node-three { transition: none !important; transform: none !important; }
     .board-pulse { animation: none !important; }
   }

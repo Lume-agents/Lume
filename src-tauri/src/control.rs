@@ -157,6 +157,9 @@ pub fn resolve_question(
     question_id: &str,
     answers: Vec<QuestionAnswer>,
 ) -> Result<(), String> {
+    if crate::remote_sessions::is_remote(session_id) {
+        return crate::remote_sessions::resolve_question(session_id, question_id, answers);
+    }
     ensure_monitor_control_available(&state.connected_session(session_id)?)?;
     state.resolve_question(session_id, question_id, answers)
 }
@@ -268,10 +271,20 @@ pub fn submit_prompt(
         protocol::emit_sessions_changed(app);
         return Ok(());
     }
+    // A Claude chat whose turn ended without Lume hearing it: that turn is closed with a notice and
+    // this message starts the next one instead of queueing behind nothing.
+    let session = match session.native_session_id.as_deref() {
+        Some(native_id) if launcher::claude_turn_stalled(&session) => {
+            launcher::end_stalled_claude_turn(app, state, &session.id, native_id);
+            state.connected_session(session_id)?
+        }
+        _ => session,
+    };
     let is_running = matches!(
         session.status,
         SessionStatus::Running | SessionStatus::PermissionRequired
     );
+    let attachment_inputs = attachments.clone();
     let attachments = prepare_prompt_attachments(app, attachments, allow_local_paths)?;
     let image_paths = attachments
         .iter()
@@ -332,7 +345,24 @@ pub fn submit_prompt(
             .ok_or_else(|| "The Codex session did not provide its thread id".to_string())?;
         match delivery {
             PromptDelivery::Steer => {
-                bridge.steer_prompt(&thread_id, &codex_prompt, &image_paths, state, app)
+                match bridge.steer_prompt(&thread_id, &codex_prompt, &image_paths, state, app) {
+                    // The turn ended without Lume hearing it: the message starts a new one.
+                    Err(error) if is_no_active_prompt(&error) => {
+                        state.mark_prompt_interrupted(session_id)?;
+                        return submit_prompt(
+                            app,
+                            state,
+                            bridge,
+                            browser,
+                            session_id,
+                            prompt,
+                            attachment_inputs,
+                            PromptDelivery::NewTurn,
+                            allow_local_paths,
+                        );
+                    }
+                    other => other,
+                }
             }
             PromptDelivery::Queue => {
                 let mut profile = session.permission_profile.clone();
@@ -630,17 +660,25 @@ pub fn interrupt_prompt(
             }
         }
     } else if session.agent == AgentKind::Omp {
-        app.state::<crate::omp_rpc::OmpRpc>().command(
+        if let Err(error) = app.state::<crate::omp_rpc::OmpRpc>().command(
             session_id,
             "abort",
             serde_json::json!({}),
-        )?;
+        ) {
+            if !is_no_active_prompt(&error) {
+                return Err(error);
+            }
+        }
     } else if let Some(acp) = acp_for(app, &session) {
         let native_id = session
             .native_session_id
             .as_deref()
             .ok_or("ACP session ID missing")?;
-        acp.cancel(native_id)?;
+        if let Err(error) = acp.cancel(native_id) {
+            if !is_no_active_prompt(&error) {
+                return Err(error);
+            }
+        }
     } else if session.agent == AgentKind::Antigravity && session.source == SessionSource::Desktop {
         let native_id = session
             .native_session_id
@@ -659,7 +697,12 @@ pub fn interrupt_prompt(
             &session.agent,
             launcher::ClaudeInterrupt::Cancel,
         ) {
-            return Err(error);
+            // Nothing of Lume's is working on it: the turn already ended without Lume hearing it,
+            // so the stop only has to bring the chat back.
+            if launcher::claude_turn_alive(session_id) {
+                return Err(error);
+            }
+            launcher::pause_claude_queue(session_id);
         }
     }
     state.mark_prompt_interrupted(session_id)?;
@@ -702,6 +745,8 @@ fn is_no_active_prompt(error: &str) -> bool {
     error.contains("does not have a prompt running")
         || error.contains("no active turn")
         || error.contains("turn is not active")
+        || error.contains("acp agent is not running")
+        || error.contains("rpc session is not running")
 }
 
 pub fn session_collaboration_mode(
@@ -752,6 +797,9 @@ pub fn session_slash_commands(
     bridge: &CodexBridge,
     session_id: &str,
 ) -> Result<Vec<crate::agent_commands::AgentSlashCommand>, String> {
+    if crate::remote_sessions::is_remote(session_id) {
+        return crate::remote_sessions::slash_commands(session_id);
+    }
     let session = state.connected_session(session_id)?;
     let Some(cwd) = session.working_directory.as_deref() else {
         return Ok(Vec::new());
@@ -803,6 +851,9 @@ pub fn session_model_settings(
     bridge: &CodexBridge,
     session_id: &str,
 ) -> Result<CodexThreadModelSettings, String> {
+    if crate::remote_sessions::is_remote(session_id) {
+        return crate::remote_sessions::model_settings(session_id);
+    }
     let session = state.connected_session(session_id)?;
     if session.agent == AgentKind::Omp {
         if session.control_origin != SessionControlOrigin::Lume {
@@ -937,6 +988,9 @@ pub fn set_session_model_settings(
     model: &str,
     effort: &str,
 ) -> Result<CodexThreadModelSettings, String> {
+    if crate::remote_sessions::is_remote(session_id) {
+        return crate::remote_sessions::set_model_settings(session_id, model, effort);
+    }
     let session = state.connected_session(session_id)?;
     if session.agent == AgentKind::Omp {
         if session.control_origin != SessionControlOrigin::Lume {
@@ -1753,7 +1807,15 @@ pub fn steer_queued_prompt(
         .native_session_id
         .as_deref()
         .ok_or_else(|| "The Codex session did not provide its thread id".to_string())?;
-    bridge.steer_queued_prompt(session_id, activity_id, thread_id, state, app)?;
+    if let Err(error) = bridge.steer_queued_prompt(session_id, activity_id, thread_id, state, app)
+    {
+        if !is_no_active_prompt(&error) {
+            return Err(error);
+        }
+        // The turn ended without Lume hearing it: once the chat is free the queue sends the
+        // message, which went back to the front.
+        state.mark_prompt_interrupted(session_id)?;
+    }
     protocol::emit_sessions_changed(app);
     Ok(())
 }
@@ -1843,10 +1905,11 @@ fn send_queued_claude_prompt_now(
     if launcher::claude_queue_len(&session.id) == 0 {
         return Err("There is no queued message to send".into());
     }
-    if matches!(
+    let reads_as_running = matches!(
         session.status,
         SessionStatus::Running | SessionStatus::PermissionRequired
-    ) {
+    );
+    if reads_as_running && launcher::claude_turn_alive(&session.id) {
         let native_id = session
             .native_session_id
             .as_deref()
@@ -1857,10 +1920,22 @@ fn send_queued_claude_prompt_now(
             &session.agent,
             launcher::ClaudeInterrupt::Steer,
         ) {
-            return Err(error);
+            if launcher::claude_turn_alive(&session.id) {
+                return Err(error);
+            }
+            // The turn ended while being stopped: the message goes now.
+            state.mark_prompt_interrupted(&session.id)?;
+            launcher::run_next_queued_claude_prompt(app, state, &session.id, true)?;
+            protocol::emit_sessions_changed(app);
+            return Ok(());
         }
         state.mark_prompt_interrupted(&session.id)?;
     } else {
+        // A chat that reads as running with nothing working on it: its turn ended without Lume
+        // hearing it, so it is closed and the message goes now instead of waiting forever.
+        if reads_as_running {
+            state.mark_prompt_interrupted(&session.id)?;
+        }
         launcher::run_next_queued_claude_prompt(app, state, &session.id, true)?;
     }
     protocol::emit_sessions_changed(app);
@@ -3101,6 +3176,9 @@ pub fn compact_session(
     browser: &BrowserControl,
     session_id: &str,
 ) -> Result<(), String> {
+    if crate::remote_sessions::is_remote(session_id) {
+        return crate::remote_sessions::compact(session_id);
+    }
     let session = state.connected_session(session_id)?;
     if session.control_origin != SessionControlOrigin::Lume
         || matches!(
@@ -3559,6 +3637,8 @@ mod tests {
             "This agent does not have a prompt running right now"
         ));
         assert!(is_no_active_prompt("No active turn for this thread"));
+        assert!(is_no_active_prompt("ACP agent is not running"));
+        assert!(is_no_active_prompt("omp RPC session is not running"));
         assert!(!is_no_active_prompt("App Server connection failed"));
     }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { filterNotes, noteExcerpt, noteMentionResults, noteTags, noteTitleFrom, parseNoteTags, projectLabel } from "../src/lib/notes.ts";
+import { filterNotes, noteExcerpt, noteTaskProgress, noteMentionResults, noteTags, noteTitleFrom, parseNoteTags, projectLabel } from "../src/lib/notes.ts";
 
 const note = (id, extra = {}) => ({ id, nativeSessionId: "", title: id, body: id, kind: "note", pinned: false, createdAt: 1, updatedAt: 1, ...extra });
 
@@ -18,6 +18,11 @@ test("tags, labels and excerpts", () => {
   assert.equal(projectLabel("C:\\work\\lume\\"), "lume");
   assert.equal(projectLabel("/work/app"), "app");
   assert.equal(noteExcerpt("# Plan\n\n- [x] Ship **it**"), "Plan Ship it", "task boxes and marks are dropped");
+  assert.equal(noteExcerpt("1. Read with read_until\n2. Reap"), "1. Read with read_until 2. Reap", "underscores inside words stay");
+  assert.equal(noteExcerpt("```bash\ncargo test --lib\n```"), "cargo test --lib", "code fences and their language are dropped");
+  assert.equal(noteExcerpt("> A _quiet_ end-of-day [digest](https://x.dev)"), "A quiet end-of-day digest");
+  assert.deepEqual(noteTaskProgress("- [x] a\n- [ ] b\n  * [X] c"), { done: 2, total: 3 });
+  assert.equal(noteTaskProgress("no tasks [x] here"), null);
   assert.equal(noteTitleFrom("\n## Fix the cart\nmore", "Note"), "Fix the cart");
   assert.equal(noteTitleFrom("   ", "Note"), "Note");
 });

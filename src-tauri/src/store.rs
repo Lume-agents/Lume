@@ -3,9 +3,10 @@ use std::path::Path;
 use rusqlite::{params, Connection};
 
 use crate::domain::{
-    AgentKind, AgentSession, HistoryEntry, MobileScope, PairedDevice, Preferences, ResultNote,
-    ReviewDecision, ReviewDecisionKind, ReviewNote, SessionActivity, SessionControlOrigin,
-    SessionModelOverride, SessionNote, SessionResult, SessionStatus, WorkflowHistoryRecord,
+    AgentKind, AgentSession, GlobalMessageHit, HistoryEntry, MobileScope, PairedDevice,
+    Preferences, ResultNote, ReviewDecision, ReviewDecisionKind, ReviewNote, ScheduledTask,
+    ScheduledTaskRun, SessionActivity, SessionControlOrigin, SessionModelOverride, SessionNote,
+    SessionResult, SessionStatus, WorkflowHistoryRecord,
 };
 
 pub struct Store {
@@ -233,7 +234,26 @@ impl Store {
                     updated_at INTEGER NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS idx_workflow_run_history_updated
-                    ON workflow_run_history(updated_at DESC);",
+                    ON workflow_run_history(updated_at DESC);
+                 CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                    id TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS scheduled_task_runs (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    task_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    session_id TEXT,
+                    started_at INTEGER NOT NULL,
+                    finished_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_task
+                    ON scheduled_task_runs(task_id, started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_started
+                    ON scheduled_task_runs(started_at DESC);",
             )
             .map_err(|error| error.to_string())?;
         add_missing_columns(
@@ -1834,6 +1854,317 @@ impl Store {
             )
             .map_err(|error| error.to_string())
     }
+
+    /// Searches archived prompts and assistant responses across persisted conversations.
+    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<GlobalMessageHit>, String> {
+        let query = query.trim();
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(80);
+        let pattern = format!(
+            "%{}%",
+            query
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        let mut hits: Vec<GlobalMessageHit> = Vec::new();
+        let query_lower = query.to_lowercase();
+
+        // Search persisted conversation results (final responses).
+        {
+            let mut stmt = self
+                .connection
+                .prepare(
+                    "SELECT thread_key, result_id, payload, created_at
+                     FROM conversation_results
+                     WHERE payload LIKE ?1 ESCAPE '\\'
+                     ORDER BY created_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map(params![pattern, (capped * 2) as i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?;
+            for row in rows.flatten() {
+                let (thread_key, result_id, payload, created_at) = row;
+                let Ok(result) = serde_json::from_str::<SessionResult>(&payload) else {
+                    continue;
+                };
+                if !result.response.to_lowercase().contains(&query_lower) {
+                    continue;
+                }
+                let (agent, native_id) = parse_thread_key(&thread_key);
+                hits.push(GlobalMessageHit {
+                    id: format!("result:{thread_key}:{result_id}"),
+                    thread_key,
+                    session_id: None,
+                    native_session_id: native_id,
+                    session_name: None,
+                    agent,
+                    project: None,
+                    role: "response".into(),
+                    excerpt: message_excerpt(&result.response, &query_lower, 160),
+                    created_at,
+                });
+            }
+        }
+
+        // Search persisted user prompts and assistant message activities.
+        {
+            let mut stmt = self
+                .connection
+                .prepare(
+                    "SELECT thread_key, activity_id, payload, created_at
+                     FROM conversation_activities
+                     WHERE payload LIKE ?1 ESCAPE '\\'
+                       AND (payload LIKE '%\"kind\":\"prompt\"%' OR payload LIKE '%\"kind\":\"message\"%')
+                     ORDER BY created_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map(params![pattern, (capped * 3) as i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?;
+            for row in rows.flatten() {
+                let (thread_key, activity_id, payload, created_at) = row;
+                let Ok(activity) = serde_json::from_str::<SessionActivity>(&payload) else {
+                    continue;
+                };
+                if activity.kind != "prompt" && activity.kind != "message" {
+                    continue;
+                }
+                let text = activity
+                    .detail
+                    .as_deref()
+                    .filter(|detail| !detail.trim().is_empty())
+                    .unwrap_or(&activity.title);
+                if !text.to_lowercase().contains(&query_lower) {
+                    continue;
+                }
+                let (agent, native_id) = parse_thread_key(&thread_key);
+                hits.push(GlobalMessageHit {
+                    id: format!("activity:{thread_key}:{activity_id}"),
+                    thread_key,
+                    session_id: None,
+                    native_session_id: native_id,
+                    session_name: None,
+                    agent,
+                    project: None,
+                    role: if activity.kind == "prompt" {
+                        "prompt".into()
+                    } else {
+                        "response".into()
+                    },
+                    excerpt: message_excerpt(text, &query_lower, 160),
+                    created_at,
+                });
+            }
+        }
+
+        hits.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let mut seen = std::collections::HashSet::new();
+        hits.retain(|hit| seen.insert((hit.thread_key.clone(), hit.excerpt.clone())));
+        hits.truncate(capped);
+        Ok(hits)
+    }
+
+    pub fn list_scheduled_tasks(&self) -> Result<Vec<ScheduledTask>, String> {
+        let mut stmt = self
+            .connection
+            .prepare("SELECT payload FROM scheduled_tasks ORDER BY updated_at DESC")
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        let mut tasks = Vec::new();
+        for payload in rows.flatten() {
+            if let Ok(task) = serde_json::from_str::<ScheduledTask>(&payload) {
+                tasks.push(task);
+            }
+        }
+        Ok(tasks)
+    }
+
+    pub fn scheduled_task(&self, id: &str) -> Result<Option<ScheduledTask>, String> {
+        let mut stmt = self
+            .connection
+            .prepare("SELECT payload FROM scheduled_tasks WHERE id = ?1")
+            .map_err(|error| error.to_string())?;
+        let mut rows = stmt
+            .query_map([id], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        if let Some(Ok(payload)) = rows.next() {
+            return serde_json::from_str(&payload)
+                .map(Some)
+                .map_err(|error| error.to_string());
+        }
+        Ok(None)
+    }
+
+    pub fn save_scheduled_task(&self, task: &ScheduledTask) -> Result<(), String> {
+        let payload = serde_json::to_string(task).map_err(|error| error.to_string())?;
+        self.connection
+            .execute(
+                "INSERT INTO scheduled_tasks(id, payload, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
+                params![task.id, payload, task.updated_at],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_scheduled_task(&self, id: &str) -> Result<(), String> {
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        tx.execute("DELETE FROM scheduled_tasks WHERE id = ?1", [id])
+            .map_err(|error| error.to_string())?;
+        tx.execute("DELETE FROM scheduled_task_runs WHERE task_id = ?1", [id])
+            .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn record_scheduled_task_run(&self, run: &ScheduledTaskRun) -> Result<(), String> {
+        self.connection
+            .execute(
+                "INSERT INTO scheduled_task_runs(id, task_id, task_name, status, summary, session_id, started_at, finished_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                   status = excluded.status,
+                   summary = excluded.summary,
+                   session_id = excluded.session_id,
+                   finished_at = excluded.finished_at",
+                params![
+                    run.id,
+                    run.task_id,
+                    run.task_name,
+                    run.status,
+                    run.summary,
+                    run.session_id,
+                    run.started_at,
+                    run.finished_at
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        // Keep the latest 120 run records overall.
+        let _ = self.connection.execute(
+            "DELETE FROM scheduled_task_runs
+             WHERE id NOT IN (
+                SELECT id FROM scheduled_task_runs ORDER BY started_at DESC LIMIT 120
+             )",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn list_scheduled_task_runs(
+        &self,
+        task_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScheduledTaskRun>, String> {
+        let capped = limit.clamp(1, 100) as i64;
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT id, task_id, task_name, status, summary, session_id, started_at, finished_at
+                 FROM scheduled_task_runs
+                 WHERE (?1 IS NULL OR task_id = ?1)
+                 ORDER BY started_at DESC
+                 LIMIT ?2",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![task_id.filter(|value| !value.is_empty()), capped],
+                |row| {
+                    Ok(ScheduledTaskRun {
+                        id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        task_name: row.get(2)?,
+                        status: row.get(3)?,
+                        summary: row.get(4)?,
+                        session_id: row.get(5)?,
+                        started_at: row.get(6)?,
+                        finished_at: row.get(7)?,
+                    })
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn parse_thread_key(thread_key: &str) -> (Option<AgentKind>, Option<String>) {
+    let Some((prefix, native)) = thread_key.split_once(':') else {
+        return (None, Some(thread_key.to_string()));
+    };
+    let agent = match prefix {
+        "codex" => Some(AgentKind::Codex),
+        "claude" => Some(AgentKind::Claude),
+        "claude_code" => Some(AgentKind::ClaudeCode),
+        "antigravity" => Some(AgentKind::Antigravity),
+        "opencode" => Some(AgentKind::OpenCode),
+        "grok" => Some(AgentKind::Grok),
+        "omp" => Some(AgentKind::Omp),
+        "gemini" => Some(AgentKind::Gemini),
+        "chatgpt" => Some(AgentKind::ChatGpt),
+        "deepseek" => Some(AgentKind::DeepSeek),
+        _ => None,
+    };
+    (
+        agent,
+        (!native.trim().is_empty()).then(|| native.to_string()),
+    )
+}
+
+fn message_excerpt(text: &str, query_lower: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.len() <= max_chars {
+        return collapsed;
+    }
+    let lowered: Vec<char> = collapsed.to_lowercase().chars().collect();
+    let needle: Vec<char> = query_lower.chars().collect();
+    let match_pos = if !needle.is_empty() && needle.len() <= lowered.len() {
+        lowered
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let context_before = max_chars / 3;
+    let start = match_pos.saturating_sub(context_before);
+    let end = (start + max_chars).min(chars.len());
+    let start = end.saturating_sub(max_chars);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2565,6 +2896,120 @@ mod tests {
         assert!(store
             .conversation_results(&session)
             .expect("omp results")
+            .is_empty());
+    }
+
+    #[test]
+    fn search_messages_finds_prompts_and_responses_with_excerpts() {
+        let store = Store::open(Path::new(":memory:")).expect("in-memory db");
+        let session = AgentSession {
+            id: "claude:thread-search".into(),
+            agent: AgentKind::ClaudeCode,
+            agent_label: "Claude Code".into(),
+            session_name: "Deploy pipeline".into(),
+            project: "Lume".into(),
+            source: SessionSource::Cli,
+            source_app: None,
+            control_origin: SessionControlOrigin::Lume,
+            status: SessionStatus::Completed,
+            status_label: "Completed".into(),
+            started_at: "10:00".into(),
+            updated_at: 20_000,
+            process_id: None,
+            native_session_id: Some("thread-search".into()),
+            working_directory: Some("/work/lume".into()),
+            permission_profile: PermissionProfile {
+                mode: AccessMode::WorkspaceWrite,
+                label: "Workspace".into(),
+                approval_policy: "on-request".into(),
+                approvals_reviewer: None,
+                can_respond_from_lume: true,
+                available_actions: vec![PermissionAction::AllowOnce],
+            },
+            pending_permission: None,
+            pending_question: None,
+            last_response: Some("Configured Kubernetes ingress and canary rollout.".into()),
+            results: vec![SessionResult {
+                id: "res-k8s".into(),
+                response: "Configured Kubernetes ingress and canary rollout.".into(),
+                created_at: 19_000,
+                files: vec![],
+                tests: vec![],
+                duration_ms: None,
+                file_changes: vec![],
+            }],
+            activities: vec![SessionActivity {
+                id: "prompt-k8s".into(),
+                kind: "prompt".into(),
+                title: "Prompt".into(),
+                detail: Some("Please configure Kubernetes ingress rules for staging.".into()),
+                status: "completed".into(),
+                created_at: 18_000,
+                files: vec![],
+                attachments: vec![],
+                append_detail: false,
+            }],
+            rate_limits: Vec::new(),
+            rate_limits_error: None,
+            prompt_token_usage: Vec::new(),
+            forked_from: None,
+            remote: None,
+        };
+        store.save_session(&session).expect("save session");
+
+        let hits = store.search_messages("Kubernetes", 10).expect("search");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].role, "response");
+        assert!(hits[0].excerpt.contains("Kubernetes"));
+        assert_eq!(hits[0].agent, Some(AgentKind::ClaudeCode));
+        assert_eq!(hits[0].native_session_id.as_deref(), Some("thread-search"));
+        assert_eq!(hits[1].role, "prompt");
+
+        // Wildcards are escaped literally.
+        assert!(store.search_messages("100%", 10).expect("wildcard").is_empty());
+    }
+
+    #[test]
+    fn scheduled_tasks_and_runs_round_trip() {
+        let store = Store::open(Path::new(":memory:")).expect("in-memory db");
+        let task = ScheduledTask {
+            id: "task-1".into(),
+            name: "Daily PR review".into(),
+            prompt: "Review open pull requests and summarize blockers.".into(),
+            enabled: true,
+            working_directory: "/work/lume".into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+            next_run_at: Some(2_000),
+            ..Default::default()
+        };
+        store.save_scheduled_task(&task).expect("save task");
+        let loaded = store.list_scheduled_tasks().expect("list tasks");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Daily PR review");
+
+        let run = ScheduledTaskRun {
+            id: "run-1".into(),
+            task_id: "task-1".into(),
+            task_name: "Daily PR review".into(),
+            status: "triggered".into(),
+            summary: "Started Claude Code session".into(),
+            session_id: Some("sess-1".into()),
+            started_at: 2_000,
+            finished_at: 2_100,
+        };
+        store.record_scheduled_task_run(&run).expect("save run");
+        let runs = store
+            .list_scheduled_task_runs(Some("task-1"), 20)
+            .expect("list runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "triggered");
+
+        store.delete_scheduled_task("task-1").expect("delete task");
+        assert!(store.list_scheduled_tasks().expect("empty").is_empty());
+        assert!(store
+            .list_scheduled_task_runs(Some("task-1"), 20)
+            .expect("cascaded runs")
             .is_empty());
     }
 

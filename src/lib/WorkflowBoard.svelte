@@ -126,6 +126,14 @@
   // The same workflow seen as cards on a canvas or as its last run laid out over time.
   const modeKey = "lume:workflow-board:mode";
   let boardMode = $state<"board" | "timeline">((() => { try { return localStorage.getItem(modeKey) === "timeline" ? "timeline" : "board"; } catch { return "board"; } })());
+  let shortcutsOpen = $state(false);
+  // The shortcuts card closes on any click outside it.
+  $effect(() => {
+    if (!shortcutsOpen) return;
+    const close = (event: PointerEvent) => { if (!(event.target instanceof Element && event.target.closest(".shortcuts"))) shortcutsOpen = false; };
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  });
   function setBoardMode(mode: "board" | "timeline") {
     boardMode = mode;
     try { localStorage.setItem(modeKey, mode); } catch { /* the choice just is not remembered */ }
@@ -1476,36 +1484,38 @@
     </div>
   {/if}
 
-  {#if !touch && !basicActive}
-    <p class="shortcut-legend" aria-label={tr("Keyboard shortcuts", "Atalhos de teclado")}>
-      <span><kbd>Esc</kbd>{tr("Back to chats", "Voltar aos chats")}</span>
-      <span><kbd>Space</kbd>{tr("Pause or resume", "Pausar ou retomar")}</span>
-      <span><kbd>←</kbd><kbd>→</kbd>{tr("Switch agent", "Trocar de agente")}</span>
-      <span><kbd>Tab</kbd>{tr("Board / Timeline", "Board / Linha do tempo")}</span>
-      <span><kbd>Del</kbd>{tr("Remove selected", "Remover selecionado")}</span>
-    </p>
-  {/if}
-
   <header class="board-toolbar">
-    <span class="board-mode" data-tour="board-mode" role="group" aria-label={tr("View", "Visualização")}>
-      <button class:on={boardMode === "board"} type="button" aria-pressed={boardMode === "board"} onclick={() => setBoardMode("board")}>{tr("Board", "Board")}</button>
-      <button class:on={boardMode === "timeline"} type="button" aria-pressed={boardMode === "timeline"} onclick={() => setBoardMode("timeline")}>{tr("Timeline", "Linha do tempo")}</button>
-    </span>
-    {#if group}
-      <span class="board-mode board-layout" role="group" aria-label={tr("Layout", "Disposição")}>
-        <button class:on={basicActive} type="button" data-board-layout="basic" aria-pressed={basicActive} aria-disabled={basicFit && !basicFit.ok ? "true" : undefined} title={basicFit && !basicFit.ok ? basicMisfitMessage(basicFit.reason) : tr("Three fixed slots: orchestrator, implementer, reviewer or tester", "Três espaços fixos: orquestrador, implementador, revisor ou testador")} onclick={() => setLayoutMode("basic")}>{tr("Basic", "Básico")}</button>
-        <button class:on={!basicActive} type="button" data-board-layout="canvas" aria-pressed={!basicActive} title={tr("Free canvas with arrows", "Canvas livre com setas")} onclick={() => setLayoutMode("canvas")}>Canvas</button>
-      </span>
-    {/if}
     {#if groups.length}<LumeSelect value={activeId} options={groups.map((item, index) => ({ value: item.id, label: groupName(item, index) }))} ariaLabel={tr("Select workflow", "Selecionar workflow")} minWidth={132} variant="heading" onValueChange={activate} />{/if}
     <button type="button" title={tr("New workflow", "Novo workflow")} aria-label={tr("New workflow", "Novo workflow")} onclick={createGroup}><LumeIcon name="plus" size={16} /></button>
-    <button class:confirm={confirmingDelete} class="delete-workflow" type="button" disabled={!group || locked || deleting} title={confirmingDelete ? tr("Click again to delete this workflow", "Clique de novo para excluir este workflow") : tr("Delete workflow", "Excluir workflow")} aria-label={confirmingDelete ? tr("Confirm deleting this workflow", "Confirmar exclusão deste workflow") : tr("Delete workflow", "Excluir workflow")} onclick={requestDeleteGroup}><LumeIcon name="trash" size={15} />{#if confirmingDelete}<span>{tr("Delete?", "Excluir?")}</span>{/if}</button>
     <span class="toolbar-divider"></span>
-    {#if simulatorAvailable}<button class="sim-toggle" class:active={Boolean(demo)} type="button" title={tr("Preview card and pipe states", "Visualizar estados dos cards e canos")} aria-pressed={Boolean(demo)} onclick={toggleDemo}><LumeIcon name="bolt" size={14} />{tr("Simulate", "Simular")}</button>{/if}
+    <span class="board-mode" data-tour="board-mode" role="group" aria-label={tr("View", "Visualização")}>
+      {#if group}
+        <button class:on={boardMode === "board" && basicActive} type="button" data-board-layout="basic" aria-pressed={boardMode === "board" && basicActive} aria-disabled={basicFit && !basicFit.ok ? "true" : undefined} title={basicFit && !basicFit.ok ? basicMisfitMessage(basicFit.reason) : tr("Three fixed slots: orchestrator, implementer, reviewer or tester", "Três espaços fixos: orquestrador, implementador, revisor ou testador")} onclick={() => { setBoardMode("board"); setLayoutMode("basic"); }}>{tr("Basic", "Básico")}</button>
+      {/if}
+      <button class:on={boardMode === "board" && !basicActive} type="button" data-board-layout="canvas" aria-pressed={boardMode === "board" && !basicActive} title={tr("Free canvas with arrows", "Canvas livre com setas")} onclick={() => { setBoardMode("board"); if (group) setLayoutMode("canvas"); }}>Canvas</button>
+      <button class:on={boardMode === "timeline"} type="button" aria-pressed={boardMode === "timeline"} onclick={() => setBoardMode("timeline")}>{tr("Timeline", "Linha do tempo")}</button>
+    </span>
     {#if touch}<button class="add-agent-icon" type="button" disabled={locked || adding} title={tr("Add an agent", "Adicionar um agente")} aria-label={tr("Add an agent", "Adicionar um agente")} onclick={() => openPicker()}><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M8 6h8a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3ZM3 12v3M21 12v3M9.5 12v1.5M14.5 12v1.5M9.5 17h5" /></svg></button>{/if}
     {#if !touch}<button class="add-agent" type="button" disabled={locked || adding} onclick={() => openPicker()}><LumeIcon name="plus" size={14} />{tr("Agent", "Agente")}</button>{/if}
     <span class="save-state" aria-live="polite">{saving ? tr("Saving…", "Salvando…") : saveFailed ? tr("Not saved", "Não salvo") : ""}</span>
     {#if saveFailed}<button type="button" title={tr("Retry saving", "Tentar salvar novamente")} aria-label={tr("Retry saving", "Tentar salvar novamente")} onclick={() => void retrySave()}><LumeIcon name="refresh" size={15} /></button>{/if}
+    <span class="toolbar-divider"></span>
+    {#if simulatorAvailable}<button class="sim-toggle" class:active={Boolean(demo)} type="button" title={tr("Simulate card and pipe states", "Simular estados dos cards e canos")} aria-label={tr("Simulate", "Simular")} aria-pressed={Boolean(demo)} onclick={toggleDemo}><LumeIcon name="bolt" size={14} /></button>{/if}
+    <button class:confirm={confirmingDelete} class="delete-workflow" type="button" disabled={!group || locked || deleting} title={confirmingDelete ? tr("Click again to delete this workflow", "Clique de novo para excluir este workflow") : tr("Delete workflow", "Excluir workflow")} aria-label={confirmingDelete ? tr("Confirm deleting this workflow", "Confirmar exclusão deste workflow") : tr("Delete workflow", "Excluir workflow")} onclick={requestDeleteGroup}><LumeIcon name="trash" size={15} />{#if confirmingDelete}<span>{tr("Delete?", "Excluir?")}</span>{/if}</button>
+    {#if !touch}
+      <span class="shortcuts">
+        <button class="shortcuts-toggle" class:on={shortcutsOpen} type="button" title={tr("Keyboard shortcuts", "Atalhos de teclado")} aria-label={tr("Keyboard shortcuts", "Atalhos de teclado")} aria-expanded={shortcutsOpen} onclick={() => (shortcutsOpen = !shortcutsOpen)}>?</button>
+        {#if shortcutsOpen}
+          <span class="shortcut-legend" role="note" transition:fade={{ duration: duration(110) }}>
+            <span><kbd>Esc</kbd>{tr("Back to chats", "Voltar aos chats")}</span>
+            <span><kbd>Space</kbd>{tr("Pause or resume", "Pausar ou retomar")}</span>
+            <span><kbd>←</kbd><kbd>→</kbd>{tr("Switch agent", "Trocar de agente")}</span>
+            <span><kbd>Tab</kbd>{tr("Board / Timeline", "Board / Linha do tempo")}</span>
+            <span><kbd>Del</kbd>{tr("Remove selected", "Remover selecionado")}</span>
+          </span>
+        {/if}
+      </span>
+    {/if}
     <button class="close-board" type="button" title={tr("Back to chats", "Voltar aos chats")} aria-label={tr("Back to chats", "Voltar aos chats")} onclick={onClose}><svg class="exit-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3v18M21 3l-4.4 1.7v14.6L21 21" /><circle cx="7.4" cy="6.4" r="1.7" /><path d="M7 9.2l1.4 4.6M7.6 10.5l3.4 1.6M7.4 10.2 4.4 11.8M8.4 13.8l2.7 3 .3 3.9M8.4 13.8l-2.9 2.6-1.3 3.5" /></svg></button>
   </header>
 
@@ -1866,20 +1876,24 @@
   .port-in { left: -13px; }.port-out { right: -13px; }
   .card-port i { width: 9px; height: 9px; border: 2px solid currentColor; border-radius: 50%; background: var(--workspace-raised); box-shadow: 0 1px 3px rgba(20, 38, 30, .25); transition: transform 140ms ease, color 140ms ease; }
   .card-port:hover i, .card-port:focus-visible i { color: var(--workspace-accent); transform: scale(1.35); }
-  .board-toolbar { position: absolute; z-index: 5; top: 16px; left: 18px; max-width: calc(100% - 270px); display: flex; align-items: center; gap: 7px; min-width: 0; padding: 6px 9px; border: 1px solid var(--workspace-line); border-radius: 16px; background: var(--hud-surface); box-shadow: var(--hud-shadow); }
-  .toolbar-divider { height: 19px; width: 1px; background: var(--workspace-line); }
+  .board-toolbar { position: absolute; z-index: 5; top: 14px; left: 16px; max-width: calc(100% - 250px); display: flex; align-items: center; gap: 4px; min-width: 0; padding: 5px 6px 5px 8px; border: 1px solid var(--workspace-line); border-radius: 14px; background: var(--hud-surface); box-shadow: var(--hud-shadow); }
+  .toolbar-divider { height: 18px; width: 1px; margin: 0 4px; background: var(--workspace-line); }
   .board-toolbar button, .board-navigation button, .board-panel > header button { width: 29px; height: 29px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; }
   .board-toolbar button:hover, .board-navigation button:hover, .board-panel > header button:hover { color: var(--workspace-accent); background: var(--workspace-subtle); }
-  .board-toolbar .add-agent { width: auto; display: flex; gap: 5px; padding: 0 8px; font-size: 11px; }
+  .board-toolbar .add-agent { width: auto; display: flex; gap: 5px; margin-left: 4px; padding: 0 10px; border: 1px solid var(--workspace-line) !important; color: var(--workspace-strong) !important; font-size: 11px; font-weight: 650; }
   .board-toolbar .add-agent-icon { width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-strong); background: var(--workspace-subtle); }
   .board-toolbar .add-agent-icon:disabled { opacity: .4; }
-  .board-toolbar .close-board { margin-left: 6px; }
+  .board-toolbar .close-board { margin-left: 2px; }
   .board-toolbar .close-board:hover .exit-icon { transform: translateX(1px); }
   .exit-icon { transition: transform 160ms ease; }
-  .shortcut-legend { position: absolute; z-index: 4; top: 66px; left: 20px; max-width: calc(100% - 300px); margin: 0; display: flex; flex-direction: column; gap: 5px; color: var(--workspace-muted); font-size: 10px; pointer-events: none; }
-  .shortcut-legend span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-  .shortcut-legend kbd { padding: 1px 5px; border: 1px solid var(--workspace-line); border-radius: 4px; color: var(--workspace-strong); background: var(--hud-surface); font: 700 10px/1.4 "SFMono-Regular", Consolas, monospace; }
-  @media (max-width: 860px) { .shortcut-legend { display: none; } }
+  .shortcuts { position: relative; display: inline-flex; }
+  .board-toolbar .shortcuts-toggle { font: 700 12px/1 inherit; }
+  .board-toolbar .shortcuts-toggle.on { color: var(--workspace-accent); background: var(--workspace-accent-soft); }
+  .shortcut-legend { position: absolute; z-index: 6; top: calc(100% + 10px); right: -6px; min-width: 196px; padding: 10px 12px; display: grid; gap: 7px; border: 1px solid var(--workspace-line); border-radius: 12px; color: var(--workspace-muted); background: var(--hud-surface); box-shadow: var(--hud-shadow); font-size: 11px; }
+  .shortcut-legend span { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .shortcut-legend kbd { min-width: 20px; padding: 1px 5px; text-align: center; border: 1px solid var(--workspace-line); border-radius: 5px; color: var(--workspace-strong); background: var(--workspace-subtle); font: 700 10px/1.4 "SFMono-Regular", Consolas, monospace; }
+  .shortcut-legend kbd + kbd { margin-left: -2px; }
+  .shortcut-legend span > kbd:last-of-type { margin-right: 4px; }
   .board-toolbar .delete-workflow:hover:not(:disabled) { color: var(--board-danger); }
   .board-toolbar .delete-workflow:disabled { opacity: .4; }
   .board-toolbar .delete-workflow.confirm { width: auto; padding: 0 9px; display: flex; gap: 5px; color: var(--board-danger); background: color-mix(in srgb, var(--board-danger) 12%, transparent); font-size: 10px; font-weight: 700; }
@@ -2050,7 +2064,7 @@
   .live-feed li b { color: var(--workspace-strong); font-weight: 650; }
   .live-feed li small { overflow: hidden; color: var(--workspace-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
   .live-feed time { color: var(--workspace-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
-  .sim-toggle { width: auto !important; padding: 0 9px !important; display: flex !important; gap: 5px; font-size: 11px; }
+  .sim-toggle { font-size: 11px; }
   .sim-toggle.active { color: var(--workspace-accent) !important; background: var(--workspace-accent-soft) !important; }
   .board-sim { position: absolute; z-index: 5; left: 50%; bottom: 16px; width: min(780px, calc(100% - 36px)); box-sizing: border-box; transform: translateX(-50%); padding: 10px 14px 12px; display: grid; gap: 8px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 40%, var(--workspace-line)); border-radius: 18px; background: var(--hud-surface); box-shadow: var(--hud-shadow); }
   .board-sim > header { display: flex; align-items: center; gap: 10px; }

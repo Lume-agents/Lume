@@ -148,9 +148,30 @@ pub fn list(project: Option<&str>) -> Vec<AgentExtensions> {
         return Vec::new();
     };
     let project = project.map(Path::new).filter(|path| path.is_dir());
-    AGENTS
-        .iter()
-        .filter_map(|spec| {
+    // Each agent asks its own CLI; side by side, one slow CLI does not hold back the others.
+    thread::scope(|scope| {
+        let handles = AGENTS
+            .iter()
+            .map(|spec| {
+                let home = &home;
+                scope.spawn(move || agent_extensions_for(spec, home, project))
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect()
+    })
+}
+
+fn agent_extensions_for(
+    spec: &AgentSpec,
+    home: &Path,
+    project: Option<&Path>,
+) -> Option<AgentExtensions> {
+    [spec]
+        .into_iter()
+        .find_map(|spec| {
             let cli = crate::executables::available(spec.cli);
             if !cli && !home.join(spec.config).is_dir() {
                 return None;
@@ -173,7 +194,6 @@ pub fn list(project: Option<&str>) -> Vec<AgentExtensions> {
             }
             Some(agent)
         })
-        .collect()
 }
 
 fn claude(home: &Path, project: Option<&Path>, agent: &mut AgentExtensions) {
@@ -216,11 +236,7 @@ fn claude(home: &Path, project: Option<&Path>, agent: &mut AgentExtensions) {
 
 fn codex(home: &Path, project: Option<&Path>, agent: &mut AgentExtensions) {
     if agent.cli {
-        match run_cli(
-            "codex",
-            &["plugin", "list", "--json"],
-            Duration::from_secs(60),
-        ) {
+        match codex_plugin_list(false) {
             Ok(output) => agent.items.extend(installed_plugins(&output)),
             Err(error) => agent.problems.push(format!("plugins: {error}")),
         }
@@ -477,6 +493,80 @@ fn push_file(
 }
 
 /// The installed plugins in a `plugin list --json` answer (Claude Code and Codex share its shape).
+/// How long the full Codex listing gets before Lume asks each marketplace on its own.
+const CODEX_FULL_LIST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// `codex plugin list --json`, which also asks the remote marketplace and can hang when it does not
+/// answer. Then each configured marketplace is listed by itself and the lists are merged.
+fn codex_plugin_list(available: bool) -> Result<String, String> {
+    let mut args = vec!["plugin", "list", "--json"];
+    if available {
+        args.push("--available");
+    }
+    // Once the full listing hung, this run of Lume goes straight to the marketplaces.
+    static FULL_LIST_HANGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let full_error = if FULL_LIST_HANGS.load(std::sync::atomic::Ordering::Relaxed) {
+        "`codex plugin list` did not answer".to_string()
+    } else {
+        match run_cli("codex", &args, CODEX_FULL_LIST_TIMEOUT) {
+            Ok(output) => return Ok(output),
+            Err(error) => {
+                FULL_LIST_HANGS.store(true, std::sync::atomic::Ordering::Relaxed);
+                error
+            }
+        }
+    };
+    let marketplaces = run_cli("codex", &["plugin", "marketplace", "list"], CLI_TIMEOUT)
+        .map(|output| codex_marketplace_names(&output))
+        .unwrap_or_default();
+    if marketplaces.is_empty() {
+        return Err(full_error);
+    }
+    let lists = marketplaces
+        .iter()
+        .map(|name| {
+            let mut args = args.clone();
+            args.extend(["--marketplace", name.as_str()]);
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            thread::spawn(move || {
+                let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+                run_cli("codex", &args, CODEX_FULL_LIST_TIMEOUT).ok()
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|handle| handle.join().ok().flatten())
+        .collect::<Vec<_>>();
+    if lists.is_empty() {
+        return Err(full_error);
+    }
+    Ok(merge_codex_plugin_lists(&lists))
+}
+
+/// The names in `codex plugin marketplace list`: the first column, past the header.
+fn codex_marketplace_names(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn merge_codex_plugin_lists(lists: &[String]) -> String {
+    let mut installed = Vec::new();
+    let mut available = Vec::new();
+    for value in lists.iter().filter_map(|list| serde_json::from_str::<Value>(list).ok()) {
+        for (key, into) in [("installed", &mut installed), ("available", &mut available)] {
+            if let Some(items) = value.get(key).and_then(Value::as_array) {
+                into.extend(items.iter().cloned());
+            }
+        }
+    }
+    serde_json::json!({ "installed": installed, "available": available }).to_string()
+}
+
 fn installed_plugins(output: &str) -> Vec<ExtensionItem> {
     let Ok(value) = serde_json::from_str::<Value>(output) else {
         return Vec::new();
@@ -536,7 +626,7 @@ pub fn catalog(agent: &str, refresh: bool) -> Result<Vec<CatalogPlugin>, String>
             &["plugin", "list", "--json", "--available"],
             CLI_TIMEOUT,
         )?,
-        "codex" => run_cli("codex", &["plugin", "list", "--json", "--available"], CLI_TIMEOUT)?,
+        "codex" => codex_plugin_list(true)?,
         "antigravity" => {
             let root = home().ok_or("Home directory is unavailable")?;
             let path = root.join(".gemini/antigravity-cli/cache/marketplaces/antigravity-plugins-official/marketplace.json");
@@ -1016,6 +1106,21 @@ fn files_with(directory: &Path, extension: &str, depth: usize) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_marketplaces_are_listed_one_by_one_when_the_full_list_hangs() {
+        let names = super::codex_marketplace_names(
+            "MARKETPLACE     ROOT\npersonal        /home/u\nopenai-curated  /home/u/.codex/.tmp/plugins\n",
+        );
+        assert_eq!(names, ["personal", "openai-curated"]);
+        let merged = super::merge_codex_plugin_lists(&[
+            r#"{"installed":[{"pluginId":"a@personal"}],"available":[]}"#.into(),
+            r#"{"installed":[],"available":[{"pluginId":"b@openai-curated"}]}"#.into(),
+        ]);
+        let value: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(value["installed"].as_array().unwrap().len(), 1);
+        assert_eq!(value["available"].as_array().unwrap().len(), 1);
+    }
+
     use super::*;
 
     #[test]

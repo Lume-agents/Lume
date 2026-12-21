@@ -58,7 +58,11 @@
       "deb": {
         "depends": [
           "libgtk-layer-shell0"
-        ]
+        ],
+        "desktopTemplate": "linux/lume.desktop"
+      },
+      "rpm": {
+        "desktopTemplate": "linux/lume.desktop"
       }
     },
     "macOS": {

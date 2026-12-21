@@ -437,6 +437,17 @@ test("a file named relative to another folder joins the absolute path of its edi
   assert.equal(displayFileChangePath("/work/app/src/lib/A.svelte", roots), "A.svelte");
   assert.equal(displayFileChangePath("/other/place/B.ts", roots), "/other/place/B.ts", "a file outside the project keeps its folder");
   assert.equal(displayFileChangePath("src/lib/A.svelte"), "A.svelte");
+  assert.equal(
+    displayFileChangePath("/home/me/Projects/Lume/src/lib/A.svelte", ["/home/me/Projects/Lume/src-tauri/src"]),
+    "/src/lib/A.svelte",
+    "a file beside the agent's folder is named from the folder they share",
+  );
+  assert.equal(
+    displayFileChangePath("/home/me/site/index.html", ["/home/me/Projects/Lume"]),
+    "/home/me/site/index.html",
+    "sharing only the home folder keeps the whole path",
+  );
+  assert.equal(displayFileChangePath("C:\\Users\\me\\Lume\\src\\a.ts", ["c:/users/me/Lume/src-tauri"]), "/src/a.ts");
   const twoOwners = [{ path: "/w/a/src/x.ts", added: 1, removed: 0 }, { path: "/w/b/src/x.ts", added: 2, removed: 0 }];
   mergeFileChanges(twoOwners, [{ path: "src/x.ts", added: 0, removed: 0 }]);
   assert.equal(twoOwners.length, 3, "a relative path two folders could own stays on its own");

@@ -221,7 +221,7 @@
                       <button class="file-node-trigger" type="button" title={shownPath} disabled={!opens} aria-expanded={opens ? selectedFileKey === fileKey : undefined} onclick={(event) => openFileCard(event, fileKey)}>
                         <span class="file-node-action">{run.category === "read" ? tr("Read", "Leu") : changeKind === "created" ? tr("Created", "Criou") : changeKind === "deleted" ? tr("Removed", "Removeu") : tr("Edited", "Editou")}</span>
                         <FileTypeIcon {path} />
-                        <span class="file-node-name">{displayFileChangePath(shownPath)}</span>
+                        <span class="file-node-name">{displayFileChangePath(shownPath, workingDirectory ? [workingDirectory] : [])}</span>
                         {#if card.added || card.removed}<span class="file-node-stats"><b class="added"><RollingNumber value={card.added} prefix="+" /></b><b class="removed"><RollingNumber value={card.removed} prefix="−" /></b></span>{/if}
                       </button>
                       {#if opens && selectedFileKey === fileKey}
@@ -233,7 +233,7 @@
                             <button class="file-card-close" type="button" aria-label={tr("Close", "Fechar")} onclick={() => (selectedFileKey = "")}><LumeIcon name="close" size={12} /></button>
                           </header>
                           {#if image}
-                            <ChangedImagePreview {path} name={displayFileChangePath(shownPath)} kind={changeKind} {language} />
+                            <ChangedImagePreview {path} name={displayFileChangePath(shownPath, workingDirectory ? [workingDirectory] : [])} kind={changeKind} {language} />
                           {:else if card.lines.length}
                             <div class="file-card-diff">
                               {#each card.lines as line, lineIndex (lineIndex)}

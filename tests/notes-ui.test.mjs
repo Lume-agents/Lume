@@ -14,7 +14,6 @@ import { executable, browserArguments } from "./support/browser.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const output = mkdtempSync(join(tmpdir(), "lume-notes-ui-"));
-const read = (path) => readFileSync(join(root, path), "utf8");
 
 await build({
   stdin: {

@@ -4,7 +4,11 @@ export interface FileChangeSummary {
   removed: number;
 }
 
-/** A file outside the project keeps its full path; `roots` are the folders that count as the project. */
+/**
+ * How a changed file is named: by its name inside the project; outside it, from the folder it shares with the
+ * project ("/src/lib/A.svelte" for an agent started in "…/app/src-tauri"), or whole when they only share the
+ * home folder or less.
+ */
 export function displayFileChangePath(path: string, roots: string[] = []): string {
   const normalized = path.trim();
   const isExternal =
@@ -15,9 +19,34 @@ export function displayFileChangePath(path: string, roots: string[] = []): strin
       const base = root.replace(/\\/g, "/").replace(/\/+$/, "");
       return base && flat.toLowerCase().startsWith(`${base.toLowerCase()}/`);
     });
-    if (!inside) return normalized;
+    if (!inside) return pathFromSharedFolder(flat, roots) ?? normalized;
   }
   return normalized.split(/[\\/]/).pop() || normalized;
+}
+
+/** Folders deep enough to name a project: below a user's home ("/home/me", "/Users/me", "C:/Users/me"). */
+function homeDepth(segments: string[]): number {
+  const [first = "", second = ""] = segments;
+  if (/^[a-z]:$/i.test(first)) return /^users$/i.test(second) ? 3 : 1;
+  if (/^(?:home|users)$/i.test(first)) return 2;
+  return first === "root" ? 1 : 0;
+}
+
+function pathFromSharedFolder(path: string, roots: string[]): string | null {
+  if (path.startsWith("..")) return null;
+  const segments = path.split("/").filter(Boolean);
+  const windows = /^[a-z]:$/i.test(segments[0] ?? "");
+  let best = 0;
+  for (const root of roots) {
+    const rootSegments = root.replace(/\\/g, "/").split("/").filter(Boolean);
+    let shared = 0;
+    while (
+      shared < rootSegments.length && shared < segments.length - 1
+      && (windows ? rootSegments[shared].toLowerCase() === segments[shared].toLowerCase() : rootSegments[shared] === segments[shared])
+    ) shared += 1;
+    best = Math.max(best, shared);
+  }
+  return best > homeDepth(segments) ? `/${segments.slice(best).join("/")}` : null;
 }
 
 function cleanPath(value: string, workingDirectory?: string): string | null {

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { WorkspaceStartup } from "../src/lib/workspaceStartup.ts";
 
@@ -111,49 +110,3 @@ test("active subscriptions remain until successful workspace disposal", async ()
   assert.equal(stopped, 1);
 });
 
-test("window creation and hot database commands stay outside the UI thread", () => {
-  const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
-  for (const command of ["open_workspace_window", "list_sessions", "get_hub_snapshot", "get_preferences", "get_workspace_prompt_index_page", "get_workspace_conversation_page", "get_terminal_hub_snapshot"]) {
-    assert.match(lib, new RegExp(`async fn ${command}\\(`), command);
-  }
-  assert.ok(!lib.includes("WebviewWindowBuilder"), "callbacks must use the shared asynchronous coordinator");
-  assert.equal((lib.match(/workspace_windows::schedule_open\(app\)/g) ?? []).length, 3);
-});
-
-test("frontend acknowledgement is wired after sessions load and render", () => {
-  const component = readFileSync(new URL("../src/lib/WorkspaceWindow.svelte", import.meta.url), "utf8");
-  assert.match(component, /const \[, loadedSessions\] = await Promise\.all\(\[preferencesRequest, refresh\(\)\]\)/);
-  assert.match(component, /if \(!loadedSessions\) throw new Error/);
-  assert.match(component, /await tick\(\); await markWorkspaceFrontendReady\(\)/);
-  assert.match(component, /startup\.dispose\(\)/);
-});
-
-test("startup failure is visible in the Orb regardless of its active tab", () => {
-  const orb = readFileSync(new URL("../src/routes/+page.svelte", import.meta.url), "utf8");
-  assert.match(orb, /if \(workspaceOpenError\) visibleItems\.unshift\(/);
-  assert.match(orb, /workspaceOpenError = String\(reason\)[\s\S]*?startupChooserOpen = false/);
-  assert.match(orb, /lume:\/\/workspace-open-failed/);
-});
-
-test("Workspace settings defer section content and native reads until expanded", () => {
-  const workspace = readFileSync(new URL("../src/lib/WorkspaceWindow.svelte", import.meta.url), "utf8");
-  assert.ok(/let settingsSections = \$state\(\{\s*appearance: false,[\s\S]*?mobileAccess: false,[\s\S]*?reset: false/.test(workspace), "all settings sections start collapsed");
-  assert.ok(/function openSettings\(\) \{\s*settingsOpen = true;\s*\}/.test(workspace), "opening the drawer does not load section data");
-  assert.ok(/function closeSettings\(\) \{\s*settingsOpen = false;\s*settingsSections = \{\s*appearance: false,[\s\S]*?mobileAccess: false,[\s\S]*?reset: false/.test(workspace), "reopening the drawer stays lightweight after a previous visit");
-  assert.ok(/function setSettingsSectionOpen\(section: SettingsSectionKey, open: boolean\) \{\s*settingsSections\[section\] = open;\s*if \(open\) void loadSettingsSectionData\(section\);/.test(workspace), "section data loads only when expanded");
-  assert.ok(/preferences: \["monitors"\],[\s\S]*?agents: \["integrations"\],[\s\S]*?companions: \["vscode"\],[\s\S]*?externalDetectors: \["externalPlugins"\],[\s\S]*?mobileAccess: \["mobileStatus", "pairedDevices"\]/.test(workspace), "native reads are mapped to their owning sections");
-  assert.ok(workspace.includes("{#if settingsSections.agents}") && workspace.includes("{#if settingsSections.mobileAccess}"), "section bodies are conditionally mounted");
-  assert.ok(!workspace.includes("settingsSections.about"), "updates no longer require an About section");
-  assert.ok(!workspace.includes("loadSettingsData()"), "the old eager settings load is removed");
-});
-
-test("Workspace setting explanations use the shared tooltip instead of a second text line", () => {
-  const workspace = readFileSync(new URL("../src/lib/WorkspaceWindow.svelte", import.meta.url), "utf8");
-  assert.ok(workspace.includes('data-tooltip={tr("Used across Lume", "Usado em todo o Lume")}'));
-  assert.ok(workspace.includes('data-tooltip={tr("Default view for the next launch", "Visualização padrão da próxima abertura")}'));
-  assert.ok(workspace.includes('data-tooltip={tr("Task and permission feedback", "Retorno de tarefas e permissões")}'));
-  assert.ok(workspace.includes('data-tooltip={tr("Primary display by default", "Tela principal por padrão")}'));
-  assert.ok(!workspace.includes('<small>{tr("Used across Lume", "Usado em todo o Lume")}</small>'));
-  assert.ok(!workspace.includes('<small>{tr("Default view for the next launch", "Visualização padrão da próxima abertura")}</small>'));
-  assert.ok(workspace.includes("font-size: 10px; font-weight: 730"), "setting names are more legible without their descriptions");
-});

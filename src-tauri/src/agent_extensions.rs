@@ -1304,24 +1304,4 @@ mod tests {
 
 #[cfg(test)]
 mod machine {
-    // Reads this machine's agents: cargo test agent_extensions::machine -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn lists_this_machines_extensions() {
-        for agent in super::list(Some(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))) {
-            println!(
-                "{} cli={} problems={:?}",
-                agent.label, agent.cli, agent.problems
-            );
-            for item in agent.items.iter().take(40) {
-                println!(
-                    "  {:<11} {:<8} {} — {}",
-                    item.kind,
-                    item.scope,
-                    item.name,
-                    item.description.chars().take(60).collect::<String>()
-                );
-            }
-        }
-    }
 }

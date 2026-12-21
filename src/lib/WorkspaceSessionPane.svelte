@@ -6,7 +6,7 @@
   import { sessionContextUsage } from "$lib/contextUsage";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import type { ComposerTriggers, InteractiveQuestion, PendingQuestion, PermissionAction, QuestionAnswer, SessionActivity, SessionResult } from "$lib/domain";
+  import type { ComposerTriggers, InteractiveQuestion, PendingQuestion, PermissionAction, PromptAttachment, QuestionAnswer, SessionActivity, SessionResult } from "$lib/domain";
   import type { PromptAttachmentInput } from "$lib/domain";
   import type { ExternalWriterConflict, HubSession } from "$lib/hubProtocol";
   import type { Language } from "$lib/i18n";
@@ -42,6 +42,9 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import LumeSelect from "$lib/LumeSelect.svelte";
   import { parsePromptIntent, promptWithIntent, type PromptIntent } from "$lib/promptIntent";
   import QuestionAnswerCard from "$lib/QuestionAnswerCard.svelte";
+  import ShellTerminalPanel from "$lib/ShellTerminalPanel.svelte";
+  import UserCommandCard from "$lib/UserCommandCard.svelte";
+  import { dismissShellRun, onShellRuns, runShellCommand, shellRunFor, type ShellRun } from "$lib/shellTerminals";
   import { isQuestionAnswerId } from "$lib/questionAnswers";
   import { agentSlashCommands, displayCommandPrefix, filterSlashCommands, findSlashCommand, loadAgentSlashCommands, normalizeCommandForCli, slashCommandQuery, slashCommandText, type AgentSlashCommand, type SlashCommand } from "$lib/slashCommands";
   import { caretOnEdgeLine, dedupePromptEntries, emptyPromptHistory, historyEntries, stepPromptHistory } from "$lib/promptHistory";
@@ -317,6 +320,16 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   let writerConflictError = $state("");
   let writerConflictPrimaryButton = $state<HTMLButtonElement | null>(null);
   let sendError = $state("");
+  // `!command`: the chat's terminal, kept outside the pane so it survives switching chats.
+  let shellRun = $state<ShellRun | undefined>(undefined);
+  let shellStarting = $state(false);
+  $effect(() => {
+    const sessionId = session.id;
+    shellRun = shellRunFor(sessionId);
+    return onShellRuns((run) => {
+      if (run.sessionId === sessionId) shellRun = shellRunFor(sessionId);
+    });
+  });
   let promptAttachments = $state<PromptAttachmentInput[]>([]);
   // Notes sent with the next prompt (redacted, after it), and the ones an `@note:` search found.
   let attachedNotes = $state<SessionNote[]>([]);
@@ -813,6 +826,11 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   const freshChat = $derived(!hasConversationMessage && timeline.length === 0 && !canLoadEarlier && !promptIsRunning && !introDismissed);
   const composerInIntroPosition = $derived(freshChat || composerTransition === "out");
   const canQueue = $derived(session.capabilities.promptDeliveries.includes("queue"));
+  // While the agent works, Enter either queues the message for after it or steers the running task with it.
+  let runningDelivery = $state<"queue" | "steer">("queue");
+  let queueExpanded = $state(false);
+  const canSteerNew = $derived(session.capabilities.promptDeliveries.includes("steer"));
+  const steering = $derived(runningDelivery === "steer" && canSteerNew);
   const canCompose = $derived(Boolean(
     session.capabilities.canPrompt || session.capabilities.canTakeControl
   ));
@@ -1402,6 +1420,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       }
       return tr("Open the source to respond", "Abra a origem para responder");
     }
+    if (promptIsRunning && steering) return tr("Steer the running task…", "Direcione a tarefa em andamento…");
     if (promptIsRunning && canQueue) return tr("Queue the next prompt…", "Coloque o próximo prompt na fila…");
     if (promptIsRunning) return tr("Agent is working…", "O agente está trabalhando…");
     return tr(`Message ${sessionName()}…`, `Mensagem para ${sessionName()}…`);
@@ -1478,6 +1497,42 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     }
   }
 
+  /** `!gh auth login`: runs in a terminal above the composer, where its questions can be answered. */
+  async function runShell(command: string) {
+    if (!command.trim()) {
+      sendError = tr("Type a command after the !", "Escreva um comando depois do !");
+      return;
+    }
+    if (shellStarting) return;
+    if (shellRun && !shellRun.finished) {
+      sendError = tr("A command is still running in this chat. Stop it or wait for it to end.", "Ainda há um comando rodando neste chat. Pare-o ou espere ele terminar.");
+      return;
+    }
+    shellStarting = true;
+    sendError = "";
+    try {
+      const width = composerElement?.clientWidth ?? 640;
+      await runShellCommand(session.id, command, Math.max(40, Math.floor((width - 30) / 7.3)), 12);
+      resetPromptHistory();
+      closeMention();
+      prompt = "";
+    } catch (error) {
+      const message = String(error).replace(/^Error:\s*/, "");
+      const known: Record<string, string> = {
+        "Comandos com ! rodam só em chats deste computador": tr("! commands only run in chats on this computer", "Comandos com ! rodam só em chats deste computador"),
+        "Este chat não tem uma pasta de projeto para rodar o comando": tr("This chat has no project folder to run the command in", "Este chat não tem uma pasta de projeto para rodar o comando"),
+      };
+      sendError = known[message] ?? message;
+    } finally {
+      shellStarting = false;
+    }
+  }
+
+  function prefillComposer(text: string) {
+    prompt = prompt.trim() ? `${prompt.trimEnd()}\n\n${text}` : text;
+    promptInput?.focus();
+  }
+
   async function sendPrompt() {
     const value = prompt.trim();
     const attachments = promptAttachments;
@@ -1485,6 +1540,10 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     const mentionSnapshot = [...mentionedChats];
     const fileMentionSnapshot = [...selectedFileMentions];
     const commandPrefix = triggers.commands;
+    if (value.startsWith("!") && commandPrefix !== "!" && attachments.length === 0 && directTargets.length === 0) {
+      await runShell(value.slice(1));
+      return;
+    }
     if (
       attachments.length === 0
       && directTargets.length === 0
@@ -1546,7 +1605,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       takeoverAcceptButton?.focus();
       return;
     }
-    const delivery = promptIsRunning ? "queue" : "new_turn";
+    const delivery = promptIsRunning ? (steering ? "steer" : "queue") : "new_turn";
     const transitionFromFresh = freshChat;
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const sourceRect = promptInput?.getBoundingClientRect() ?? composerElement?.querySelector(".rich-prompt-editor")?.getBoundingClientRect() ?? null;
@@ -3540,6 +3599,13 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
               {/if}
             </div>
           </div>
+        {:else if item.kind === "user_command"}
+          <div class="conversation-row user-row">
+            <span class="time-gutter"><time>{time(item.createdAt)}</time></span>
+            <div class="conversation-entry">
+              <UserCommandCard activity={item} {language} onSendToAgent={canCompose ? prefillComposer : undefined} />
+            </div>
+          </div>
         {:else if item.kind === "interrupt" || item.kind === "compact" || item.kind === "connection" || item.kind === "model_change"}
           <div class="conversation-row agent-row">
             <span class="time-gutter"><time>{time(item.createdAt)}</time></span>
@@ -3764,16 +3830,65 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     {#if composerInIntroPosition}
       <div class="composer-welcome"><LumeMascot status="idle" awake size={45} /><strong>{tr("Hello. What shall we work on?", "Olá. No que vamos trabalhar?")}</strong></div>
     {/if}
+    {#if shellRun}
+      {#key shellRun.id}
+        <ShellTerminalPanel
+          run={shellRun}
+          {language}
+          onClose={() => dismissShellRun(session.id)}
+          onSendToAgent={(text) => { dismissShellRun(session.id); prefillComposer(text); }}
+        />
+      {/key}
+    {/if}
     {#if queuedPrompts.length}
-      <div class="queue-tray">
-        <span><i>{queuedPrompts.length}</i><b>{nextQueuedPrompt?.kind === "codex_queued_prompt" ? tr("Codex CLI · read only", "CLI do Codex · somente leitura") : tr("Queued", "Na fila")}</b><small>{nextQueuedPrompt?.detail || nextQueuedPrompt?.title}</small></span>
-        {#if canSteer || canRunQueued}
-          <button type="button" disabled={steeringQueued} onclick={() => void steerNextPrompt()}
-            title={session.agent === "claude_code"
-              ? (canRunQueued ? tr("Send the next queued message now", "Enviar agora a próxima mensagem da fila") : tr("Stop the running message and send this one", "Interromper a mensagem em andamento e enviar esta"))
-              : tr("Steer into the current task", "Enviar para a tarefa atual")}>
-            <LumeIcon name="steer" size={14} />
-            {session.agent === "claude_code" && canSteer ? tr("Interrupt and send", "Interromper e enviar") : tr("Send now", "Enviar agora")}
+      {@const shownQueue = queueExpanded ? queuedPrompts : queuedPrompts.slice(0, 1)}
+      <div class="queue-tray" class:expanded={queueExpanded}>
+        <header>
+          <i>{queuedPrompts.length}</i>
+          <b>{nextQueuedPrompt?.kind === "codex_queued_prompt" ? tr("Codex CLI · read only", "CLI do Codex · somente leitura") : queuedPrompts.length === 1 ? tr("Queued next", "Próxima na fila") : tr(`${queuedPrompts.length} queued`, `${queuedPrompts.length} na fila`)}</b>
+          <button class="queue-toggle" type="button" aria-expanded={queueExpanded} onclick={() => (queueExpanded = !queueExpanded)}
+            title={queueExpanded ? tr("Collapse", "Recolher") : tr("Show the whole message", "Mostrar a mensagem inteira")}>
+            <span class:open={queueExpanded}><LumeIcon name="chevron-down" size={12} /></span>
+          </button>
+          {#if canSteer || canRunQueued}
+            <button class="queue-steer" type="button" disabled={steeringQueued} onclick={() => void steerNextPrompt()}
+              title={session.agent === "claude_code"
+                ? (canRunQueued ? tr("Send the next queued message now", "Enviar agora a próxima mensagem da fila") : tr("Stop the running message and send this one", "Interromper a mensagem em andamento e enviar esta"))
+                : tr("Steer into the current task", "Enviar para a tarefa atual")}>
+              <LumeIcon name="steer" size={14} />
+              {session.agent === "claude_code" && canSteer ? tr("Interrupt and send", "Interromper e enviar") : tr("Send now", "Enviar agora")}
+            </button>
+          {/if}
+        </header>
+        <ol>
+          {#each shownQueue as queued, index (queued.id)}
+            {@const images = (queued.attachments ?? []).filter((attachment: PromptAttachment) => attachment.previewDataUrl || (attachment.path && isImageAttachmentPath(attachment.path)))}
+            {@const files = (queued.attachments ?? []).filter((attachment: PromptAttachment) => !images.includes(attachment))}
+            <li>
+              {#if queueExpanded && queuedPrompts.length > 1}<span class="queue-index">{index + 1}</span>{/if}
+              <div class="queue-body">
+                {#if queued.detail}
+                  <button class="queue-text" class:clamped={!queueExpanded} type="button" onclick={() => (queueExpanded = !queueExpanded)}>{queued.detail}</button>
+                {/if}
+                {#if images.length || files.length}
+                  <div class="queue-attachments">
+                    {#each images as attachment}
+                      <AttachmentImage {attachment} {language} width={queueExpanded ? 64 : 34} height={queueExpanded ? 48 : 26} radius={6} />
+                    {/each}
+                    {#each files as attachment}
+                      <span class="queue-file" title={attachment.name}>
+                        <LumeIcon name={attachment.mimeType === attachedNoteMimeType ? "note" : "file"} size={11} />{attachment.name}
+                      </span>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            </li>
+          {/each}
+        </ol>
+        {#if !queueExpanded && queuedPrompts.length > 1}
+          <button class="queue-more" type="button" onclick={() => (queueExpanded = true)}>
+            {tr(`+${queuedPrompts.length - 1} more`, `+${queuedPrompts.length - 1} na fila`)}
           </button>
         {/if}
       </div>
@@ -4104,7 +4219,19 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           onCaretChange={(caret) => void refreshMention(caret)}
         />
       </div>
-      {#if promptIsRunning && canQueue}<span class="queue-label">{tr("Next", "Próximo")}</span>{/if}
+      {#if promptIsRunning && canQueue}
+        {#if canSteerNew}
+          <button class="queue-label" class:steer={steering} type="button" aria-pressed={steering}
+            onclick={() => { runningDelivery = steering ? "queue" : "steer"; promptInput?.focus(); }}
+            title={steering
+              ? tr("Steer: the message reaches the agent now, in the running task. Click to queue instead.", "Direcionar: a mensagem chega ao agente agora, na tarefa em andamento. Clique para pôr na fila.")
+              : tr("Queue: the message waits for the running task to end. Click to steer the task now instead.", "Fila: a mensagem espera a tarefa em andamento terminar. Clique para direcionar a tarefa agora.")}>
+            {#key steering}<span in:fly={{ y: steering ? 6 : -6, duration: motionDuration(160), easing: cubicOut }}>{steering ? tr("Steer", "Direcionar") : tr("Queue", "Fila")}</span>{/key}
+          </button>
+        {:else}
+          <span class="queue-label">{tr("Queue", "Fila")}</span>
+        {/if}
+      {/if}
       {#if contextTokens}
         <span class="context-meter {contextLevel}" role="img" aria-label={contextLabel} title={contextLabel} style:--context={contextPercent}>
           <svg viewBox="0 0 20 20" aria-hidden="true"><circle class="track" cx="10" cy="10" r="7.5" /><circle class="fill" cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray="{contextPercent} 100" /></svg>
@@ -4112,7 +4239,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
         </span>
       {/if}
       {#if promptIsRunning && session.capabilities.canInterrupt && !planeLaunching}
-        <button class="stop-button" type="button" disabled={interrupting} onclick={() => void interruptAgentPrompt()} aria-label={tr("Interrupt prompt", "Interromper prompt")} title={tr("Interrupt prompt · Enter queues", "Interromper prompt · Enter adiciona à fila")}>
+        <button class="stop-button" type="button" disabled={interrupting} onclick={() => void interruptAgentPrompt()} aria-label={tr("Interrupt prompt", "Interromper prompt")} title={steering ? tr("Interrupt prompt · Enter steers the task", "Interromper prompt · Enter direciona a tarefa") : tr("Interrupt prompt · Enter queues", "Interromper prompt · Enter adiciona à fila")}>
           {#if interrupting}<i class="send-spinner"></i>{:else}<LumeIcon name="stop" size={15} />{/if}
         </button>
       {:else}
@@ -4669,12 +4796,29 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .composer.fresh { position: absolute; top: 50%; right: 0; left: 0; z-index: 3; border-top: 0; background: transparent; transform: translateY(-50%); }
   .composer-welcome { max-width: 760px; margin: 0 auto 24px; display: flex; align-items: center; justify-content: center; gap: 13px; }
   .composer-welcome strong { color: var(--workspace-strong); font-size: clamp(15px, 2.2cqw, 22px); font-weight: 710; letter-spacing: -.025em; }
-  .queue-tray { max-width: 760px; min-height: 34px; margin: 0 auto 8px; padding: 4px 5px 4px 8px; display: flex; align-items: center; gap: 8px; border: 1px solid color-mix(in srgb, #4e98ca 25%, var(--workspace-line)); border-radius: 10px; background: color-mix(in srgb, #4e98ca 7%, var(--workspace-raised)); }
-  .queue-tray > span { min-width: 0; flex: 1; display: flex; align-items: center; gap: 7px; }
-  .queue-tray i { width: 18px; height: 18px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 6px; color: #4e98ca; background: color-mix(in srgb, #4e98ca 12%, transparent); font-size: 10px; font-style: normal; font-weight: 800; }
-  .queue-tray b { color: #4e98ca; font-size: 10px; }.queue-tray small { min-width: 0; overflow: hidden; color: var(--workspace-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-  .composer .queue-tray button { width: auto; min-width: max-content; height: 26px; padding: 0 8px; display: flex; gap: 5px; border-radius: 7px; color: #4e98ca; background: transparent; font-size: 10px; font-weight: 780; }
-  .composer .queue-tray button:hover:not(:disabled) { background: color-mix(in srgb, #4e98ca 10%, transparent); transform: none; }
+  .queue-tray { --queue: #4e98ca; max-width: 760px; margin: 0 auto 8px; padding: 5px 5px 7px 8px; display: flex; flex-direction: column; gap: 3px; border: 1px solid color-mix(in srgb, var(--queue) 25%, var(--workspace-line)); border-radius: 12px; background: color-mix(in srgb, var(--queue) 7%, var(--workspace-raised)); }
+  .queue-tray header { min-height: 26px; display: flex; align-items: center; gap: 7px; }
+  .queue-tray header i { width: 18px; height: 18px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 6px; color: var(--queue); background: color-mix(in srgb, var(--queue) 12%, transparent); font-size: 10px; font-style: normal; font-weight: 800; }
+  .queue-tray header b { min-width: 0; flex: 1; color: var(--queue); font-size: 10px; }
+  .composer .queue-tray button { width: auto; height: auto; min-width: 0; border: 0; color: inherit; background: transparent; font: inherit; transform: none; }
+  .composer .queue-tray .queue-toggle { width: 24px; height: 24px; padding: 0; display: grid; place-items: center; border-radius: 7px; color: var(--workspace-muted); }
+  .queue-toggle span { display: grid; transition: rotate 180ms var(--lume-ease-out); }
+  .queue-toggle span.open { rotate: 180deg; }
+  .composer .queue-tray .queue-steer { min-width: max-content; height: 26px; padding: 0 8px; display: flex; align-items: center; gap: 5px; border-radius: 7px; color: var(--queue); font-size: 10px; font-weight: 780; }
+  .composer .queue-tray :is(.queue-toggle, .queue-steer):hover:not(:disabled) { background: color-mix(in srgb, var(--queue) 10%, transparent); }
+  .queue-tray ol { margin: 0; padding: 0 0 0 25px; display: flex; flex-direction: column; gap: 7px; list-style: none; }
+  .queue-tray.expanded ol { max-height: 260px; overflow-y: auto; padding-right: 4px; }
+  .queue-tray li { min-width: 0; display: flex; gap: 7px; }
+  .queue-index { flex: none; width: 16px; padding-top: 1px; color: var(--workspace-muted); font-size: 10px; font-weight: 800; text-align: right; }
+  .queue-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 5px; }
+  .composer .queue-tray .queue-text { width: 100%; display: block; padding: 0; color: var(--workspace-strong); font-size: 12px; line-height: 1.4; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; cursor: pointer; }
+  .composer .queue-tray .queue-text.clamped { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
+  .queue-attachments { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .queue-file { max-width: 180px; height: 22px; padding: 0 7px; display: inline-flex; align-items: center; gap: 4px; overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 6px; color: var(--workspace-muted); background: var(--workspace-raised); font-size: 10px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+  .composer .queue-tray .queue-more { align-self: flex-start; margin-left: 25px; padding: 0; color: var(--queue); font-size: 10px; font-weight: 740; cursor: pointer; }
+  .composer .queue-tray .queue-more:hover { text-decoration: underline; }
+  .composer .queue-tray button:hover :global(.lume-icon) { transform: none; }
+  @media (prefers-reduced-motion: reduce) { .queue-toggle span { transition: none; } }
   .pending-attachments { max-width: 760px; margin: 0 auto 8px; display: flex; flex-wrap: wrap; gap: 7px; }
   .pending-attachments > span { position: relative; width: 54px; height: 42px; display: flex; align-items: center; gap: 6px; overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-muted); background: var(--workspace-raised); }
   .pending-attachments > span.file { width: min(170px, 44cqw); padding: 0 26px 0 9px; }
@@ -4723,7 +4867,13 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     .composer-field:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 48%, transparent); box-shadow: 0 7px 22px rgba(17, 35, 27, .075), 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 8%, transparent); }
   .composer-field.beam:focus-within { border-color: var(--workspace-line); }
   .composer.unavailable .composer-field { background: var(--workspace-subtle); box-shadow: none; }
-  .queue-label { margin-bottom: 8px; padding: 3px 6px; border-radius: 5px; color: #4d8cb8; background: rgba(78, 152, 202, .1); font-size: 10px; font-weight: 800; text-transform: uppercase; }
+  .queue-label { margin-bottom: 8px; padding: 3px 6px; display: inline-grid; overflow: hidden; border: 0; border-radius: 5px; color: #4d8cb8; background: rgba(78, 152, 202, .1); font: inherit; font-size: 10px; font-weight: 800; text-transform: uppercase; }
+  .queue-label > span { grid-area: 1 / 1; }
+  .composer button.queue-label { width: auto; height: auto; flex: none; border-radius: 5px; color: #4d8cb8; background: rgba(78, 152, 202, .1); cursor: pointer; transition: var(--lume-tactile); }
+  .composer button.queue-label:hover { background: rgba(78, 152, 202, .18); }
+  .composer button.queue-label:active { scale: .95; }
+  .composer button.queue-label.steer { color: #b9772a; background: rgba(214, 145, 58, .13); }
+  .composer button.queue-label.steer:hover { background: rgba(214, 145, 58, .22); }
   .composer button { width: 33px; height: 33px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: var(--field-button-radius, 11px); color: #f5fbf7; background: var(--workspace-accent); cursor: pointer; transition: transform 180ms cubic-bezier(.16, 1, .3, 1), opacity 120ms ease; }
   .composer .send-button { position: relative; overflow: hidden; isolation: isolate; }
   .composer .attach-button { color: var(--workspace-muted); background: transparent; }

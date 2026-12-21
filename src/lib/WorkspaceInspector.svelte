@@ -469,13 +469,13 @@
               {#if onOpenReview}
                 <button type="button" title={file.path} onclick={() => onOpenReview?.(file.path)}>
                   <FileTypeIcon path={file.path} size={15} />
-                  <span>{displayFileChangePath(file.path)}</span>
+                  <span>{displayFileChangePath(file.path, session.workingDirectory ? [session.workingDirectory] : [])}</span>
                   <small><b>+{file.added}</b><i>−{file.removed}</i></small>
                 </button>
               {:else}
                 <div class="inspector-file-entry" title={file.path}>
                   <FileTypeIcon path={file.path} size={15} />
-                  <span>{displayFileChangePath(file.path)}</span>
+                  <span>{displayFileChangePath(file.path, session.workingDirectory ? [session.workingDirectory] : [])}</span>
                   <small><b>+{file.added}</b><i>−{file.removed}</i></small>
                 </div>
               {/if}

@@ -3712,7 +3712,7 @@
             {#if changedFiles.length}
               <div class="change-list">
                 {#each changedFiles as file}
-                  <code title={file.path}><FileTypeIcon path={file.path} /><span class="file-path">{displayFileChangePath(file.path)}</span><span class="added">+{file.added}</span><span class="removed">-{file.removed}</span></code>
+                  <code title={file.path}><FileTypeIcon path={file.path} /><span class="file-path">{displayFileChangePath(file.path, session?.workingDirectory ? [session.workingDirectory] : [])}</span><span class="added">+{file.added}</span><span class="removed">-{file.removed}</span></code>
                 {/each}
               </div>
             {:else}

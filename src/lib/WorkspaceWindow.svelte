@@ -119,6 +119,7 @@
     cancelExternalWriterAttempt,
     forkCodexThread,
     terminateSession,
+    returnToOrbWindow,
     type CliInstallPlan,
   } from "$lib/lume";
 
@@ -2183,7 +2184,8 @@
   }
 
   async function returnToOrb() {
-    await getCurrentWindow().close();
+    // A close request is the desktop asking Lume to quit; the Orb is asked for by name.
+    await returnToOrbWindow();
   }
 
   async function updatePreference<K extends keyof Preferences>(key: K, value: Preferences[K]) {

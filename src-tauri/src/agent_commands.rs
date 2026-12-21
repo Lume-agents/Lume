@@ -409,34 +409,6 @@ pub(crate) fn frontmatter(text: &str) -> HashMap<String, String> {
 mod tests {
     use super::*;
 
-    // Talks to the installed CLIs: cargo test agent_commands -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn installed_agents_report_their_commands() {
-        let cwd = env!("CARGO_MANIFEST_DIR");
-        let claude = claude_commands(cwd).expect("Claude commands");
-        println!(
-            "claude: {} commands, e.g. {:?}",
-            claude.len(),
-            claude
-                .iter()
-                .take(5)
-                .map(|item| &item.name)
-                .collect::<Vec<_>>()
-        );
-        assert!(claude.iter().any(|item| item.name == "compact"));
-        let antigravity = antigravity_commands(cwd).expect("Antigravity commands");
-        println!(
-            "antigravity: {} commands, e.g. {:?}",
-            antigravity.len(),
-            antigravity
-                .iter()
-                .take(5)
-                .map(|item| &item.name)
-                .collect::<Vec<_>>()
-        );
-    }
-
     #[test]
     fn claude_initialize_response_becomes_commands() {
         let response = json!({

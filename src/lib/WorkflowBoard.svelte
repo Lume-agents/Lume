@@ -9,6 +9,7 @@
   import { desktopWorkflowBackend, type WorkflowBoardBackend } from "$lib/workflowBoardBackend";
   import { BOARD_CARD_WIDTH, BOARD_CARD_HEIGHT, analyzeChain, checkConnection, connectionRefusalMessage, problemMessage, newGroup, newStep, preserveRoleOverrides, defaultRole, defaultContextSelection, addStep, updateStep, removeStep, addConnection, updateConnection, removeConnection, insertStep, edgeGeometry, cardRect, cardAt, placeCard, toBoardPoint, zoomAround, fitView, normalizeLayout, stepVisualState, connectionWaitsForApproval, type BoardPoint, type BoardLayout, type BoardView } from "$lib/workflowBoard";
   import { WorkflowBoardSaveQueue } from "$lib/workflowBoardPersistence";
+  import { touchpadPinchEvent, type TouchpadPinch } from "$lib/pinchZoom";
   import { arrangeSlots, basicSlotsFor, clearSlot, missingSlot, placeInSlot, slotRole, type BasicMisfit, type SlotIds, type ThirdRole } from "$lib/workflowSlots";
   import { newerRun } from "$lib/workflowPresence";
   import { activityFeed, lastResponse, latestSpeech, stepActivity } from "$lib/boardActivity";
@@ -966,11 +967,43 @@
     const bounds = viewport.getBoundingClientRect();
     patchLayout({ view: zoomAround(view, { x: event.clientX - bounds.left, y: event.clientY - bounds.top }, view.zoom * Math.exp(-delta * 0.0022)) });
   }
+  // The window itself never zooms with a touchpad pinch (see `pinchZoom.ts`); here the pinch zooms the canvas
+  // around the cursor, and only while the cursor is over it.
+  let cursor: BoardPoint | null = null;
+  let touchpadPinch: BoardView | null = null;
+  function trackCursor(event: PointerEvent) { cursor = { x: event.clientX, y: event.clientY }; }
+  function forgetCursor() { cursor = null; }
+  function pinchCanvas(event: Event) {
+    const { phase, scale } = (event as CustomEvent<TouchpadPinch>).detail;
+    if (phase === "begin") {
+      flushPatch();
+      touchpadPinch = active && viewport && cursor ? { ...view } : null;
+      return;
+    }
+    const start = touchpadPinch;
+    if (phase === "end") touchpadPinch = null;
+    if (!start || !viewport || !cursor || !Number.isFinite(scale) || scale <= 0) return;
+    const bounds = viewport.getBoundingClientRect();
+    queuePatch({ view: zoomAround(start, { x: cursor.x - bounds.left, y: cursor.y - bounds.top }, start.zoom * scale) });
+  }
   function canvasEvents(node: HTMLDivElement) {
     node.addEventListener("wheel", wheel, { passive: false });
+    node.addEventListener("pointermove", trackCursor);
+    node.addEventListener("pointerenter", trackCursor);
+    node.addEventListener("pointerleave", forgetCursor);
+    window.addEventListener(touchpadPinchEvent, pinchCanvas);
     const observer = new ResizeObserver(() => { viewportWidth = node.clientWidth; viewportHeight = node.clientHeight; });
     observer.observe(node);
-    return { destroy() { node.removeEventListener("wheel", wheel); observer.disconnect(); } };
+    return {
+      destroy() {
+        node.removeEventListener("wheel", wheel);
+        node.removeEventListener("pointermove", trackCursor);
+        node.removeEventListener("pointerenter", trackCursor);
+        node.removeEventListener("pointerleave", forgetCursor);
+        window.removeEventListener(touchpadPinchEvent, pinchCanvas);
+        observer.disconnect();
+      },
+    };
   }
   function dragOver(event: DragEvent) {
     event.stopPropagation();
@@ -1851,6 +1884,11 @@
   .card-speech .speech-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; line-clamp: 5; overflow: hidden; }
   .card-speech::before { position: absolute; bottom: -6px; left: 22px; width: 10px; height: 10px; border-right: 1px solid color-mix(in srgb, var(--card-role) 34%, var(--workspace-line)); border-bottom: 1px solid color-mix(in srgb, var(--card-role) 34%, var(--workspace-line)); background: inherit; transform: rotate(45deg); content: ""; }
   .card-speech.live { border-color: color-mix(in srgb, var(--card-role) 55%, transparent); }
+  /* A finished reply waits for you: it shows when the card is hovered, focused or selected. What a
+     running agent says stays in view, since that is the board's live picture. */
+  .card-speech:not(.live) { opacity: 0; transform: translateY(4px); transition: opacity 160ms ease, transform 200ms cubic-bezier(.16, 1, .3, 1); }
+  .board-card:is(:hover, :focus-within, .selected) .card-speech:not(.live) { opacity: 1; transform: none; }
+  @media (hover: none) { .board-card .card-speech:not(.live) { transition: none; } }
   .card-trail { position: absolute; z-index: 1; top: calc(100% + 7px); left: 10px; right: 10px; display: grid; gap: 4px; pointer-events: none; }
   .trail-item { min-width: 0; width: fit-content; max-width: 100%; padding: 3px 9px 3px 6px; display: flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: var(--workspace-raised); font-size: 10px; line-height: 1.3; opacity: var(--trail-fade, 1); animation: trail-in 220ms cubic-bezier(.16, 1, .3, 1) both; }
   .trail-item.newest { color: var(--workspace-strong); border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); }

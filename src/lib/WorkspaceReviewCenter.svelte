@@ -657,7 +657,7 @@
               <button class="file-check" type="button" role="checkbox" aria-checked={done} title={done ? tr("Reviewed — click to undo", "Revisado — clique para desfazer") : tr("Mark as reviewed", "Marcar como revisado")} aria-label={tr("Reviewed", "Revisado") + ": " + file.path} onclick={() => toggleReviewed(file.path)}>{#if done}<LumeIcon name="check" size={11} />{/if}</button>
               <button class="file-open" type="button" title={file.path} onclick={() => selectedPath = file.path}>
                 <FileTypeIcon path={file.path} />
-                <span>{displayFileChangePath(file.path)}</span>
+                <span>{displayFileChangePath(file.path, session.workingDirectory ? [session.workingDirectory] : [])}</span>
                 {#if commentCount(file.path)}<em class="file-comments" title={tr("Pending comments", "Comentários pendentes")}>{commentCount(file.path)}</em>{/if}
                 {#if file.loaded}<b>+{file.added}</b><i>−{file.removed}</i>{/if}
               </button>

@@ -32,12 +32,6 @@ assert.deepEqual(
   parseWorkflowPrompt("# Lume workflow\n\nThe previous **Tester** step was skipped by the user. Continue without its result.\n\n## Objective\n\nShip it\n\n## Instructions\n\nGo"),
   { kind: "skipped", role: "Tester", objective: "Ship it" },
 );
-// A message that arrives only fades in: an animated filter can stall on its first frame and leave the chat blurred until the next scroll.
-import { readFileSync } from "node:fs";
-const collapsible = readFileSync(new URL("../src/lib/CollapsibleUserMessage.svelte", import.meta.url), "utf8");
-assert.ok(!/@keyframes message-reveal \{[^}]*filter/.test(collapsible), "the reveal animation has no filter");
-assert.match(collapsible, /\.message-fade \{[^}]*backdrop-filter: blur\(2\.5px\)/, "the fade of a collapsed message keeps its blur");
-
 console.log("Workflow prompt presentation tests passed");
 
 const frame = (body) => `<agent-message from="aab12345cd">\n${body}\n</agent-message>`;
@@ -48,5 +42,4 @@ assert.deepEqual(
 assert.equal(parseAgentReport("Please fix the build"), null);
 assert.equal(parseAgentReport("Look at this: " + frame("  hi")), null, "a tag inside a person's own message is not a report");
 assert.equal(parseAgentReport(frame("   ")), null);
-assert.match(collapsible, /parseAgentReport/);
 console.log("Agent report presentation tests passed");

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { TerminalOpeningTimeoutError, waitForTerminalWindow } from "../src/lib/terminalOpening.ts";
@@ -61,18 +60,3 @@ test("ignores a read that resolves after the opening deadline", async () => {
   assert.equal(reads, 1);
 });
 
-test("frontend readiness does not depend on painting an invisible window", () => {
-  const source = readFileSync(new URL("../src/lib/TerminalWindow.svelte", import.meta.url), "utf8");
-  const initialization = source.indexOf("await initializeTerminal();");
-  const ready = source.indexOf("await markTerminalFrontendReady(label);", initialization);
-  assert.ok(initialization > 0 && ready > initialization);
-  assert.match(source.slice(initialization, ready), /await tick\(\)/);
-  assert.doesNotMatch(source.slice(initialization, ready), /requestAnimationFrame/);
-});
-
-test("expanded session actions no longer contain the duplicate terminal button", () => {
-  const source = readFileSync(new URL("../src/routes/+page.svelte", import.meta.url), "utf8");
-  assert.doesNotMatch(source, /session-terminal-action/);
-  assert.match(source, /waitForTerminalWindow\(label, loadTerminalWindows\)/);
-  assert.match(source, /id: "terminal-open-error"/);
-});

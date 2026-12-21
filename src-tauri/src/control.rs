@@ -319,14 +319,24 @@ pub fn submit_prompt(
                 prompt,
                 display_attachments,
             )?;
-            // A live process takes the message now and Claude queues it itself; it shows as sent.
-            // Without one, each message is its own `claude --print` and waits for the running one.
-            let delivered = crate::claude_session::get(&session.id)
-                .is_some_and(|live| live.send_prompt(&full_prompt).is_ok());
-            if delivered {
-                state.promote_queued_prompt_activity(&session.id, &activity_id)?;
-            } else {
-                launcher::queue_claude_prompt(&session.id, activity_id, full_prompt);
+            if delivery == PromptDelivery::Steer {
+                // Steer: a live process takes the message into the running turn and it shows as sent;
+                // without one, the running message stops so this one goes now.
+                let delivered = crate::claude_session::get(&session.id)
+                    .is_some_and(|live| live.send_prompt(&full_prompt).is_ok());
+                if delivered {
+                    state.promote_queued_prompt_activity(&session.id, &activity_id)?;
+                    protocol::emit_sessions_changed(app);
+                    return Ok(());
+                }
+                launcher::queue_claude_prompt_first(&session.id, activity_id, full_prompt);
+                return send_queued_claude_prompt_now(app, state, &session);
+            }
+            // Queue: the message waits for the running one to end.
+            launcher::queue_claude_prompt(&session.id, activity_id, full_prompt);
+            if !launcher::claude_turn_alive(&session.id) {
+                // Nothing is really running (the status was stale): it goes now.
+                launcher::run_next_queued_claude_prompt(app, state, &session.id, true)?;
             }
             protocol::emit_sessions_changed(app);
             return Ok(());

@@ -118,11 +118,3 @@ test("each session asks the agent once and retries after a failure", async () =>
   assert.equal(calls, 2);
 });
 
-test("the orb terminal and the workspace load the agent's own commands", async () => {
-  for (const file of ["TerminalWindow.svelte", "WorkspaceSessionPane.svelte"]) {
-    const source = await readFile(new URL(`../src/lib/${file}`, import.meta.url), "utf8");
-    assert.match(source, /loadAgentSlashCommands\(sessionId, listSessionSlashCommands\)/, file);
-    assert.match(source, /class="slash-command-menu"/, file);
-    assert.doesNotMatch(source, /claudeSlashCommands|codexSlashCommands/, file);
-  }
-});

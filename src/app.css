@@ -34,6 +34,11 @@ body {
   background: transparent;
 }
 
+/* A touch screen pinch never zooms the window either; the workflow canvas handles its own. */
+html {
+  touch-action: pan-x pan-y;
+}
+
 /* Lume's slim rounded scrollbar. WebView2 (Chromium 121+) ignores every ::-webkit-scrollbar rule on an
    element that also sets scrollbar-width or scrollbar-color and draws its own Windows bar instead, while
    WebKitGTK keeps the custom one. The standard properties are reset so both engines use the same bar. */

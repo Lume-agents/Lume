@@ -1043,6 +1043,11 @@ export async function openWorkspaceWindow(): Promise<void> {
   await invoke("open_workspace_window");
 }
 
+/** Leaves the Workspace for the Orb; Lume keeps running. */
+export async function returnToOrbWindow(): Promise<void> {
+  await invoke("return_to_orb");
+}
+
 function workspaceBootId(): number | undefined {
   const id = (window as Window & { __LUME_WORKSPACE_BOOT_ID__?: number }).__LUME_WORKSPACE_BOOT_ID__;
   return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? id : undefined;
@@ -1710,4 +1715,21 @@ export async function listScheduledTaskRuns(
     taskId: taskId || null,
     limit,
   });
+}
+
+/** `!command` in a chat: starts it in a real terminal in the chat's folder and returns the terminal's id. */
+export function startShellCommand(sessionId: string, command: string, cols: number, rows: number): Promise<string> {
+  return invoke<string>("start_shell_command", { sessionId, command, cols, rows });
+}
+
+export function writeShellCommand(id: string, data: string): Promise<void> {
+  return invoke<void>("write_shell_command", { id, data });
+}
+
+export function resizeShellCommand(id: string, cols: number, rows: number): Promise<void> {
+  return invoke<void>("resize_shell_command", { id, cols, rows });
+}
+
+export function stopShellCommand(id: string): Promise<void> {
+  return invoke<void>("stop_shell_command", { id });
 }

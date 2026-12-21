@@ -71,6 +71,8 @@ mod scheduler;
 mod session_containers;
 mod session_environments;
 mod session_files;
+mod pinch_zoom;
+mod shell_terminal;
 mod stderr_tail;
 mod session_filters;
 mod startup_trace;
@@ -188,6 +190,29 @@ fn shortcut_action_from_args(args: &[String]) -> Option<&str> {
                 "open" | "palette" | "new-session" | "whiteboard" | "workspace"
             )
         })
+}
+
+/// "Go to the Orb" from the launcher's own menu (`lume orb`, see `linux/lume.desktop`).
+fn opens_orb_from_args(args: &[String]) -> bool {
+    args.get(1).map(String::as_str) == Some("orb")
+}
+
+/// Leaves the Workspace and keeps Lume running in the Orb. The window is destroyed rather than closed: a close
+/// request only comes from the desktop (its "Quit", the window's keyboard shortcut), and that one quits Lume.
+fn go_to_orb(app: &AppHandle) {
+    if let Some(workspace) = app.get_webview_window("workspace") {
+        // Its `Destroyed` handler brings the Orb back.
+        let _ = workspace.destroy();
+    } else if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn return_to_orb(app: AppHandle) {
+    go_to_orb(&app);
 }
 
 #[tauri::command]
@@ -1899,6 +1924,33 @@ fn set_session_collaboration_mode(
     mode: String,
 ) -> Result<String, String> {
     control::set_session_collaboration_mode(&app, state.inner(), bridge.inner(), &session_id, &mode)
+}
+
+#[tauri::command]
+fn start_shell_command(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    command: String,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    shell_terminal::start(&app, state.inner(), &session_id, &command, cols, rows)
+}
+
+#[tauri::command]
+fn write_shell_command(id: String, data: String) -> Result<(), String> {
+    shell_terminal::write(&id, &data)
+}
+
+#[tauri::command]
+fn resize_shell_command(id: String, cols: u16, rows: u16) -> Result<(), String> {
+    shell_terminal::resize(&id, cols, rows)
+}
+
+#[tauri::command]
+fn stop_shell_command(id: String) -> Result<(), String> {
+    shell_terminal::stop(&id)
 }
 
 #[tauri::command]
@@ -4882,6 +4934,9 @@ pub fn run() {
     let startup_shortcut_action = shortcut_action_from_args(&startup_args).map(str::to_string);
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if opens_orb_from_args(&args) {
+                return go_to_orb(app);
+            }
             let action = shortcut_action_from_args(&args).unwrap_or("open");
             if action == "workspace" {
                 workspace_windows::schedule_open(app);
@@ -4890,6 +4945,7 @@ pub fn run() {
                 let _ = app.emit("lume://shortcut", action);
             }
         }))
+        .plugin(pinch_zoom::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -4902,10 +4958,20 @@ pub fn run() {
             None,
         ))
         .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                match window.label() {
+                    "main" => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    // Lume's own "Return to Orb" destroys the Workspace, so a close request comes from the desktop:
+                    // the dock's "Quit" on Linux quits Lume, Orb included.
+                    #[cfg(target_os = "linux")]
+                    "workspace" => {
+                        api.prevent_close();
+                        window.app_handle().exit(0);
+                    }
+                    _ => {}
                 }
             }
         })
@@ -5144,6 +5210,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            start_shell_command,
+            write_shell_command,
+            resize_shell_command,
+            stop_shell_command,
             tour_card::place_tour_card,
             tour_card::fit_tour_card,
             tour_card::close_tour_card,
@@ -5342,6 +5412,7 @@ pub fn run() {
             activate_overlay_window,
             report_overlay_geometry,
             open_workspace_window,
+            return_to_orb,
             workspace_frontend_ready,
             workspace_frontend_failed,
             open_terminal_window,
@@ -5390,6 +5461,7 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 app_handle.state::<omp_rpc::OmpRpc>().terminate_all();
                 claude_session::close_all();
+                shell_terminal::stop_all();
             }
         });
 }
@@ -5631,6 +5703,14 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_launcher_menu_orb_action() {
+        let args = |action: &str| vec!["lume".to_string(), action.to_string()];
+        assert!(opens_orb_from_args(&args("orb")));
+        assert!(!opens_orb_from_args(&args("shortcut")));
+        assert!(!opens_orb_from_args(&["lume".to_string()]));
+    }
+
+    #[test]
     fn reads_shortcut_action_from_secondary_instance_arguments() {
         let args = vec!["lume".into(), "shortcut".into(), "palette".into()];
 
@@ -5838,5 +5918,41 @@ mod tests {
             event.activities[0].detail.as_deref(),
             Some("Resposta anterior.")
         );
+    }
+
+    #[test]
+    fn git_actions_wait_only_for_a_local_agent_working_in_the_same_folder() {
+        let root = std::env::temp_dir().join(format!("lume-git-busy-{}", std::process::id()));
+        let project = root.join("project");
+        let nested = project.join("src");
+        let other = root.join("other");
+        for folder in [&nested, &other] {
+            std::fs::create_dir_all(folder).expect("pasta");
+        }
+        let event = |id: &str, kind: &str, folder: &std::path::Path| -> HookEvent {
+            serde_json::from_value(serde_json::json!({
+                "event": kind,
+                "sessionId": id,
+                "agent": "claude",
+                "workingDirectory": folder.to_string_lossy(),
+            }))
+            .expect("evento")
+        };
+        let state = AppState::new(std::path::Path::new(":memory:")).expect("estado");
+        let project_path = project.to_string_lossy().to_string();
+
+        state.ingest(event("claude:idle", "waiting_for_input", &project)).expect("hook");
+        state.ingest(event("claude:elsewhere", "running", &other)).expect("hook");
+        assert!(!agents_working_in(&state, &project_path), "an idle agent or one in another folder does not block Git");
+
+        // An agent running in a subfolder works inside the repository too.
+        state.ingest(event("claude:nested", "running", &nested)).expect("hook");
+        assert!(agents_working_in(&state, &project_path));
+        assert!(agents_working_in(&state, &nested.to_string_lossy()), "nor can Git run from a subfolder of a busy repository");
+
+        state.ingest(event("claude:nested", "completed", &nested)).expect("hook");
+        assert!(!agents_working_in(&state, &project_path), "Git is free again once the agent finishes");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

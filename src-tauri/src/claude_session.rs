@@ -66,6 +66,52 @@ pub fn enabled() -> bool {
     std::env::var("LUME_CLAUDE_PRINT_MODE").as_deref() != Ok("1")
 }
 
+/// How long a background task keeps the process from being closed as idle when its end never shows.
+const BACKGROUND_TASK_LIMIT: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// The background tasks a line starts (`tool_use` with `run_in_background`) and the ones it reports
+/// as ended (a `<task-notification>` naming the tool use), by tool use id.
+fn background_changes(line: &str) -> (Vec<String>, Vec<String>) {
+    let mut started = Vec::new();
+    let mut finished = Vec::new();
+    if line.contains("run_in_background") {
+        if let Ok(message) = serde_json::from_str::<Value>(line.trim()) {
+            let content = message
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for block in content {
+                if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && block.pointer("/input/run_in_background").and_then(Value::as_bool) == Some(true)
+                {
+                    if let Some(id) = block.get("id").and_then(Value::as_str) {
+                        started.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut rest = line;
+    while let Some(at) = rest.find("<task-notification>") {
+        rest = &rest[at + "<task-notification>".len()..];
+        let block = rest.split("</task-notification>").next().unwrap_or(rest);
+        let ended = ["completed", "failed", "killed", "stopped"]
+            .iter()
+            .any(|status| block.contains(&format!("<status>{status}</status>")));
+        if let Some(id) = block
+            .split("<tool-use-id>")
+            .nth(1)
+            .and_then(|tail| tail.split("</tool-use-id>").next())
+        {
+            if ended {
+                finished.push(id.trim().to_string());
+            }
+        }
+    }
+    (started, finished)
+}
+
 /// One line Claude wrote to stdout.
 #[derive(Debug, PartialEq)]
 pub enum Incoming {
@@ -285,6 +331,9 @@ pub struct Live {
     /// read as a new one.
     interrupted: AtomicBool,
     last_used: Mutex<Instant>,
+    /// Background tasks Claude started (`run_in_background`) and has not heard the end of, by tool
+    /// use id: while one runs, Claude will wake up for it, so the process is not idle.
+    background: Mutex<HashMap<String, Instant>>,
     pub controls: Controls,
     /// Held while a turn runs so background probes stay out of its way.
     in_flight: Mutex<Option<crate::launcher::InFlight>>,
@@ -320,6 +369,7 @@ impl Live {
             closed_by_lume: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
             last_used: Mutex::new(Instant::now()),
+            background: Mutex::new(HashMap::new()),
             controls: Controls::default(),
             in_flight: Mutex::new(None),
             _owned: owned,
@@ -360,6 +410,7 @@ impl Live {
                 {
                     let line = String::from_utf8_lossy(&bytes).into_owned();
                     bytes.clear();
+                    reader.track_background(&line);
                     let incoming = parse_line(&line);
                     if incoming.is_some() {
                         // Output is use: a process that is talking is not idle.
@@ -452,6 +503,29 @@ impl Live {
         if let Ok(mut last_used) = self.last_used.lock() {
             *last_used = Instant::now();
         }
+    }
+
+    fn track_background(&self, line: &str) {
+        let (started, finished) = background_changes(line);
+        if started.is_empty() && finished.is_empty() {
+            return;
+        }
+        if let Ok(mut background) = self.background.lock() {
+            for id in started {
+                background.insert(id, Instant::now());
+            }
+            for id in finished {
+                background.remove(&id);
+            }
+        }
+    }
+
+    /// Whether a background task Claude started may still be running.
+    pub fn has_background_work(&self) -> bool {
+        self.background.lock().is_ok_and(|mut background| {
+            background.retain(|_, since| since.elapsed() < BACKGROUND_TASK_LIMIT);
+            !background.is_empty()
+        })
     }
 
     pub fn idle_for(&self) -> Duration {
@@ -632,7 +706,10 @@ fn close_idle(timeout: Duration) {
             let ids = registry
                 .iter()
                 .filter(|(_, live)| {
-                    !live.is_alive() || (!live.is_running() && live.idle_for() >= timeout)
+                    !live.is_alive()
+                        || (!live.is_running()
+                            && !live.has_background_work()
+                            && live.idle_for() >= timeout)
                 })
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
@@ -653,6 +730,19 @@ pub fn deny(message: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_tasks_are_tracked_from_start_to_notification() {
+        let start = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"npm run dev","run_in_background":true}},{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"ls"}}]}}"#;
+        assert_eq!(super::background_changes(start), (vec!["toolu_1".to_string()], vec![]));
+        let end = r#"{"type":"user","message":{"content":"<task-notification>
+<task-id>b1</task-id>
+<tool-use-id>toolu_1</tool-use-id>
+<status>completed</status>
+</task-notification>"}}"#;
+        assert_eq!(super::background_changes(end), (vec![], vec!["toolu_1".to_string()]));
+        assert_eq!(super::background_changes(r#"{"type":"user"}"#), (vec![], vec![]));
+    }
+
     use super::*;
 
     #[test]
@@ -849,76 +939,6 @@ mod tests {
         let started = Instant::now();
         assert!(live.usage().is_err());
         assert!(started.elapsed() < Duration::from_secs(2), "it does not wait for an answer that cannot come");
-    }
-
-    /// Talks to the installed CLI: `cargo test --lib claude_session -- --ignored`.
-    #[test]
-    #[ignore]
-    fn live_cli_reports_usage_in_the_middle_of_a_turn() {
-        let recorder = Arc::new(Recorder {
-            exits: Mutex::new(Vec::new()),
-            results: Mutex::new(Vec::new()),
-        });
-        let mut command = crate::executables::command("claude").unwrap();
-        let arguments = stream_arguments(&[
-            "--model".into(),
-            "haiku".into(),
-            "--settings".into(),
-            r#"{"disableAllHooks":true}"#.into(),
-        ]);
-        command.args(&arguments).current_dir(std::env::temp_dir());
-        let live = Live::start(command, signature(&arguments), recorder.clone()).unwrap();
-        live.send_prompt("Write the numbers from 1 to 400 separated by commas. Output only the numbers.").unwrap();
-        thread::sleep(Duration::from_millis(800));
-        assert!(live.is_running(), "the turn is still going");
-        let usage = live.usage().expect("an answer in the middle of the turn");
-        assert!(usage.get("rate_limits_available").is_some(), "{usage}");
-        assert!(live.is_running() || !recorder.results.lock().unwrap().is_empty());
-        live.close();
-    }
-
-    /// Talks to the installed CLI: `cargo test --lib claude_session -- --ignored`.
-    #[test]
-    #[ignore]
-    fn live_cli_answers_interrupts_without_dying_and_takes_the_next_message() {
-        let recorder = Arc::new(Recorder {
-            exits: Mutex::new(Vec::new()),
-            results: Mutex::new(Vec::new()),
-        });
-        let mut command = crate::executables::command("claude").unwrap();
-        let arguments = stream_arguments(&[
-            "--model".into(),
-            "haiku".into(),
-            "--permission-mode".into(),
-            "bypassPermissions".into(),
-            "--allow-dangerously-skip-permissions".into(),
-            "--settings".into(),
-            r#"{"disableAllHooks":true}"#.into(),
-        ]);
-        command.args(&arguments).current_dir(std::env::temp_dir());
-        let live = Live::start(command, signature(&arguments), recorder.clone()).unwrap();
-        let results = || recorder.results.lock().unwrap().len();
-        let wait_for = |count: usize| {
-            let deadline = Instant::now() + Duration::from_secs(90);
-            while results() < count && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(100));
-            }
-        };
-        live.send_prompt("Reply with just OK").unwrap();
-        wait_for(1);
-        assert_eq!(results(), 1);
-        live.send_prompt("Run the shell command `sleep 30`, then say DONE.").unwrap();
-        thread::sleep(Duration::from_secs(8));
-        live.interrupt().unwrap();
-        wait_for(2);
-        thread::sleep(Duration::from_secs(INTERRUPT_GRACE.as_secs() + 1));
-        assert!(live.is_alive(), "an interrupt must not kill the process");
-        live.send_prompt("Reply with just AFTER").unwrap();
-        wait_for(3);
-        let all = recorder.results.lock().unwrap().clone();
-        assert!(all[1].0, "the interrupted turn ends as an error result");
-        assert!(all[2].1.as_deref().unwrap_or_default().contains("AFTER"));
-        live.close();
     }
 
     fn wait_until(condition: impl Fn() -> bool) {

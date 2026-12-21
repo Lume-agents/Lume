@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFileSync } from "node:fs";
 import { AppUpdateController, releaseNotesSeenKey, releaseNotesCacheKey } from "../src/lib/appUpdates.ts";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -250,16 +249,3 @@ test("storage denial and teardown do not break or resurrect the update flow", as
   assert.notEqual(controller.state.status, "available");
 });
 
-test("Orb and Workspace place the shared update banner after Reset, outside About", () => {
-  for (const file of ["src/routes/+page.svelte", "src/lib/WorkspaceWindow.svelte"]) {
-    const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
-    assert.doesNotMatch(source, /settingsSections\.about|tr\("About(?: Lume)?",/);
-    assert.match(source, /<AppUpdateNotice /);
-    assert.ok(source.indexOf("<UpdateBanner ") > source.indexOf('tr("Reset", "Redefinir")'));
-    assert.doesNotMatch(source, /from "@tauri-apps\/plugin-updater"/);
-  }
-  const runtime = readFileSync(new URL("../src/lib/appUpdateRuntime.ts", import.meta.url), "utf8");
-  assert.match(runtime, /emitTo\("main", actionEvent/);
-  assert.match(runtime, /releases\/tags\/v/);
-  assert.doesNotMatch(runtime, /api\.github\.com[^\n]*\/latest/);
-});

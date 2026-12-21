@@ -1549,6 +1549,48 @@ impl AppState {
             .map(|_| ())
     }
 
+    /// Writes a `!command` you ran from the chat and the end of its output into the chat.
+    pub fn record_shell_command(
+        &self,
+        session_id: &str,
+        command: &str,
+        output: &str,
+        exit_code: Option<u32>,
+    ) -> Result<(), String> {
+        let now = now_millis();
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "Não foi possível registrar o comando".to_string())?;
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| "Sessão não encontrada".to_string())?;
+        // The exit code rides in the id ("…:exit:1"); the chat shows it on the command's card.
+        let exit = exit_code.map_or_else(|| "none".to_string(), |code| code.to_string());
+        remember_activity(
+            session,
+            SessionActivity {
+                id: format!("local:{session_id}:user_command:{now}:exit:{exit}"),
+                kind: "user_command".into(),
+                title: command.to_string(),
+                detail: Some(output.to_string()).filter(|output| !output.trim().is_empty()),
+                status: match exit_code {
+                    Some(0) => "completed",
+                    Some(_) => "failed",
+                    None => "interrupted",
+                }
+                .into(),
+                created_at: now,
+                files: Vec::new(),
+                attachments: Vec::new(),
+                append_detail: false,
+            },
+        );
+        session.updated_at = now;
+        Ok(())
+    }
+
     /// Marks the newest prompt Lume wrote down in a session as sent from another computer, so the chat can say so.
     /// The marker is the activity's title; the prompt itself is untouched.
     pub fn mark_remote_prompt(&self, session_id: &str) {

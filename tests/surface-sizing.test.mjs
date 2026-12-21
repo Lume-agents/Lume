@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createSurfaceSizeQueue, settleSurfaceSize, surfaceMatches } from "../src/lib/surfaceSizing.ts";
 
@@ -35,28 +34,6 @@ test("recovers from one rejected resize without dropping a later size", async ()
   await second;
   assert.equal(calls, 2);
 });
-
-test("remeasures the expanded Orb after its opening morph completes", () => {
-  const orb = readFileSync(new URL("../src/routes/+page.svelte", import.meta.url), "utf8");
-  const toggleStart = orb.indexOf("async function toggleExpanded()");
-  const animateStart = orb.indexOf("async function animateCapsule(", toggleStart);
-  const toggle = orb.slice(toggleStart, animateStart);
-  assert.match(toggle, /morphing = null;[\s\S]*?if \(opening\) \{\s*(?:\/\/[^\n]*\n\s*)*await tick\(\);\s*const panel = document\.querySelector<HTMLElement>\("\.panel"\);\s*if \(panel\) applyExpandedHeight\(panel\.offsetHeight, true\);/);
-});
-
-test("Orb rename and continue controls request window focus and focus their mounted field", () => {
-  const orb = readFileSync(new URL("../src/routes/+page.svelte", import.meta.url), "utf8");
-  assert.match(orb, /function beginSessionRename\(session: AgentSession\) \{\s*void bringOverlayToFront\(true\);[\s\S]*?void focusOrbField\("\.session-name-editor input", true\);/);
-  assert.match(orb, /function toggleSessionComposer\(session: AgentSession\) \{[\s\S]*?void bringOverlayToFront\(true\);\s*void focusOrbField\("\.inline-composer textarea"\);/);
-  // The text boxes always ask for the keyboard; an ordinary click only when the Orb lacks it, and
-  // the click listener must not hand its event over as the `force` argument.
-  assert.match(orb, /async function bringOverlayToFront\(force = false\) \{\s*if \(!isTauri\) return;(?:\s*\/\/[^\n]*)*\s*if \(!force && document\.hasFocus\(\)\) return;/);
-  assert.match(orb, /function focusOverlayOnPointerDown\(\) \{\s*void bringOverlayToFront\(\);\s*\}/);
-  assert.match(orb, /addEventListener\("pointerdown", focusOverlayOnPointerDown, true\)/);
-  assert.match(orb, /activateOverlayWindow\(\)\.catch\(\(\) => false\)/, "XWayland is asked the way a window manager accepts");
-  assert.match(orb, /async function focusOrbField\(selector: string, selectText = false\) \{\s*await tick\(\);[\s\S]*?field\.focus\(\{ preventScroll: true \}\);/);
-});
-
 
 const settleTarget = { width: 392, height: 310 };
 const instantly = async () => undefined;

@@ -315,6 +315,20 @@ pub fn queue_claude_prompt(session_id: &str, activity_id: String, prompt: String
     }
 }
 
+/// A message that must go before the ones already waiting: one sent to steer the running turn.
+pub fn queue_claude_prompt_first(session_id: &str, activity_id: String, prompt: String) {
+    if let Ok(mut queues) = claude_queues().lock() {
+        queues
+            .entry(session_id.to_string())
+            .or_default()
+            .prompts
+            .push_front(QueuedClaudePrompt {
+                activity_id,
+                prompt,
+            });
+    }
+}
+
 /// Drops the messages waiting to be sent to a conversation that is being closed.
 pub fn clear_claude_queue(session_id: &str) {
     if let Ok(mut queues) = claude_queues().lock() {

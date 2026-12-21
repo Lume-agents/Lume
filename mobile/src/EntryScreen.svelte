@@ -22,6 +22,7 @@
   const apkUrl = "https://github.com/Lume-agents/Lume/releases/latest/download/Lume-Mobile.apk";
   const androidBrowser = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
   const hasSavedComputers = $derived(client.savedComputers.length > 0);
+  const connectableSavedCount = $derived(client.savedComputers.filter((item) => !item.revoked).length);
 
   const versionBadge = $derived(client.appVersion ? `v${client.appVersion}` : "");
   const platformTag = $derived(
@@ -343,6 +344,19 @@
                 </div>
               {/each}
             </div>
+
+            {#if connectableSavedCount >= 2}
+              <button
+                class="connect-all-btn"
+                type="button"
+                disabled={Boolean(client.connectingComputerId)}
+                onclick={() => void client.connectAllSavedComputers()}
+              >
+                <LumeIcon name="server" size={16} />
+                <span>{client.tr(`Monitor all ${connectableSavedCount} computers at once`, `Monitorar todos os ${connectableSavedCount} PCs juntos`)}</span>
+                <LumeIcon name="arrow-right" size={15} />
+              </button>
+            {/if}
           </div>
         {/if}
 
@@ -760,6 +774,22 @@
     backdrop-filter: blur(14px);
     -webkit-backdrop-filter: blur(14px);
     box-shadow: 0 10px 28px rgba(0, 0, 0, .14);
+  }
+  .connect-all-btn {
+    margin-top: 10px;
+    width: 100%;
+    height: 46px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    border: 1px solid color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line));
+    border-radius: 14px;
+    color: var(--workspace-accent);
+    background: var(--workspace-accent-soft);
+    font-size: 13.5px;
+    font-weight: 720;
   }
   .saved-item {
     border-bottom: 1px solid var(--workspace-line);

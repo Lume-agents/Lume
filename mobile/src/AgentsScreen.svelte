@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { flip } from "svelte/animate";
-  import { fade, slide } from "svelte/transition";
+  import { fade, fly, slide } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import LumeMascot from "$lib/LumeMascot.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
@@ -36,6 +36,8 @@
   const SWIPE_MAX = 148;
 
   let filter = $state<Filter>("all");
+  let selectedComputerId = $state<string | null>(null);
+  let computersSheetOpen = $state(false);
   let refreshing = $state(false);
   let listElement = $state<HTMLElement | null>(null);
 
@@ -55,16 +57,22 @@
   let gesture: GestureState | null = null;
 
   const needsAttention = (session: HubSession) => Boolean(session.pendingPermission || session.pendingQuestion) || ["permission_required", "waiting_for_input", "failed"].includes(session.status);
+  const computerFiltered = $derived(
+    selectedComputerId && client.monitoredComputerIds.includes(selectedComputerId)
+      ? client.orderedSessions.filter((session) => session.computerId === selectedComputerId)
+      : client.orderedSessions,
+  );
   const counts = $derived({
-    all: client.orderedSessions.length,
-    active: client.orderedSessions.filter((session) => session.status === "running").length,
-    attention: client.orderedSessions.filter((session) => session.status === "permission_required" || Boolean(session.pendingQuestion)).length,
-    done: client.orderedSessions.filter((session) => ["completed", "failed", "waiting_for_input"].includes(session.status)).length,
+    all: computerFiltered.length,
+    active: computerFiltered.filter((session) => session.status === "running").length,
+    attention: computerFiltered.filter((session) => session.status === "permission_required" || Boolean(session.pendingQuestion)).length,
+    done: computerFiltered.filter((session) => ["completed", "failed", "waiting_for_input"].includes(session.status)).length,
   });
-  const visible = $derived(client.orderedSessions.filter((session) => filter === "all"
+  const visible = $derived(computerFiltered.filter((session) => filter === "all"
     || (filter === "active" && session.status === "running")
     || (filter === "attention" && (session.status === "permission_required" || session.pendingQuestion))
     || (filter === "done" && ["completed", "failed", "waiting_for_input"].includes(session.status))));
+  const otherSavedAvailable = $derived(client.savedComputers.filter((item) => !item.revoked).length > 1);
   const visiblePinnedCount = $derived(visible.filter((session) => client.isSessionPinned(session.id)).length);
   const firstUnpinnedId = $derived(
     visiblePinnedCount > 0 ? visible.find((session) => !client.isSessionPinned(session.id))?.id ?? null : null,
@@ -379,16 +387,51 @@
         {#if showSkeleton}
           {client.tr("Syncing agents…", "Sincronizando agentes…")}
         {:else}
-          {active === 1 ? client.tr("1 active agent", "1 agente ativo") : client.tr(`${active} active agents`, `${active} agentes ativos`)}
+          {active === 1 ? client.tr("1 active agent", "1 agente ativo") : client.tr(`${active} active agents`, `${active} agentes ativos`)}{#if client.multiComputer} · {client.monitoredComputerIds.length} PCs{/if}
         {/if}
       </small>
     </span>
-    <span class="connection {client.connection.state}">
-      {#if client.connection.state === "connecting"}<span class="conn-spin" aria-hidden="true"></span>{:else}<i></i>{/if}
-      <span>{client.connection.label}</span>
-    </span>
-    <button class:spinning={refreshing || client.connection.state === "connecting"} class="icon" type="button" aria-label={client.tr("Refresh", "Atualizar")} onclick={() => void refresh()}><LumeIcon name="refresh" size={18} /></button>
+    <button
+      class="connection {client.aggregateConnection.state}"
+      class:clickable={otherSavedAvailable}
+      type="button"
+      onclick={() => { if (otherSavedAvailable) computersSheetOpen = true; }}
+      aria-label={otherSavedAvailable ? client.tr("Manage monitored computers", "Gerenciar computadores monitorados") : client.aggregateConnection.label}
+    >
+      {#if client.aggregateConnection.state === "connecting"}<span class="conn-spin" aria-hidden="true"></span>{:else}<i></i>{/if}
+      <span>{client.aggregateConnection.label}</span>
+    </button>
+    <button class:spinning={refreshing || client.aggregateConnection.state === "connecting"} class="icon" type="button" aria-label={client.tr("Refresh", "Atualizar")} onclick={() => void refresh()}><LumeIcon name="refresh" size={18} /></button>
   </header>
+
+  {#if client.multiComputer || otherSavedAvailable}
+    <div class="pc-strip" role="group" aria-label={client.tr("Monitored computers", "Computadores monitorados")}>
+      {#if client.multiComputer}
+        <button class:on={selectedComputerId === null} class="pc-pill" type="button" onclick={() => { openSwipeId = null; selectedComputerId = null; }}>
+          <span>{client.tr("All PCs", "Todos os PCs")}</span>
+          <small>{client.orderedSessions.length}</small>
+        </button>
+        {#each client.computerStates as pc (pc.id)}
+          <button
+            class:on={selectedComputerId === pc.id}
+            class="pc-pill"
+            type="button"
+            onclick={() => { openSwipeId = null; selectedComputerId = selectedComputerId === pc.id ? null : pc.id; }}
+          >
+            <i class="pc-dot {pc.status}" aria-hidden="true"></i>
+            <span class="pc-name">{pc.name}</span>
+            {#if pc.activeCount > 0}
+              <small class="pc-active">{pc.activeCount}</small>
+            {/if}
+          </button>
+        {/each}
+      {/if}
+      <button class="pc-pill manage" type="button" onclick={() => (computersSheetOpen = true)}>
+        <LumeIcon name="server" size={12} />
+        <span>{client.multiComputer ? client.tr("PCs", "PCs") : client.tr("Monitor 2+ PCs", "Monitorar + PCs")}</span>
+      </button>
+    </div>
+  {/if}
 
   <div class="filters" role="group" aria-label={client.tr("Filter agents", "Filtrar agentes")}>
     {#each [["all", client.tr("All", "Todos")], ["active", client.tr("Active", "Ativos")], ["attention", client.tr("Attention", "Atenção")], ["done", client.tr("Done", "Concluídos")]] as [value, label] (value)}
@@ -479,6 +522,9 @@
                   {#if pinned}
                     <span class="pin-badge" title={client.tr("Pinned", "Fixado")}><LumeIcon name="pin" size={10} /></span>
                   {/if}
+                  {#if client.multiComputer && session.computerName}
+                    <span class="pc-chip"><LumeIcon name="server" size={10} /><span>{session.computerName}</span></span>
+                  {/if}
                   {#if session.controlOrigin === "external"}<span class="source"><BrandIcon name={sourceIcon(session)} size={10} />{source(session)}</span>{/if}
                 </span>
                 <span class="project"><BrandIcon name={session.agent} size={12} /><span>{directory(session)}</span></span>
@@ -497,7 +543,7 @@
               <div class="permission">
                 <strong>{displayText(client.language, session.pendingPermission.summary)}</strong>
                 <code>{session.pendingPermission.resource}</code>
-                {#if client.scopes.includes("approve") && session.capabilities?.canApprove}
+                {#if client.canApprove(session)}
                   <div class="actions">
                     {#each session.permissionProfile?.availableActions ?? ["allow_once", "deny"] as action (action)}
                       <button class:deny={action === "deny"} type="button" onclick={() => void client.resolvePermission(session, action)}>{permissionLabel(action)}</button>
@@ -524,6 +570,60 @@
       {/each}
     {/if}
   </div>
+
+  {#if computersSheetOpen}
+    <div
+      class="sheet-backdrop"
+      role="presentation"
+      transition:fade={{ duration: 160 }}
+      onclick={(event) => { if (event.target === event.currentTarget) computersSheetOpen = false; }}
+    >
+      <div class="sheet-card" role="dialog" aria-modal="true" aria-label={client.tr("Monitored computers", "Computadores monitorados")} transition:fly={{ y: 36, duration: 220, easing: cubicOut }}>
+        <div class="sheet-head">
+          <div>
+            <strong>{client.tr("Monitored computers", "Computadores monitorados")}</strong>
+            <small>{client.tr("Watch agents from multiple computers together", "Acompanhe agentes de vários PCs ao mesmo tempo")}</small>
+          </div>
+          <button class="sheet-close" type="button" aria-label={client.tr("Close", "Fechar")} onclick={() => (computersSheetOpen = false)}>
+            <LumeIcon name="close" size={16} />
+          </button>
+        </div>
+        <div class="sheet-list">
+          {#each client.savedComputers.filter((item) => !item.revoked) as computer (computer.id)}
+            {@const monitored = client.isComputerMonitored(computer.id)}
+            {@const runtime = client.computerStates.find((item) => item.id === computer.id)}
+            <button
+              class="sheet-pc-row"
+              class:on={monitored}
+              type="button"
+              onclick={() => void client.toggleMonitoredComputer(computer.id)}
+            >
+              <span class="sheet-pc-info">
+                <span class="sheet-pc-title">
+                  <i class="pc-dot {runtime?.status ?? 'idle'}" aria-hidden="true"></i>
+                  <strong>{computer.name}</strong>
+                </span>
+                <small>
+                  {#if monitored}
+                    {runtime?.label ?? client.tr("Connecting…", "Conectando…")}{#if runtime && runtime.sessionCount > 0} · {runtime.sessionCount} {runtime.sessionCount === 1 ? "chat" : "chats"}{/if}
+                  {:else}
+                    {client.tr("Tap to monitor simultaneously", "Toque para monitorar junto")}
+                  {/if}
+                </small>
+              </span>
+              <i class:on={monitored} class="sheet-switch"></i>
+            </button>
+          {/each}
+        </div>
+        <div class="sheet-footer">
+          <button class="sheet-add" type="button" onclick={() => { computersSheetOpen = false; void client.startPairingAnotherComputer(); }}>
+            <LumeIcon name="plus" size={15} />
+            <span>{client.tr("Pair another computer", "Parear outro computador")}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 </section>
 
 <style>
@@ -533,6 +633,39 @@
   .brand strong { color: var(--workspace-strong); font-size: 20px; font-weight: 760; letter-spacing: -.02em; }
   .brand small { color: var(--workspace-muted); font-size: 12.5px; }
   .connection { height: 28px; max-width: 165px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: var(--workspace-raised); font-size: 12px; font-weight: 650; transition: border-color 220ms ease, color 220ms ease, background-color 220ms ease; }
+  .connection.clickable { cursor: pointer; }
+  .pc-strip { flex: 0 0 auto; padding: 0 16px 8px; display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+  .pc-pill { height: 32px; padding: 0 11px; display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: var(--workspace-raised); font-size: 12px; font-weight: 660; max-width: 170px; }
+  .pc-pill.on { border-color: color-mix(in srgb, var(--workspace-accent) 48%, var(--workspace-line)); color: var(--workspace-accent); background: var(--workspace-accent-soft); }
+  .pc-pill.manage { border-style: dashed; color: var(--workspace-strong); background: var(--workspace-subtle); }
+  .pc-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pc-pill small { color: var(--workspace-faint); font-size: 11px; }
+  .pc-pill small.pc-active { padding: 1px 5px; border-radius: 999px; color: #6ea6d6; background: rgba(110, 166, 214, .16); font-weight: 740; }
+  .pc-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--workspace-faint); }
+  .pc-dot.online { background: #4fb37f; box-shadow: 0 0 0 2px rgba(79, 179, 127, .2); }
+  .pc-dot.connecting { background: #6ea6d6; }
+  .pc-dot.offline { background: #d28a4b; }
+  .pc-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 130px; padding: 2px 7px; border-radius: 999px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font-size: 10.5px; font-weight: 720; }
+  .pc-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sheet-backdrop { position: fixed; inset: 0; z-index: 40; display: grid; align-items: end; background: rgba(0, 0, 0, .48); backdrop-filter: blur(4px); }
+  .sheet-card { padding: 16px 16px calc(var(--safe-bottom, 0px) + 18px); display: grid; gap: 12px; border-top: 1px solid var(--workspace-line); border-radius: 22px 22px 0 0; background: var(--workspace-bg); box-shadow: 0 -16px 40px rgba(0, 0, 0, .38); max-height: 76vh; }
+  .sheet-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .sheet-head strong { display: block; color: var(--workspace-strong); font-size: 16px; font-weight: 740; }
+  .sheet-head small { color: var(--workspace-muted); font-size: 12.5px; }
+  .sheet-close { width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 10px; color: var(--workspace-muted); background: var(--workspace-subtle); }
+  .sheet-list { display: grid; gap: 8px; overflow-y: auto; max-height: 46vh; }
+  .sheet-pc-row { width: 100%; padding: 12px 13px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--workspace-line); border-radius: 15px; background: var(--workspace-raised); text-align: left; }
+  .sheet-pc-row.on { border-color: color-mix(in srgb, var(--workspace-accent) 44%, var(--workspace-line)); background: color-mix(in srgb, var(--workspace-accent) 6%, var(--workspace-raised)); }
+  .sheet-pc-info { min-width: 0; display: grid; gap: 2px; }
+  .sheet-pc-title { display: flex; align-items: center; gap: 7px; }
+  .sheet-pc-title strong { color: var(--workspace-strong); font-size: 14.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sheet-pc-info small { color: var(--workspace-muted); font-size: 12px; }
+  .sheet-switch { position: relative; width: 44px; height: 26px; flex: 0 0 auto; border-radius: 999px; background: color-mix(in srgb, var(--workspace-muted) 35%, transparent); transition: background 200ms var(--ease-ios); }
+  .sheet-switch::after { position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .28); content: ""; transition: transform 220ms var(--ease-spring); }
+  .sheet-switch.on { background: var(--workspace-accent); }
+  .sheet-switch.on::after { transform: translateX(18px); }
+  .sheet-footer { display: grid; }
+  .sheet-add { height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-strong); background: var(--workspace-subtle); font-size: 13.5px; font-weight: 700; }
   .connection span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .connection i { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--workspace-faint); }
   .connection.online i { background: #4fb37f; box-shadow: 0 0 0 3px rgba(79, 179, 127, .18); }

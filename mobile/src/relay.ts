@@ -15,6 +15,7 @@ const MAX_PENDING_BYTES = 32 * 1024 * 1024;
 const MAX_CHUNK_DECODED_BYTES = RELAY_CHUNK_BYTES + 1024;
 const CHUNK_TRANSFER_TTL_MS = 30_000;
 const HEARTBEAT_INTERVAL_MS = 25_000;
+const HEARTBEAT_TIMEOUT_MS = 65_000;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -336,6 +337,7 @@ export class MobileRelayClient {
   private frameQueue: Promise<void> = Promise.resolve();
   private publicKeyCache: Uint8Array | undefined;
   private closed = false;
+  private lastActivityAt = 0;
   nodeOnline: boolean | undefined;
 
   readonly relayUrl: string;
@@ -376,10 +378,12 @@ export class MobileRelayClient {
     );
     this.socket = socket;
     this.nodeOnline = nodeOnline;
+    this.lastActivityAt = Date.now();
     this.reassembler.clear();
     this.frameQueue = Promise.resolve();
 
     socket.onmessage = (event) => {
+      this.lastActivityAt = Date.now();
       if (typeof event.data !== "string" || event.data === "pong") return;
       const raw = event.data;
       this.frameQueue = this.frameQueue
@@ -396,6 +400,11 @@ export class MobileRelayClient {
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = setInterval(() => {
       if (this.socket?.readyState === WebSocket.OPEN) {
+        if (Date.now() - this.lastActivityAt > HEARTBEAT_TIMEOUT_MS) {
+          try { this.socket.close(4000, "heartbeat-timeout"); } catch { /* ignore */ }
+          this.handleDisconnect("Relay heartbeat timed out");
+          return;
+        }
         try { this.socket.send("ping"); } catch { /* ignore */ }
       }
     }, HEARTBEAT_INTERVAL_MS);

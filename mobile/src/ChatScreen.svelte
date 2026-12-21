@@ -26,20 +26,23 @@
   import ImageLightbox from "$lib/ImageLightbox.svelte";
   import WorkspaceWorkBookmarks from "$lib/WorkspaceWorkBookmarks.svelte";
   import { sessionName, type MobileClient } from "./client.svelte";
+  import type { MobileSession } from "./multiComputer";
   import Composer from "./Composer.svelte";
 
-  let { client, session, onBack, onOpenChat }: { client: MobileClient; session: HubSession | null; onBack: () => void; onOpenChat?: (id: string) => void } = $props();
+  let { client, session, onBack, onOpenChat }: { client: MobileClient; session: MobileSession | null; onBack: () => void; onOpenChat?: (id: string) => void } = $props();
 
   const knownMessageChats = $derived<KnownMessageChat[]>(
-    client.orderedSessions.map((candidate) => {
-      const name = sessionName(candidate);
-      return {
-        sessionId: candidate.id,
-        name,
-        handle: chatMentionHandle(name),
-        seed: candidate.nativeSessionId || candidate.sessionName || candidate.id,
-      };
-    }),
+    client.orderedSessions
+      .filter((candidate) => !session || candidate.computerId === session.computerId)
+      .map((candidate) => {
+        const name = sessionName(candidate);
+        return {
+          sessionId: candidate.id,
+          name,
+          handle: chatMentionHandle(name),
+          seed: candidate.nativeSessionId || candidate.sessionName || candidate.id,
+        };
+      }),
   );
 
   const markdownCache = new BoundedRenderCache(64, 5 * 1024 * 1024);
@@ -89,7 +92,7 @@
   const newestMessageId = $derived(feed.findLast((item) => item.kind === "entry" && item.entry.activity.kind === "message")?.id ?? null);
   const usage = $derived(usageGaugeGroups(session?.rateLimits ?? [], client.language).flatMap((group) => group.gauges));
   const tightest = $derived(usage.length ? usage.reduce((low, gauge) => gauge.remaining < low.remaining ? gauge : low) : null);
-  const canStop = $derived(Boolean(session && client.scopes.includes("terminate") && (session.capabilities?.canInterrupt || session.capabilities?.canTerminate) && ["running", "permission_required"].includes(session.status)));
+  const canStop = $derived(Boolean(session && client.canTerminate(session) && ["running", "permission_required"].includes(session.status)));
 
   // Subagents Codex and Oh My Pi start keep their own thread; each opens its timeline in a sheet.
   const subagents = $derived(chatActivities.filter((activity: SessionActivity) => activity.kind === "subagent"));
@@ -159,6 +162,9 @@
       <span class="identity">
         <strong>{sessionName(session)}</strong>
         <small>
+          {#if client.multiComputer && session.computerName}
+            <span class="pc-tag">{session.computerName}</span> ·
+          {/if}
           <BrandIcon name={session.agent} size={11} />{session.agentLabel} ·
           {#if client.connection.state === "connecting"}
             <span class="state-syncing"><i class="mini-spin" aria-hidden="true"></i>{client.connection.label}</span>
@@ -358,6 +364,7 @@
   .identity { min-width: 0; flex: 1; display: grid; gap: 2px; }
   .identity strong { overflow: hidden; color: var(--workspace-strong); font-size: 16px; font-weight: 740; text-overflow: ellipsis; white-space: nowrap; }
   .identity small { min-width: 0; display: flex; align-items: center; gap: 5px; overflow: hidden; color: var(--workspace-muted); font-size: 12.5px; white-space: nowrap; }
+  .pc-tag { color: var(--workspace-accent); font-weight: 680; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
   .state-syncing { display: inline-flex; align-items: center; gap: 5px; color: var(--workspace-accent); font-weight: 640; }
   .mini-spin { width: 10px; height: 10px; border: 1.8px solid color-mix(in srgb, currentColor 28%, transparent); border-top-color: currentColor; border-radius: 50%; animation: chat-spin 760ms linear infinite; }
   @keyframes chat-spin { to { transform: rotate(360deg); } }

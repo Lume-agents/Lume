@@ -6,6 +6,7 @@
   import type { Preferences } from "$lib/domain";
   import { plugin } from "./native";
   import { MobileClient } from "./client.svelte";
+  import { resolveTargetSessionId } from "./multiComputer";
   import EntryScreen from "./EntryScreen.svelte";
   import AgentsScreen from "./AgentsScreen.svelte";
   import ChatScreen from "./ChatScreen.svelte";
@@ -53,10 +54,12 @@
   $effect(() => {
     const target = client.requestedSessionId;
     if (!target || client.phase !== "app") return;
-    if (client.sessions.some((session) => session.id === target)) {
+    const resolved = resolveTargetSessionId(client.sessions, target, client.requestedComputerId);
+    if (resolved) {
       client.requestedSessionId = null;
+      client.requestedComputerId = null;
       tab = "agents";
-      openChat(target);
+      openChat(resolved);
     }
   });
 

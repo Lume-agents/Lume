@@ -12,6 +12,7 @@ import { isNativeShell, nativePlatform, plugin, realtimePlugin, updaterPlugin, t
 import { formatPairingFailure, isRelayConnectingError, isTransportNetworkError, pairingIntentUrl, parsePairingTarget, suggestedDeviceName, type PairingTarget } from "./pairing";
 import { isAllowedRelayUrl, MobileRelayClient, pairOverRelay, RelayHttpError } from "./relay";
 import { computeComputerId, defaultComputerName, isPermanentAuthError, shouldIgnoreLaunchPairingCode, upsertSavedComputer, type SavedComputer } from "./savedComputers";
+import { MAX_MONITORED_COMPUTERS, mergeMultiComputerSessions, normalizeMonitoredIds, summarizeMultiConnection, type ComputerRuntimeState, type MobileSession, type SessionRouteTarget } from "./multiComputer";
 import type { PreparedImage } from "./images";
 import { usageResetNotice } from "./usageReset";
 
@@ -33,6 +34,7 @@ const keys = {
   appearance: "lume-mobile-appearance-v1",
   savedComputers: "lume-mobile-saved-computers-v1",
   activeComputer: "lume-mobile-active-computer-v1",
+  monitoredComputers: "lume-mobile-monitored-computers-v1",
   autoConnect: "lume-mobile-auto-connect-v1",
   consumedCodes: "lume-mobile-consumed-codes-v1",
   agentListPrefs: "lume-mobile-agent-prefs-v1",
@@ -110,14 +112,20 @@ export class MobileClient {
   initialLoading = $state(false);
   banner = $state<Banner | null>(null);
 
-  // Saved computers (so the user can reconnect with 1 tap without scanning a QR code again).
+  // Saved computers (so the user can reconnect with 1 tap and monitor 2+ PCs simultaneously).
   savedComputers = $state<SavedComputer[]>([]);
   activeComputerId = $state<string | null>(read(keys.activeComputer) || null);
+  monitoredComputerIds = $state<string[]>([]);
   autoConnect = $state<boolean>(read(keys.autoConnect) !== "off");
   connectingComputerId = $state<string | null>(null);
   desktopName = $state<string | null>(null);
 
-  // What the desktop reports.
+  // Per-computer runtime state for simultaneous multi-PC monitoring.
+  computerSnapshots = $state<Record<string, HubSnapshot>>({});
+  computerDevices = $state<Record<string, Device>>({});
+  computerStatuses = $state<Record<string, { status: "online" | "connecting" | "offline"; transport: "lan" | "relay" | null; label: string }>>({});
+
+  // What the desktop reports (primary computer).
   snapshot = $state<HubSnapshot | null>(null);
   device = $state<Device | null>(null);
   cached = $state(false);
@@ -143,6 +151,7 @@ export class MobileClient {
   requestedView = $state<string | null>(null);
   /** A chat requested from an Android notification tap. */
   requestedSessionId = $state<string | null>(null);
+  requestedComputerId = $state<string | null>(null);
 
   // Composer state per session, so a draft survives leaving the chat.
   drafts = $state<Record<string, string>>({});
@@ -186,6 +195,15 @@ export class MobileClient {
   private manifestSha: string | null = null;
   private runListeners = new Set<(run: WorkflowRun) => void>();
   private runVersions = new Map<string, number>();
+  private extraWebPeers = new Map<string, {
+    computer: SavedComputer;
+    relay: MobileRelayClient | null;
+    relayConnecting: Promise<MobileRelayClient> | null;
+    transportKey?: Promise<CryptoKey>;
+    lastSequence: number;
+    pollTimer?: ReturnType<typeof setTimeout>;
+    closed: boolean;
+  }>();
 
   constructor() {
     const params = new URLSearchParams(location.hash.slice(1) || location.search);
@@ -205,14 +223,103 @@ export class MobileClient {
 
   get pt() { return this.language === "pt-BR"; }
   tr = (english: string, portuguese: string) => (this.language === "pt-BR" ? portuguese : english);
-  get sessions(): HubSession[] { return this.snapshot?.sessions ?? []; }
-  get orderedSessions(): HubSession[] { return sortMobileSessions(this.sessions, this.agentListPrefs); }
+  get multiComputer(): boolean { return this.monitoredComputerIds.length > 1; }
+
+  private get mergedSessions(): { sessions: MobileSession[]; routing: Map<string, SessionRouteTarget> } {
+    const activeId = this.activeComputerId || "__primary__";
+    const activeName = this.activeComputer?.name || this.desktopName || this.tr("Computer", "Computador");
+    const ids = this.monitoredComputerIds.length > 0 ? this.monitoredComputerIds : [activeId];
+    const groups = ids.map((id) => {
+      const saved = this.savedComputers.find((item) => item.id === id);
+      const name = saved?.name || (id === activeId ? activeName : id);
+      const snap = id === activeId
+        ? (this.snapshot ?? this.computerSnapshots[id])
+        : this.computerSnapshots[id];
+      return {
+        computerId: id,
+        computerName: name,
+        sessions: snap?.sessions ?? [],
+      };
+    });
+    return mergeMultiComputerSessions(groups);
+  }
+
+  get sessions(): MobileSession[] { return this.mergedSessions.sessions; }
+  get orderedSessions(): MobileSession[] { return sortMobileSessions(this.sessions, this.agentListPrefs); }
+
+  get computerStates(): ComputerRuntimeState[] {
+    const activeId = this.activeComputerId;
+    const ids = this.monitoredComputerIds.length > 0
+      ? this.monitoredComputerIds
+      : (activeId ? [activeId] : []);
+    return ids.map((id) => {
+      const saved = this.savedComputers.find((item) => item.id === id);
+      const name = saved?.name || (id === activeId ? (this.desktopName || this.tr("Computer", "Computador")) : id);
+      const runtime = this.computerStatuses[id];
+      const isPrimary = id === activeId;
+      const status = runtime?.status
+        ?? (isPrimary
+          ? (this.connection.state === "online" ? "online" : this.connection.state === "connecting" ? "connecting" : "offline")
+          : "connecting");
+      const transport = runtime?.transport ?? (isPrimary ? this.transport : null);
+      const label = runtime?.label
+        ?? (isPrimary ? this.connection.label : this.tr("Connecting…", "Conectando…"));
+      const device = this.computerDevices[id] ?? (isPrimary ? this.device : null);
+      const snap = isPrimary ? (this.snapshot ?? this.computerSnapshots[id]) : this.computerSnapshots[id];
+      const list = snap?.sessions ?? [];
+      return {
+        id,
+        name,
+        status,
+        transport,
+        label,
+        scopes: device?.scopes ?? (isPrimary ? this.scopes : []),
+        deviceName: device?.name,
+        sessionCount: list.length,
+        activeCount: list.filter((s) => s.status === "running").length,
+        attentionCount: list.filter((s) => s.status === "permission_required" || Boolean(s.pendingQuestion)).length,
+      };
+    });
+  }
+
+  get aggregateConnection(): { state: "online" | "connecting" | "offline" | "idle"; label: string } {
+    if (this.monitoredComputerIds.length <= 1) return this.connection;
+    return summarizeMultiConnection(this.computerStates, this.language);
+  }
+
   get scopes(): string[] { return this.device?.scopes ?? []; }
   get paired() { return Boolean(this.token || this.nativeCredentials); }
   get hasRelay() { return Boolean(this.relayUrl && this.relayRoom); }
   get activeComputer(): SavedComputer | null {
     return this.savedComputers.find((item) => item.id === this.activeComputerId)
       ?? (this.deviceId ? this.savedComputers.find((item) => item.deviceId === this.deviceId) ?? null : null);
+  }
+
+  isComputerMonitored(id: string): boolean {
+    return this.monitoredComputerIds.includes(id);
+  }
+
+  scopesForSession(session: HubSession | MobileSession): string[] {
+    const cid = (session as Partial<MobileSession>).computerId;
+    if (cid && this.computerDevices[cid]?.scopes) {
+      return this.computerDevices[cid].scopes;
+    }
+    return this.scopes;
+  }
+
+  resolveSessionTarget(sessionOrId: string | HubSession | MobileSession): SessionRouteTarget {
+    if (typeof sessionOrId !== "string") {
+      const mobile = sessionOrId as Partial<MobileSession>;
+      if (mobile.computerId && mobile.rawSessionId) {
+        return { computerId: mobile.computerId, rawSessionId: mobile.rawSessionId };
+      }
+      const mapped = this.mergedSessions.routing.get(sessionOrId.id);
+      if (mapped) return mapped;
+      return { computerId: this.activeComputerId || "__primary__", rawSessionId: sessionOrId.id };
+    }
+    const mapped = this.mergedSessions.routing.get(sessionOrId);
+    if (mapped) return mapped;
+    return { computerId: this.activeComputerId || "__primary__", rawSessionId: sessionOrId };
   }
   get platform() { return nativePlatform(); }
   get nativeBackground() { return nativePlatform() === "android" && Boolean(realtimePlugin()); }
@@ -705,14 +812,27 @@ export class MobileClient {
     return isTransportNetworkError(error);
   }
 
-  async command(command: CommandInput, { refresh = true } = {}): Promise<HubCommandResponse> {
+  async command(
+    command: CommandInput,
+    { refresh = true, computerId = null }: { refresh?: boolean; computerId?: string | null } = {},
+  ): Promise<HubCommandResponse> {
+    const targetComputerId = computerId && computerId !== "__primary__" ? computerId : this.activeComputerId;
+    const isSecondary = Boolean(targetComputerId && this.activeComputerId && targetComputerId !== this.activeComputerId);
     const request = { requestId: crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`, ...command };
-    const realtime = this.realtimeConnected ? realtimePlugin() : null;
-    const response: HubCommandResponse = realtime
-      ? await realtime.sendCommand({ command: request })
-      : await this.api("/api/v1/commands", "POST", request);
+    const realtime = realtimePlugin();
+    let response: HubCommandResponse;
+    if (realtime && this.nativeCredentials) {
+      response = await realtime.sendCommand({ command: request, computerId: targetComputerId ?? undefined });
+    } else if (isSecondary && targetComputerId) {
+      response = await this.webPeerApi(targetComputerId, "/api/v1/commands", "POST", request);
+    } else {
+      response = await this.api("/api/v1/commands", "POST", request);
+    }
     if (!response.ok) throw new Error(response.error?.message || this.tr("The command failed", "O comando falhou"));
-    if (refresh) await this.refresh();
+    if (refresh) {
+      if (isSecondary && targetComputerId) await this.refreshComputer(targetComputerId);
+      else await this.refresh();
+    }
     return response;
   }
 
@@ -790,6 +910,19 @@ export class MobileClient {
     write(keys.savedComputers, JSON.stringify(list));
   }
 
+  private readWebMonitoredIds(): string[] {
+    try {
+      const parsed = JSON.parse(read(keys.monitoredComputers) || "[]");
+      return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private persistWebMonitoredIds(ids: string[]) {
+    write(keys.monitoredComputers, JSON.stringify(ids));
+  }
+
   async loadSavedComputers() {
     const realtime = realtimePlugin();
     if (realtime?.listSavedConnections) {
@@ -816,6 +949,11 @@ export class MobileClient {
           revoked: Boolean(item.revoked),
           nativeStored: true,
         }));
+        this.monitoredComputerIds = normalizeMonitoredIds(
+          stored.monitoredIds ?? [],
+          this.savedComputers,
+          this.activeComputerId,
+        );
         return;
       } catch {
         // Fall through to local metadata if native bridge isn't ready yet.
@@ -848,6 +986,11 @@ export class MobileClient {
       write(keys.activeComputer, migratedId);
     }
     this.savedComputers = list;
+    this.monitoredComputerIds = normalizeMonitoredIds(
+      this.readWebMonitoredIds(),
+      this.savedComputers,
+      this.activeComputerId,
+    );
   }
 
   private restoreActiveWebComputer() {
@@ -939,6 +1082,7 @@ export class MobileClient {
   private clearActiveSessionMemory() {
     clearTimeout(this.pollTimer);
     this.closeWebRelay();
+    this.closeAllExtraWebPeers();
     for (const key of [keys.token, keys.device, keys.desktop, keys.relayUrl, keys.relayRoom, keys.relaySeed, keys.activeComputer]) {
       write(key, null);
     }
@@ -947,6 +1091,10 @@ export class MobileClient {
     this.desktopId = null;
     this.desktopName = null;
     this.activeComputerId = null;
+    this.monitoredComputerIds = [];
+    this.computerSnapshots = {};
+    this.computerDevices = {};
+    this.computerStatuses = {};
     this.relayUrl = "";
     this.relayRoom = "";
     this.transport = null;
@@ -1050,6 +1198,475 @@ export class MobileClient {
     }
   }
 
+  /** Connects all non-revoked saved computers simultaneously (up to 6). */
+  async connectAllSavedComputers() {
+    const candidates = this.savedComputers.filter((item) => !item.revoked).slice(0, MAX_MONITORED_COMPUTERS);
+    if (!candidates.length) return;
+    const ids = candidates.map((item) => item.id);
+    const primary = candidates[0];
+    this.connectingComputerId = primary.id;
+    this.pairMessage = "";
+    this.hideBanner("connection");
+    try {
+      const realtime = realtimePlugin();
+      this.apiBase = primary.gateway || "";
+      this.deviceId = primary.deviceId;
+      this.desktopId = primary.desktopId || null;
+      this.desktopName = primary.name || null;
+      this.activeComputerId = primary.id;
+      this.monitoredComputerIds = ids;
+      this.pairingCode = null;
+      this.transportKey = undefined;
+      if (primary.relayUrl && primary.relayRoom) this.setRelayConfig(primary.relayUrl, primary.relayRoom);
+      else this.clearRelayConfig();
+      write(keys.gateway, this.apiBase || null);
+      write(keys.device, this.deviceId);
+      if (this.desktopId) write(keys.desktop, this.desktopId);
+      write(keys.activeComputer, primary.id);
+      this.persistWebMonitoredIds(ids);
+
+      if (realtime?.setMonitoredConnections && primary.nativeStored) {
+        this.token = null;
+        this.nativeCredentials = true;
+        await realtime.setMonitoredConnections({ ids, activeId: primary.id });
+        await this.showDashboard({ savedId: primary.id });
+      } else {
+        if (!primary.token) {
+          throw new Error(this.tr("This saved computer needs a new QR code scan.", "Este computador salvo precisa de um novo QR Code."));
+        }
+        this.token = primary.token;
+        this.nativeCredentials = false;
+        write(keys.token, this.token);
+        if (primary.relaySeed) write(keys.relaySeed, primary.relaySeed);
+        await this.showDashboard();
+      }
+    } catch (error) {
+      this.showEntry();
+      this.showBanner((error as Error)?.message || this.tr("Could not connect to your computers.", "Não foi possível conectar aos computadores."), "error", "connection");
+    } finally {
+      this.connectingComputerId = null;
+    }
+  }
+
+  /** Toggles a saved computer in or out of simultaneous live monitoring. */
+  async toggleMonitoredComputer(id: string, forceEnabled?: boolean) {
+    const target = this.savedComputers.find((item) => item.id === id);
+    if (!target) return;
+    const currentlyOn = this.monitoredComputerIds.includes(id);
+    const nextEnabled = forceEnabled ?? !currentlyOn;
+    if (nextEnabled === currentlyOn) return;
+    if (nextEnabled && target.revoked) {
+      this.showBanner(
+        this.tr("This computer revoked this phone. Scan a new QR code to pair again.", "Este computador revogou este celular. Escaneie um novo QR Code."),
+        "error",
+      );
+      return;
+    }
+    if (nextEnabled && this.monitoredComputerIds.length >= MAX_MONITORED_COMPUTERS) {
+      this.showBanner(
+        this.tr(`You can monitor up to ${MAX_MONITORED_COMPUTERS} computers at once.`, `Você pode monitorar até ${MAX_MONITORED_COMPUTERS} computadores ao mesmo tempo.`),
+        "info",
+      );
+      return;
+    }
+
+    const nextIds = nextEnabled
+      ? normalizeMonitoredIds([...this.monitoredComputerIds, id], this.savedComputers, this.activeComputerId)
+      : this.monitoredComputerIds.filter((item) => item !== id);
+
+    if (nextIds.length === 0) {
+      await this.switchComputer();
+      return;
+    }
+
+    const realtime = realtimePlugin();
+    if (realtime?.setComputerMonitored && this.nativeCredentials) {
+      try {
+        const state = await realtime.setComputerMonitored({ id, enabled: nextEnabled });
+        await this.loadSavedComputers();
+        if (!nextEnabled) {
+          this.dropComputerRuntime(id);
+          if (id === this.activeComputerId && state.activeId) {
+            await this.promotePrimaryComputer(state.activeId);
+          }
+        } else {
+          this.computerStatuses = {
+            ...this.computerStatuses,
+            [id]: { status: "connecting", transport: null, label: this.tr("Connecting…", "Conectando…") },
+          };
+          void this.refreshComputer(id);
+        }
+        this.applyNativeMultiStatus(state);
+      } catch (error) {
+        this.showBanner((error as Error)?.message || this.tr("Could not update monitored computers.", "Não foi possível atualizar os computadores monitorados."), "error");
+      }
+      return;
+    }
+
+    // Web/PWA path
+    this.monitoredComputerIds = nextIds;
+    this.persistWebMonitoredIds(nextIds);
+    if (!nextEnabled) {
+      this.closeExtraWebPeer(id);
+      this.dropComputerRuntime(id);
+      if (id === this.activeComputerId && nextIds[0]) {
+        await this.connectSavedComputer(nextIds[0]);
+      }
+    } else {
+      this.syncExtraWebPeers();
+    }
+  }
+
+  /** Lets the user pair an additional PC without erasing currently saved computers. */
+  async startPairingAnotherComputer() {
+    if (this.canScan) {
+      await this.scanPairingCode();
+      return;
+    }
+    await this.switchComputer();
+  }
+
+  private dropComputerRuntime(id: string) {
+    const nextSnapshots = { ...this.computerSnapshots };
+    delete nextSnapshots[id];
+    this.computerSnapshots = nextSnapshots;
+    const nextDevices = { ...this.computerDevices };
+    delete nextDevices[id];
+    this.computerDevices = nextDevices;
+    const nextStatuses = { ...this.computerStatuses };
+    delete nextStatuses[id];
+    this.computerStatuses = nextStatuses;
+  }
+
+  private async promotePrimaryComputer(nextId: string) {
+    const target = this.savedComputers.find((item) => item.id === nextId);
+    if (!target) return;
+    this.activeComputerId = target.id;
+    this.apiBase = target.gateway || "";
+    this.deviceId = target.deviceId;
+    this.desktopId = target.desktopId || null;
+    this.desktopName = target.name || null;
+    if (target.relayUrl && target.relayRoom) this.setRelayConfig(target.relayUrl, target.relayRoom);
+    else this.clearRelayConfig();
+    write(keys.activeComputer, target.id);
+    this.snapshot = this.computerSnapshots[target.id] ?? null;
+    this.device = this.computerDevices[target.id] ?? null;
+    await this.refresh({ silentConnecting: true });
+  }
+
+  private closeExtraWebPeer(id: string) {
+    const peer = this.extraWebPeers.get(id);
+    if (!peer) return;
+    peer.closed = true;
+    clearTimeout(peer.pollTimer);
+    peer.relay?.close();
+    this.extraWebPeers.delete(id);
+  }
+
+  private closeAllExtraWebPeers() {
+    for (const id of [...this.extraWebPeers.keys()]) {
+      this.closeExtraWebPeer(id);
+    }
+  }
+
+  private syncExtraWebPeers() {
+    if (this.nativeCredentials && realtimePlugin()) return;
+    const secondaryIds = this.monitoredComputerIds.filter((id) => id !== this.activeComputerId);
+    for (const existingId of [...this.extraWebPeers.keys()]) {
+      if (!secondaryIds.includes(existingId)) {
+        this.closeExtraWebPeer(existingId);
+      }
+    }
+    for (const id of secondaryIds) {
+      if (this.extraWebPeers.has(id)) continue;
+      const computer = this.savedComputers.find((item) => item.id === id && !item.revoked && item.token);
+      if (!computer) continue;
+      const peer = {
+        computer,
+        relay: null as MobileRelayClient | null,
+        relayConnecting: null as Promise<MobileRelayClient> | null,
+        transportKey: undefined as Promise<CryptoKey> | undefined,
+        lastSequence: 0,
+        pollTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+        closed: false,
+      };
+      this.extraWebPeers.set(id, peer);
+      this.computerStatuses = {
+        ...this.computerStatuses,
+        [id]: { status: "connecting", transport: null, label: this.tr("Connecting…", "Conectando…") },
+      };
+      void this.refreshComputer(id).then(() => this.pollExtraWebPeer(id));
+    }
+  }
+
+  private async ensureExtraWebRelay(id: string): Promise<MobileRelayClient> {
+    const peer = this.extraWebPeers.get(id);
+    if (!peer || peer.closed) throw new Error("Computer is not monitored.");
+    if (peer.relay?.connected) return peer.relay;
+    if (peer.relayConnecting) return peer.relayConnecting;
+    const { computer } = peer;
+    if (!computer.relayUrl || !computer.relayRoom || !computer.token) {
+      throw new Error("Relay is not configured for this computer.");
+    }
+    const promise = (async () => {
+      peer.transportKey ||= keyFromSecret(computer.token!);
+      const key = await peer.transportKey;
+      const seedBytes = computer.relaySeed ? decodeBytes(computer.relaySeed) : this.getOrCreateRelaySeed();
+      const relay = new MobileRelayClient(computer.relayUrl!, computer.relayRoom!, seedBytes, computer.deviceId, key);
+      await relay.connect();
+      if (peer.closed) {
+        relay.close();
+        throw new Error("Peer closed");
+      }
+      peer.relay = relay;
+      await relay.startStream({
+        onSnapshot: (snapshot, sequence) => {
+          if (peer.closed) return;
+          peer.lastSequence = Math.max(peer.lastSequence, Number(sequence || 0));
+          this.applySecondarySnapshot(id, snapshot, "relay");
+        },
+        onUpdate: (snapshot, events) => {
+          if (peer.closed) return;
+          for (const event of events) peer.lastSequence = Math.max(peer.lastSequence, Number(event.sequence || 0));
+          this.applySecondarySnapshot(id, snapshot, "relay");
+        },
+        onStreamError: (code, message) => {
+          if (isPermanentAuthError(401, code)) {
+            void this.handleSecondaryComputerRevoked(id, message);
+          }
+        },
+        onClose: () => {
+          if (peer.relay === relay) {
+            peer.relay = null;
+            if (!peer.closed) {
+              this.computerStatuses = {
+                ...this.computerStatuses,
+                [id]: { status: "connecting", transport: "relay", label: this.tr("Reconnecting…", "Reconectando…") },
+              };
+            }
+          }
+        },
+        onNodePresence: (online) => {
+          if (peer.closed) return;
+          this.computerStatuses = {
+            ...this.computerStatuses,
+            [id]: online
+              ? { status: "connecting", transport: "relay", label: this.tr("Connecting (Relay)…", "Conectando (Relay)…") }
+              : { status: "offline", transport: "relay", label: this.tr("Offline", "Offline") },
+          };
+        },
+      });
+      return relay;
+    })().finally(() => {
+      peer.relayConnecting = null;
+    });
+    peer.relayConnecting = promise;
+    return promise;
+  }
+
+  private async webPeerApi(id: string, path: string, method = "GET", body: unknown = null): Promise<any> {
+    const peer = this.extraWebPeers.get(id);
+    if (!peer || peer.closed || !peer.computer.token) {
+      throw new Error(this.tr("This computer is not connected.", "Este computador não está conectado."));
+    }
+    const { computer } = peer;
+    const hasRelay = Boolean(computer.relayUrl && computer.relayRoom);
+    const hasLan = computer.gateway.startsWith("http://");
+
+    const viaRelay = async () => {
+      const relay = await this.ensureExtraWebRelay(id);
+      const result = await relay.request(path, method, body);
+      this.computerStatuses = {
+        ...this.computerStatuses,
+        [id]: { status: "online", transport: "relay", label: this.tr("Connected (Relay)", "Conectado (Relay)") },
+      };
+      return result;
+    };
+
+    const viaLan = async (timeoutMs?: number) => {
+      peer.transportKey ||= keyFromSecret(computer.token!);
+      const key = await peer.transportKey;
+      const requestNonce = encodeBytes(randomBytes(16));
+      const envelope = await encryptPayload(key, { method, path, body, timestamp: Date.now(), requestNonce }, "lume-secure-request-v1");
+      const response = await this.localFetch(`${computer.gateway}/api/v1/secure`, {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceId: computer.deviceId, ...envelope }),
+      }, timeoutMs);
+      const outer = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (isPermanentAuthError(response.status, outer.error?.code)) {
+          await this.handleSecondaryComputerRevoked(id, outer.error?.message);
+        }
+        throw new Error(outer.error?.message || `Lume returned ${response.status}`);
+      }
+      const secure = await decryptPayload<{ status: number; body: any }>(key, outer as Envelope, `lume-secure-response-v1:${requestNonce}`);
+      if (secure.status < 200 || secure.status >= 300) {
+        if (isPermanentAuthError(secure.status, secure.body?.error?.code)) {
+          await this.handleSecondaryComputerRevoked(id, secure.body?.error?.message);
+        }
+        throw new Error(secure.body?.error?.message || `Lume returned ${secure.status}`);
+      }
+      this.computerStatuses = {
+        ...this.computerStatuses,
+        [id]: { status: "online", transport: "lan", label: this.tr("Connected", "Conectado") },
+      };
+      return secure.body;
+    };
+
+    if (peer.relay?.connected) return viaRelay();
+    if (hasRelay && (this.isOnCellular() || !hasLan)) return viaRelay();
+    if (hasLan) {
+      try {
+        return await viaLan(hasRelay ? 3_500 : undefined);
+      } catch (error) {
+        if (hasRelay && this.isNetworkFailure(error)) return viaRelay();
+        throw error;
+      }
+    }
+    throw new Error(this.tr("No route to this computer.", "Sem rota para este computador."));
+  }
+
+  private async pollExtraWebPeer(id: string) {
+    const peer = this.extraWebPeers.get(id);
+    if (!peer || peer.closed) return;
+    if (peer.relay?.connected) {
+      peer.pollTimer = setTimeout(() => void this.pollExtraWebPeer(id), 10_000);
+      return;
+    }
+    try {
+      const payload = await this.webPeerApi(id, `/api/v1/events?since=${peer.lastSequence}`);
+      const events: HubEventEnvelope[] = payload.events || [];
+      if (events.length) {
+        peer.lastSequence = Math.max(peer.lastSequence, ...events.map((event) => event.sequence || 0));
+        await this.refreshComputer(id);
+      }
+    } catch {
+      this.computerStatuses = {
+        ...this.computerStatuses,
+        [id]: { status: "offline", transport: null, label: this.tr("Offline", "Offline") },
+      };
+    } finally {
+      if (!peer.closed) {
+        peer.pollTimer = setTimeout(() => void this.pollExtraWebPeer(id), 2_200);
+      }
+    }
+  }
+
+  private applySecondarySnapshot(computerId: string, snapshot: HubSnapshot, transport: "lan" | "relay" | null) {
+    if (!snapshot?.sessions) return;
+    this.computerSnapshots = { ...this.computerSnapshots, [computerId]: snapshot };
+    const prev = this.computerStatuses[computerId];
+    const resolvedTransport = transport ?? prev?.transport ?? null;
+    this.computerStatuses = {
+      ...this.computerStatuses,
+      [computerId]: {
+        status: "online",
+        transport: resolvedTransport,
+        label: resolvedTransport === "relay" ? this.tr("Connected (Relay)", "Conectado (Relay)") : this.tr("Connected", "Conectado"),
+      },
+    };
+    if (!this.computerDevices[computerId]) {
+      void this.loadComputerDevice(computerId);
+    }
+  }
+
+  private async loadComputerDevice(computerId: string) {
+    try {
+      const realtime = realtimePlugin();
+      const device: Device = realtime && this.nativeCredentials
+        ? await realtime.request({ method: "GET", path: "/api/v1/me", body: {}, computerId })
+        : await this.webPeerApi(computerId, "/api/v1/me");
+      this.computerDevices = { ...this.computerDevices, [computerId]: device };
+    } catch {
+      // Retry on next snapshot or manual refresh.
+    }
+  }
+
+  async refreshComputer(computerId: string) {
+    if (!computerId || computerId === this.activeComputerId) {
+      await this.refresh({ silentConnecting: true });
+      return;
+    }
+    try {
+      const realtime = realtimePlugin();
+      const [snapshot, device]: [HubSnapshot, Device] = realtime && this.nativeCredentials
+        ? await Promise.all([
+            realtime.request({ method: "GET", path: "/api/v1/snapshot", body: {}, computerId }),
+            realtime.request({ method: "GET", path: "/api/v1/me", body: {}, computerId }),
+          ])
+        : await Promise.all([
+            this.webPeerApi(computerId, "/api/v1/snapshot"),
+            this.webPeerApi(computerId, "/api/v1/me"),
+          ]);
+      this.computerDevices = { ...this.computerDevices, [computerId]: device };
+      this.applySecondarySnapshot(computerId, snapshot, this.computerStatuses[computerId]?.transport ?? null);
+    } catch (error) {
+      if (isRelayConnectingError(error)) {
+        this.computerStatuses = {
+          ...this.computerStatuses,
+          [computerId]: { status: "connecting", transport: "relay", label: this.tr("Connecting (Relay)…", "Conectando (Relay)…") },
+        };
+      } else {
+        this.computerStatuses = {
+          ...this.computerStatuses,
+          [computerId]: { status: "offline", transport: null, label: this.tr("Offline", "Offline") },
+        };
+      }
+    }
+  }
+
+  private async handleSecondaryComputerRevoked(computerId: string, message?: string) {
+    this.closeExtraWebPeer(computerId);
+    this.dropComputerRuntime(computerId);
+    this.monitoredComputerIds = this.monitoredComputerIds.filter((item) => item !== computerId);
+    this.persistWebMonitoredIds(this.monitoredComputerIds);
+    const computerName = this.savedComputers.find((item) => item.id === computerId)?.name ?? computerId;
+    const realtime = realtimePlugin();
+    if (realtime?.listSavedConnections) {
+      await this.loadSavedComputers();
+    } else {
+      this.savedComputers = this.savedComputers.map((item) => (item.id === computerId ? { ...item, revoked: true } : item));
+      this.persistWebSavedComputers(this.savedComputers);
+    }
+    this.showBanner(
+      message || this.tr(
+        `${computerName} revoked this phone. Scan a new QR code to re-pair it.`,
+        `${computerName} revogou este celular. Escaneie um novo QR Code para parear novamente.`,
+      ),
+      "error",
+    );
+  }
+
+  private applyNativeMultiStatus(state: RealtimeState = {}) {
+    if (Array.isArray(state.monitoredIds)) {
+      this.monitoredComputerIds = normalizeMonitoredIds(
+        state.monitoredIds,
+        this.savedComputers,
+        state.activeId ?? this.activeComputerId,
+      );
+    }
+    if (Array.isArray(state.computers)) {
+      const next = { ...this.computerStatuses };
+      for (const item of state.computers) {
+        const transport = item.transport === "relay" ? "relay" : item.transport === "lan" ? "lan" : null;
+        const status = item.status === "connected"
+          ? "online"
+          : item.status === "connecting" || item.status === "authenticating" || item.status === "reconnecting"
+            ? "connecting"
+            : "offline";
+        const label = status === "online"
+          ? (transport === "relay" ? this.tr("Connected (Relay)", "Conectado (Relay)") : this.tr("Connected", "Conectado"))
+          : status === "connecting"
+            ? this.tr("Connecting…", "Conectando…")
+            : this.tr("Offline", "Offline");
+        next[item.id] = { status, transport, label };
+      }
+      this.computerStatuses = next;
+    }
+  }
+
   async renameSavedComputer(id: string, name: string) {
     const clean = name.trim().slice(0, 64);
     if (!clean) return;
@@ -1067,21 +1684,33 @@ export class MobileClient {
   async removeSavedComputer(id: string) {
     const wasActive = this.activeComputerId === id
       || Boolean(this.deviceId && this.savedComputers.some((item) => item.id === id && item.deviceId === this.deviceId));
+    this.closeExtraWebPeer(id);
+    this.dropComputerRuntime(id);
     const realtime = realtimePlugin();
     if (realtime?.removeSavedConnection) {
       await realtime.removeSavedConnection({ id }).catch(() => undefined);
+      await this.loadSavedComputers();
       if (wasActive) {
+        if (this.activeComputerId && this.monitoredComputerIds.length > 0) {
+          await this.promotePrimaryComputer(this.activeComputerId);
+          return;
+        }
         this.clearActiveSessionMemory();
         write(keys.gateway, null);
         this.apiBase = "";
+        this.showEntry();
       }
-      await this.loadSavedComputers();
-      if (wasActive) this.showEntry();
       return;
     }
     this.savedComputers = this.savedComputers.filter((item) => item.id !== id);
+    this.monitoredComputerIds = this.monitoredComputerIds.filter((item) => item !== id);
     this.persistWebSavedComputers(this.savedComputers);
+    this.persistWebMonitoredIds(this.monitoredComputerIds);
     if (wasActive) {
+      if (this.monitoredComputerIds[0]) {
+        await this.connectSavedComputer(this.monitoredComputerIds[0]);
+        return;
+      }
       this.clearActiveSessionMemory();
       write(keys.gateway, null);
       this.apiBase = "";
@@ -1146,6 +1775,14 @@ export class MobileClient {
 
   private async showDashboard(options: { savedId?: string } = {}) {
     this.reloadAgentListPrefs();
+    if (this.activeComputerId && !this.monitoredComputerIds.includes(this.activeComputerId)) {
+      this.monitoredComputerIds = normalizeMonitoredIds(
+        [this.activeComputerId, ...this.monitoredComputerIds],
+        this.savedComputers,
+        this.activeComputerId,
+      );
+      this.persistWebMonitoredIds(this.monitoredComputerIds);
+    }
     this.initialLoading = !this.snapshot;
     this.connection = { state: "connecting", label: this.connectingLabel(false) };
     this.hideBanner("connection");
@@ -1156,6 +1793,7 @@ export class MobileClient {
       new Promise((_, reject) => setTimeout(() => reject(new Error("Native monitoring startup timed out")), 2_000)),
     ]).catch(() => undefined);
     await Promise.race([this.initializeRealtime(options.savedId), new Promise((resolve) => setTimeout(() => resolve(false), 4_000))]);
+    this.syncExtraWebPeers();
     void this.consumePendingNotificationSession();
     if (!this.snapshot || !this.device) {
       await this.refresh({ silentConnecting: true });
@@ -1167,6 +1805,9 @@ export class MobileClient {
     try {
       const [snapshot, device] = await Promise.all([this.api("/api/v1/snapshot"), this.api("/api/v1/me")]);
       this.device = device;
+      if (this.activeComputerId) {
+        this.computerDevices = { ...this.computerDevices, [this.activeComputerId]: device };
+      }
       void this.syncActiveComputerMetadata(device);
       this.applySnapshot(snapshot);
       if (this.transport === "lan") void this.syncRelayRegistration();
@@ -1176,15 +1817,36 @@ export class MobileClient {
       this.cached = false;
       this.initialLoading = false;
       this.connection = { state: "online", label: this.connectedLabel() };
+      if (this.activeComputerId) {
+        this.computerStatuses = {
+          ...this.computerStatuses,
+          [this.activeComputerId]: { status: "online", transport: this.transport, label: this.connectedLabel() },
+        };
+      }
       this.hideBanner("connection");
+      for (const id of this.monitoredComputerIds) {
+        if (id !== this.activeComputerId) void this.refreshComputer(id);
+      }
     } catch (error) {
       if (isRelayConnectingError(error) || (silentConnecting && this.realtimeConnecting)) {
         this.connection = { state: "connecting", label: this.connectingLabel(Boolean(this.snapshot)) };
+        if (this.activeComputerId) {
+          this.computerStatuses = {
+            ...this.computerStatuses,
+            [this.activeComputerId]: { status: "connecting", transport: this.transport, label: this.connection.label },
+          };
+        }
         this.hideBanner("connection");
         return;
       }
       this.initialLoading = false;
       this.connection = { state: "offline", label: this.tr("Offline", "Offline") };
+      if (this.activeComputerId) {
+        this.computerStatuses = {
+          ...this.computerStatuses,
+          [this.activeComputerId]: { status: "offline", transport: null, label: this.tr("Offline", "Offline") },
+        };
+      }
       this.showBanner((error as Error).message, "error", "connection");
     }
   }
@@ -1248,6 +1910,9 @@ export class MobileClient {
     }
     this.tracked = true;
     this.snapshot = snapshot;
+    if (this.activeComputerId) {
+      this.computerSnapshots = { ...this.computerSnapshots, [this.activeComputerId]: snapshot };
+    }
     this.initialLoading = false;
     // The board listens for run changes; on the phone they arrive with each snapshot.
     for (const record of snapshot.workflowHistory ?? []) {
@@ -1262,13 +1927,36 @@ export class MobileClient {
   // ---------------------------------------------------------------- Android realtime service
 
   private applyRealtimeState = (state: RealtimeState = {}) => {
+    this.applyNativeMultiStatus(state);
+    const computerId = state.computerId || null;
+    const isPrimary = state.isPrimary !== false && (!computerId || computerId === this.activeComputerId);
     const connected = state.status === "connected";
     const connecting = state.status === "connecting" || state.status === "authenticating" || state.status === "reconnecting";
+    const transport = state.transport === "lan" || state.transport === "relay" ? state.transport : null;
+
+    if (computerId) {
+      const label = connected
+        ? (transport === "relay" ? this.tr("Connected (Relay)", "Conectado (Relay)") : this.tr("Connected", "Conectado"))
+        : connecting
+          ? this.tr("Connecting…", "Conectando…")
+          : this.tr("Offline", "Offline");
+      this.computerStatuses = {
+        ...this.computerStatuses,
+        [computerId]: { status: connected ? "online" : connecting ? "connecting" : "offline", transport, label },
+      };
+      if (!isPrimary) {
+        if (connected && !this.computerDevices[computerId]) {
+          void this.loadComputerDevice(computerId);
+        }
+        return;
+      }
+    }
+
     const changed = this.realtimeConnected !== connected;
     this.realtimeConnected = connected;
     this.realtimeConnecting = connecting;
-    if (state.transport === "lan" || state.transport === "relay") {
-      this.transport = state.transport;
+    if (transport) {
+      this.transport = transport;
     }
     if (connected) {
       this.connection = { state: "online", label: this.connectedLabel() };
@@ -1286,8 +1974,18 @@ export class MobileClient {
     }
   };
 
-  private applyRealtimeSnapshot(snapshot: HubSnapshot | undefined, sequence?: number, cached = false) {
+  private applyRealtimeSnapshot(
+    snapshot: HubSnapshot | undefined,
+    sequence?: number,
+    cached = false,
+    computerId?: string | null,
+    isPrimary = true,
+  ) {
     if (!snapshot?.sessions) return;
+    if (computerId && (!isPrimary || (this.activeComputerId && computerId !== this.activeComputerId))) {
+      this.applySecondarySnapshot(computerId, snapshot, this.computerStatuses[computerId]?.transport ?? null);
+      return;
+    }
     if (Number.isFinite(Number(sequence))) this.lastSequence = Math.max(this.lastSequence, Number(sequence));
     this.applySnapshot(snapshot);
     this.cached = cached;
@@ -1309,17 +2007,27 @@ export class MobileClient {
     if (!realtime || !this.deviceId || (!this.apiBase && !this.hasRelay) || (!this.token && !this.nativeCredentials)) return false;
     if (!this.realtimeListeners) {
       await realtime.addListener("connectionChanged", this.applyRealtimeState);
-      await realtime.addListener("openSession", ({ sessionId }: { sessionId?: string }) => {
-        if (sessionId) this.requestedSessionId = sessionId;
+      await realtime.addListener("openSession", ({ sessionId, computerId }: { sessionId?: string; computerId?: string }) => {
+        if (sessionId) {
+          this.requestedSessionId = sessionId;
+          this.requestedComputerId = computerId || null;
+        }
       });
-      await realtime.addListener("sessionSnapshot", ({ snapshot, sequence, cached }) => this.applyRealtimeSnapshot(snapshot, sequence, cached));
-      await realtime.addListener("sessionDelta", ({ snapshot, events = [], cached }) => {
+      await realtime.addListener("sessionSnapshot", ({ snapshot, sequence, cached, computerId, isPrimary }) =>
+        this.applyRealtimeSnapshot(snapshot, sequence, cached, computerId, isPrimary !== false));
+      await realtime.addListener("sessionDelta", ({ snapshot, events = [], cached, computerId, isPrimary }) => {
         if (!cached) this.notifyUsageResetEvents(events);
-        for (const event of events || []) this.lastSequence = Math.max(this.lastSequence, Number(event.sequence || 0));
-        this.applyRealtimeSnapshot(snapshot, undefined, cached);
+        if (isPrimary !== false) {
+          for (const event of events || []) this.lastSequence = Math.max(this.lastSequence, Number(event.sequence || 0));
+        }
+        this.applyRealtimeSnapshot(snapshot, undefined, cached, computerId, isPrimary !== false);
       });
-      await realtime.addListener("streamError", ({ code, message, retryable }) => {
+      await realtime.addListener("streamError", ({ code, message, retryable, computerId, isPrimary }) => {
         if (code === "authentication_failed") {
+          if (computerId && isPrimary === false) {
+            void this.handleSecondaryComputerRevoked(computerId, message);
+            return;
+          }
           void this.markCurrentComputerRevoked(message);
           return;
         }
@@ -1560,6 +2268,19 @@ export class MobileClient {
   private notifyUsageResetEvents(events: HubEventEnvelope[]) {
     if (!this.notifications || (nativePlatform() === "android" && this.nativeCredentials && realtimePlugin())) return;
     for (const event of events) {
+      if (event.type === "scheduled_task") {
+        const key = `scheduled:${event.eventId || `${event.taskId || ""}:${event.occurredAt || 0}`}`;
+        if (this.seenUsageResets.has(key)) continue;
+        this.seenUsageResets.add(key);
+        if (this.seenUsageResets.size > 200) this.seenUsageResets.delete(this.seenUsageResets.values().next().value!);
+        const name = event.taskName || this.tr("Automation", "Automação");
+        const title = event.status === "failed"
+          ? this.tr(`Lume · ${name} failed`, `Lume · Falha em ${name}`)
+          : `Lume · ${name}`;
+        const body = event.summary || this.tr("Scheduled automation ran.", "Tarefa agendada executada.");
+        void this.notifyUsageReset({ id: key, title, body, sessionId: event.sessionId }).catch((error) => this.showBanner(error?.message || this.tr("Could not deliver the notification.", "Não foi possível mostrar a notificação."), "error"));
+        continue;
+      }
       const notice = usageResetNotice(event, this.language);
       if (!notice || this.seenUsageResets.has(notice.id)) continue;
       this.seenUsageResets.add(notice.id);
@@ -1568,12 +2289,12 @@ export class MobileClient {
     }
   }
 
-  private async notifyUsageReset(notice: { id: string; title: string; body: string }) {
+  private async notifyUsageReset(notice: { id: string; title: string; body: string; sessionId?: string }) {
     const local = plugin<any>("LocalNotifications");
     if (isNativeShell() && local) {
       let identifier = 17;
       for (const character of `usage-reset-${notice.id}`) identifier = ((identifier * 31) + character.charCodeAt(0)) & 0x7fffffff;
-      await local.schedule({ notifications: [{ id: identifier || 1, title: notice.title, body: notice.body, channelId: "lume-agent-events", smallIcon: "ic_lume_notification" }] });
+      await local.schedule({ notifications: [{ id: identifier || 1, title: notice.title, body: notice.body, channelId: "lume-agent-events", smallIcon: "ic_lume_notification", ...(notice.sessionId ? { extra: { sessionId: notice.sessionId } } : {}) }] });
       return;
     }
     if (!("Notification" in window) || Notification.permission !== "granted") return;
@@ -1626,7 +2347,11 @@ export class MobileClient {
   private async syncMonitoring() {
     const realtime = realtimePlugin();
     if (nativePlatform() !== "android" || !realtime?.setMonitoringPreferences) return undefined;
-    const status = await realtime.setMonitoringPreferences({ notificationsEnabled: this.notifications, backgroundEnabled: this.background });
+    const status = await realtime.setMonitoringPreferences({
+      notificationsEnabled: this.notifications,
+      backgroundEnabled: this.background,
+      biometricEnabled: this.biometric,
+    });
     return this.applyMonitoringStatus(status);
   }
 
@@ -1712,6 +2437,7 @@ export class MobileClient {
       if (confirm(this.tr("Turn off device verification for remote actions?", "Desligar a verificação do aparelho para ações remotas?"))) {
         write(keys.biometric, null);
         this.biometric = false;
+        void this.syncMonitoring().catch(() => undefined);
       }
       return;
     }
@@ -1733,6 +2459,7 @@ export class MobileClient {
       })) as PublicKeyCredential;
       write(keys.biometric, encodeBytes(credential.rawId));
       this.biometric = true;
+      void this.syncMonitoring().catch(() => undefined);
       this.showBanner(this.tr("Device verification enabled for remote actions.", "Verificação do aparelho ativada para ações remotas."), "success");
     } catch (error) {
       this.showBanner((error as Error).name === "NotAllowedError"
@@ -1926,7 +2653,10 @@ export class MobileClient {
     if (!realtime?.consumePendingSession) return;
     try {
       const result = await realtime.consumePendingSession();
-      if (result?.sessionId) this.requestedSessionId = result.sessionId;
+      if (result?.sessionId) {
+        this.requestedSessionId = result.sessionId;
+        this.requestedComputerId = result.computerId || null;
+      }
     } catch { /* ignore */ }
   }
 
@@ -1963,7 +2693,15 @@ export class MobileClient {
   // ---------------------------------------------------------------- session actions
 
   canPrompt(session: HubSession) {
-    return this.scopes.includes("prompt") && (session.capabilities?.canPrompt || session.capabilities?.canTakeControl);
+    return this.scopesForSession(session).includes("prompt") && (session.capabilities?.canPrompt || session.capabilities?.canTakeControl);
+  }
+
+  canApprove(session: HubSession) {
+    return this.scopesForSession(session).includes("approve") && Boolean(session.capabilities?.canApprove);
+  }
+
+  canTerminate(session: HubSession) {
+    return this.scopesForSession(session).includes("terminate") && Boolean(session.capabilities?.canInterrupt || session.capabilities?.canTerminate);
   }
 
   /** Sends the composer's prompt; a session open in someone else's terminal asks to take it over first. */
@@ -1972,7 +2710,7 @@ export class MobileClient {
     takeoverConfirmed = false,
     options: { promptOverride?: string; clearDraft?: boolean } = {},
   ): Promise<"sent" | "takeover" | "skipped"> {
-    const canTakeControl = this.scopes.includes("prompt") && Boolean(session.capabilities?.canTakeControl);
+    const canTakeControl = this.scopesForSession(session).includes("prompt") && Boolean(session.capabilities?.canTakeControl);
     const steers = session.capabilities?.promptDeliveries?.includes("steer");
     if (session.status === "running" && !steers && !canTakeControl) return "skipped";
     const prompt = (options.promptOverride ?? this.drafts[session.id] ?? "").trim();
@@ -1981,11 +2719,15 @@ export class MobileClient {
     if (canTakeControl && !takeoverConfirmed) return "takeover";
     if (!(await this.verify())) return "skipped";
     const delivery = session.status === "running" ? this.deliveries[session.id] || "queue" : "new_turn";
+    const target = this.resolveSessionTarget(session);
     this.sending = { ...this.sending, [session.id]: true };
     try {
-      await this.command(canTakeControl
-        ? { type: "take_control_session", sessionId: session.id, prompt, attachments }
-        : { type: "submit_prompt", sessionId: session.id, prompt, attachments, delivery });
+      await this.command(
+        canTakeControl
+          ? { type: "take_control_session", sessionId: target.rawSessionId, prompt, attachments }
+          : { type: "submit_prompt", sessionId: target.rawSessionId, prompt, attachments, delivery },
+        { computerId: target.computerId },
+      );
       if (options.clearDraft !== false) {
         this.drafts = { ...this.drafts, [session.id]: "" };
         this.attachments = { ...this.attachments, [session.id]: [] };
@@ -2002,8 +2744,12 @@ export class MobileClient {
 
   async resolvePermission(session: HubSession, action: string) {
     if (!session.pendingPermission || !(await this.verify())) return;
+    const target = this.resolveSessionTarget(session);
     try {
-      await this.command({ type: "resolve_permission", sessionId: session.id, permissionId: session.pendingPermission.id, action: action as never });
+      await this.command(
+        { type: "resolve_permission", sessionId: target.rawSessionId, permissionId: session.pendingPermission.id, action: action as never },
+        { computerId: target.computerId },
+      );
     } catch (error) {
       this.showBanner((error as Error).message, "error");
     }
@@ -2011,8 +2757,12 @@ export class MobileClient {
 
   async answerQuestion(session: HubSession, answers: Array<{ questionId: string; answers: string[] }>) {
     if (!session.pendingQuestion || !(await this.verify())) return false;
+    const target = this.resolveSessionTarget(session);
     try {
-      await this.command({ type: "resolve_question", sessionId: session.id, questionId: session.pendingQuestion.id, answers });
+      await this.command(
+        { type: "resolve_question", sessionId: target.rawSessionId, questionId: session.pendingQuestion.id, answers },
+        { computerId: target.computerId },
+      );
       return true;
     } catch (error) {
       this.showBanner((error as Error).message, "error");
@@ -2021,15 +2771,16 @@ export class MobileClient {
   }
 
   async stop(session: HubSession) {
-    const interrupt = this.scopes.includes("terminate") && session.capabilities?.canInterrupt;
+    const interrupt = this.scopesForSession(session).includes("terminate") && session.capabilities?.canInterrupt;
     if (!interrupt && !confirm(this.tr("Stop this agent and its commands?", "Parar este agente e os comandos dele?"))) return;
     if (!(await this.verify())) return;
+    const target = this.resolveSessionTarget(session);
     try {
       if (interrupt) {
-        await this.command({ type: "interrupt_prompt", sessionId: session.id });
+        await this.command({ type: "interrupt_prompt", sessionId: target.rawSessionId }, { computerId: target.computerId });
         this.showBanner(this.tr("Prompt interrupted.", "Prompt interrompido."), "success");
       } else {
-        await this.command({ type: "terminate_session", sessionId: session.id });
+        await this.command({ type: "terminate_session", sessionId: target.rawSessionId }, { computerId: target.computerId });
         this.showBanner(this.tr("Agent stopped.", "Agente parado."), "success");
       }
     } catch (error) {
@@ -2038,7 +2789,11 @@ export class MobileClient {
   }
 
   private async responseFile(sessionId: string, attachmentId: string) {
-    const response = await this.command({ type: "download_response_file", sessionId, attachmentId }, { refresh: false });
+    const target = this.resolveSessionTarget(sessionId);
+    const response = await this.command(
+      { type: "download_response_file", sessionId: target.rawSessionId, attachmentId },
+      { refresh: false, computerId: target.computerId },
+    );
     const data = response.data as { dataBase64?: string; mimeType?: string; name?: string } | undefined;
     if (!data?.dataBase64) throw new Error(this.tr("The response file is unavailable", "O arquivo da resposta não está disponível"));
     return data as { dataBase64: string; mimeType?: string; name?: string };
@@ -2083,9 +2838,15 @@ export class MobileClient {
   /** Codex reports its limits only when asked; the chat asks at most once a minute. */
   async refreshRateLimits(session: HubSession) {
     if (session.agent !== "codex") return;
-    if (Date.now() - (this.rateLimitRefreshes.get(session.agent) || 0) < 60_000) return;
-    this.rateLimitRefreshes.set(session.agent, Date.now());
-    try { await this.command({ type: "refresh_rate_limits", agent: session.agent }); } catch { this.rateLimitRefreshes.delete(session.agent); }
+    const target = this.resolveSessionTarget(session);
+    const cacheKey = `${target.computerId}:${session.agent}`;
+    if (Date.now() - (this.rateLimitRefreshes.get(cacheKey) || 0) < 60_000) return;
+    this.rateLimitRefreshes.set(cacheKey, Date.now());
+    try {
+      await this.command({ type: "refresh_rate_limits", agent: session.agent }, { computerId: target.computerId });
+    } catch {
+      this.rateLimitRefreshes.delete(cacheKey);
+    }
   }
 
   /** The board's requests, sent through the gateway: the same board as the Workspace runs on the phone. */
@@ -2131,7 +2892,8 @@ export class MobileClient {
   slashCommands(sessionId: string): Promise<AgentSlashCommand[]> {
     let request = this.slashRequests.get(sessionId);
     if (!request) {
-      request = this.command({ type: "list_slash_commands", sessionId }, { refresh: false })
+      const target = this.resolveSessionTarget(sessionId);
+      request = this.command({ type: "list_slash_commands", sessionId: target.rawSessionId }, { refresh: false, computerId: target.computerId })
         .then((response) => (response.data as AgentSlashCommand[]) ?? [])
         .catch((error) => { this.slashRequests.delete(sessionId); throw error; });
       this.slashRequests.set(sessionId, request);
@@ -2140,21 +2902,24 @@ export class MobileClient {
   }
 
   async searchPaths(sessionId: string, query: string): Promise<PathMention[]> {
-    const response = await this.command({ type: "search_paths", sessionId, query }, { refresh: false });
+    const target = this.resolveSessionTarget(sessionId);
+    const response = await this.command({ type: "search_paths", sessionId: target.rawSessionId, query }, { refresh: false, computerId: target.computerId });
     return (response.data as PathMention[]) ?? [];
   }
 
   async modelSettings(sessionId: string): Promise<CodexThreadModelSettings | null> {
+    const target = this.resolveSessionTarget(sessionId);
     try {
-      return (await this.command({ type: "get_model_settings", sessionId }, { refresh: false })).data as CodexThreadModelSettings;
+      return (await this.command({ type: "get_model_settings", sessionId: target.rawSessionId }, { refresh: false, computerId: target.computerId })).data as CodexThreadModelSettings;
     } catch {
       return null;
     }
   }
 
   async setModelSettings(sessionId: string, model: string, effort: string): Promise<CodexThreadModelSettings | null> {
+    const target = this.resolveSessionTarget(sessionId);
     try {
-      return (await this.command({ type: "set_model_settings", sessionId, model, effort }, { refresh: false })).data as CodexThreadModelSettings;
+      return (await this.command({ type: "set_model_settings", sessionId: target.rawSessionId, model, effort }, { refresh: false, computerId: target.computerId })).data as CodexThreadModelSettings;
     } catch (error) {
       this.showBanner((error as Error).message, "error");
       return null;
@@ -2162,7 +2927,8 @@ export class MobileClient {
   }
 
   async subagentTimeline(sessionId: string, activityId: string) {
-    return ((await this.command({ type: "get_subagent_timeline", sessionId, activityId }, { refresh: false })).data ?? []) as import("$lib/domain").SessionActivity[];
+    const target = this.resolveSessionTarget(sessionId);
+    return ((await this.command({ type: "get_subagent_timeline", sessionId: target.rawSessionId, activityId }, { refresh: false, computerId: target.computerId })).data ?? []) as import("$lib/domain").SessionActivity[];
   }
 
   async saveWorkflowGroup(group: WorkflowGroupDefinition) {
@@ -2180,8 +2946,9 @@ export class MobileClient {
 
   async compactSession(session: HubSession): Promise<boolean> {
     if (!(await this.verify())) return false;
+    const target = this.resolveSessionTarget(session);
     try {
-      await this.command({ type: "compact_session", sessionId: session.id });
+      await this.command({ type: "compact_session", sessionId: target.rawSessionId }, { computerId: target.computerId });
       this.showBanner(this.tr("Context compaction started.", "Compactação de contexto iniciada."), "success");
       return true;
     } catch (error) {
@@ -2191,45 +2958,52 @@ export class MobileClient {
   }
 
   async listMcpServers(sessionId: string, probe = false): Promise<McpServer[]> {
-    const response = await this.command({ type: "list_mcp_servers", sessionId, probe }, { refresh: false });
+    const target = this.resolveSessionTarget(sessionId);
+    const response = await this.command({ type: "list_mcp_servers", sessionId: target.rawSessionId, probe }, { refresh: false, computerId: target.computerId });
     return (response.data as McpServer[]) ?? [];
   }
 
   async startMcpLogin(sessionId: string, serverName: string): Promise<{ loginId: string }> {
     if (!(await this.verify())) throw new Error(this.tr("Device verification was not completed.", "A verificação do aparelho não foi concluída."));
-    const response = await this.command({ type: "start_mcp_login", sessionId, serverName }, { refresh: false });
+    const target = this.resolveSessionTarget(sessionId);
+    const response = await this.command({ type: "start_mcp_login", sessionId: target.rawSessionId, serverName }, { refresh: false, computerId: target.computerId });
     return (response.data as { loginId: string }) ?? { loginId: "" };
   }
 
-  async cancelMcpLogin(loginId: string): Promise<boolean> {
-    const response = await this.command({ type: "cancel_mcp_login", loginId }, { refresh: false });
+  async cancelMcpLogin(loginId: string, sessionId?: string): Promise<boolean> {
+    const target = sessionId ? this.resolveSessionTarget(sessionId) : null;
+    const response = await this.command({ type: "cancel_mcp_login", loginId }, { refresh: false, computerId: target?.computerId ?? null });
     return Boolean((response.data as { cancelled?: boolean } | undefined)?.cancelled);
   }
 
   async logoutMcpServer(sessionId: string, serverName: string): Promise<McpActionResult> {
     if (!(await this.verify())) return { ok: false, message: this.tr("Verification cancelled.", "Verificação cancelada.") };
-    const response = await this.command({ type: "logout_mcp_server", sessionId, serverName }, { refresh: false });
+    const target = this.resolveSessionTarget(sessionId);
+    const response = await this.command({ type: "logout_mcp_server", sessionId: target.rawSessionId, serverName }, { refresh: false, computerId: target.computerId });
     return (response.data as McpActionResult) ?? { ok: true, message: "" };
   }
 
   async toggleMcpServer(sessionId: string, serverName: string, enabled: boolean): Promise<McpActionResult> {
     if (!(await this.verify())) return { ok: false, message: this.tr("Verification cancelled.", "Verificação cancelada.") };
-    const response = await this.command({ type: "toggle_mcp_server", sessionId, serverName, enabled }, { refresh: false });
+    const target = this.resolveSessionTarget(sessionId);
+    const response = await this.command({ type: "toggle_mcp_server", sessionId: target.rawSessionId, serverName, enabled }, { refresh: false, computerId: target.computerId });
     return (response.data as McpActionResult) ?? { ok: true, message: "" };
   }
 
   async removeMcpServer(sessionId: string, serverName: string, scope?: string): Promise<McpActionResult> {
     if (!(await this.verify())) return { ok: false, message: this.tr("Verification cancelled.", "Verificação cancelada.") };
-    const response = await this.command({ type: "remove_mcp_server", sessionId, serverName, scope: scope ?? null }, { refresh: false });
+    const target = this.resolveSessionTarget(sessionId);
+    const response = await this.command({ type: "remove_mcp_server", sessionId: target.rawSessionId, serverName, scope: scope ?? null }, { refresh: false, computerId: target.computerId });
     return (response.data as McpActionResult) ?? { ok: true, message: "" };
   }
 
   async addMcpServer(sessionId: string, request: Omit<McpAddRequest, "agent" | "cwd">): Promise<McpActionResult> {
     if (!(await this.verify())) return { ok: false, message: this.tr("Verification cancelled.", "Verificação cancelada.") };
+    const target = this.resolveSessionTarget(sessionId);
     const response = await this.command(
       {
         type: "add_mcp_server",
-        sessionId,
+        sessionId: target.rawSessionId,
         name: request.name,
         transport: request.transport,
         url: request.url ?? null,
@@ -2239,7 +3013,7 @@ export class MobileClient {
         headers: request.headers ?? [],
         env: request.env ?? [],
       },
-      { refresh: false },
+      { refresh: false, computerId: target.computerId },
     );
     return (response.data as McpActionResult) ?? { ok: true, message: "" };
   }
@@ -2249,9 +3023,14 @@ export class MobileClient {
     mentions: Array<{ sessionId: string; mode: ChatMentionMode }>,
     budget: number,
   ): Promise<PreparedChatMentions> {
+    const sourceTarget = this.resolveSessionTarget(sourceSessionId);
+    const normalizedMentions = mentions.map((mention) => ({
+      sessionId: this.resolveSessionTarget(mention.sessionId).rawSessionId,
+      mode: mention.mode,
+    }));
     const response = await this.command(
-      { type: "prepare_chat_mentions", sourceSessionId, mentions, budget },
-      { refresh: false },
+      { type: "prepare_chat_mentions", sourceSessionId: sourceTarget.rawSessionId, mentions: normalizedMentions, budget },
+      { refresh: false, computerId: sourceTarget.computerId },
     );
     return (response.data as PreparedChatMentions) ?? { transport: "", delegatableCount: 0, redactions: 0, skipped: 0 };
   }
@@ -2263,20 +3042,24 @@ export class MobileClient {
     includeContext = true,
   ): Promise<unknown> {
     if (!(await this.verify())) throw new Error(this.tr("Device verification was not completed.", "A verificação do aparelho não foi concluída."));
+    const sourceTarget = this.resolveSessionTarget(sourceSessionId);
+    const destTarget = this.resolveSessionTarget(targetSessionId);
     const response = await this.command(
-      { type: "send_chat_handoff", sourceSessionId, targetSessionId, instruction, includeContext },
-      { refresh: true },
+      { type: "send_chat_handoff", sourceSessionId: sourceTarget.rawSessionId, targetSessionId: destTarget.rawSessionId, instruction, includeContext },
+      { refresh: true, computerId: sourceTarget.computerId },
     );
     return response.data;
   }
 
   async listNotes(sessionId: string, query: string): Promise<SessionNote[]> {
-    const response = await this.command({ type: "list_notes", sessionId, query }, { refresh: false });
+    const target = this.resolveSessionTarget(sessionId);
+    const response = await this.command({ type: "list_notes", sessionId: target.rawSessionId, query }, { refresh: false, computerId: target.computerId });
     return (response.data as SessionNote[]) ?? [];
   }
 
-  async prepareAttachedNotes(noteIds: string[], budget: number): Promise<{ transport: string; redactions: number; skipped: number }> {
-    const response = await this.command({ type: "prepare_attached_notes", noteIds, budget }, { refresh: false });
+  async prepareAttachedNotes(noteIds: string[], budget: number, sessionId?: string): Promise<{ transport: string; redactions: number; skipped: number }> {
+    const target = sessionId ? this.resolveSessionTarget(sessionId) : null;
+    const response = await this.command({ type: "prepare_attached_notes", noteIds, budget }, { refresh: false, computerId: target?.computerId ?? null });
     return (response.data as { transport: string; redactions: number; skipped: number }) ?? { transport: "", redactions: 0, skipped: 0 };
   }
 }

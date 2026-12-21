@@ -140,7 +140,7 @@
     const loginId = activeLogins[server.name];
     if (!loginId) return;
     try {
-      await client.cancelMcpLogin(loginId);
+      await client.cancelMcpLogin(loginId, session.id);
     } finally {
       const next = { ...activeLogins };
       delete next[server.name];

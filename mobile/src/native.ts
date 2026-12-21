@@ -2,10 +2,22 @@
 
 type Listener = { remove: () => Promise<void> };
 
+export type NativeComputerStatus = {
+  id: string;
+  status?: "connected" | "connecting" | "authenticating" | "reconnecting" | "disconnected" | string;
+  transport?: "lan" | "relay" | string;
+  reconnectAttempt?: number;
+};
+
 export type RealtimeState = {
-  status?: "connected" | "reconnecting" | "disconnected" | string;
+  computerId?: string | null;
+  isPrimary?: boolean;
+  status?: "connected" | "connecting" | "authenticating" | "reconnecting" | "disconnected" | string;
   transport?: "lan" | "relay" | string;
   credentialsStored?: boolean;
+  activeId?: string | null;
+  monitoredIds?: string[];
+  computers?: NativeComputerStatus[];
 };
 export type MonitoringStatus = { notificationsEnabled?: boolean; backgroundEnabled?: boolean };
 
@@ -27,6 +39,7 @@ export interface LumeNativePlugin {
     paired: boolean;
     autoConnect?: boolean;
     hasSaved?: boolean;
+    monitoredIds?: string[];
     id?: string;
     desktopName?: string | null;
     deviceName?: string | null;
@@ -39,6 +52,7 @@ export interface LumeNativePlugin {
   listSavedConnections?(): Promise<{
     activeId?: string | null;
     autoConnect?: boolean;
+    monitoredIds?: string[];
     connections: NativeSavedConnection[];
   }>;
   connect(options?: {
@@ -53,6 +67,8 @@ export interface LumeNativePlugin {
     relaySeed?: string | null;
   }): Promise<RealtimeState>;
   connectSaved?(options: { id: string }): Promise<RealtimeState>;
+  setMonitoredConnections?(options: { ids: string[]; activeId?: string | null }): Promise<RealtimeState>;
+  setComputerMonitored?(options: { id: string; enabled: boolean }): Promise<RealtimeState>;
   renameSavedConnection?(options: { id: string; name: string }): Promise<{ updated: boolean }>;
   removeSavedConnection?(options: { id: string }): Promise<{ removed: boolean }>;
   updateConnectionMetadata?(options: {
@@ -63,12 +79,12 @@ export interface LumeNativePlugin {
   }): Promise<{ updated: boolean }>;
   setAutoConnect?(options: { enabled: boolean }): Promise<{ autoConnect: boolean }>;
   disconnect?(): Promise<RealtimeState>;
-  request(options: { method: string; path: string; body: unknown }): Promise<any>;
-  sendCommand(options: { command: unknown }): Promise<any>;
+  request(options: { method: string; path: string; body: unknown; computerId?: string | null }): Promise<any>;
+  sendCommand(options: { command: unknown; computerId?: string | null }): Promise<any>;
   clearCredentials(): Promise<void>;
   getStatus(): Promise<MonitoringStatus>;
-  setMonitoringPreferences?(options: { notificationsEnabled: boolean; backgroundEnabled: boolean }): Promise<MonitoringStatus>;
-  consumePendingSession?(): Promise<{ sessionId?: string | null }>;
+  setMonitoringPreferences?(options: { notificationsEnabled: boolean; backgroundEnabled: boolean; biometricEnabled?: boolean }): Promise<MonitoringStatus>;
+  consumePendingSession?(): Promise<{ sessionId?: string | null; computerId?: string | null }>;
   addListener(event: string, callback: (payload: any) => void): Promise<Listener>;
 }
 

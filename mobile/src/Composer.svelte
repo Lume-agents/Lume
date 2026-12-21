@@ -101,8 +101,10 @@
   const triggers = $derived(client.desktopComposerTriggers);
   const compaction = $derived(normalizeContextCompaction(client.desktopContextCompaction));
 
+  const sessionScopes = $derived(client.scopesForSession(session));
+  const sessionComputerId = $derived((session as { computerId?: string }).computerId ?? null);
   const canPrompt = $derived(Boolean(client.canPrompt(session)));
-  const canTakeControl = $derived(client.scopes.includes("prompt") && Boolean(session.capabilities?.canTakeControl));
+  const canTakeControl = $derived(sessionScopes.includes("prompt") && Boolean(session.capabilities?.canTakeControl));
   const canAttach = $derived(canPrompt && Boolean(session.capabilities?.canAttachImages));
   const deliveries = $derived(session.capabilities?.promptDeliveries ?? []);
   const running = $derived(session.status === "running");
@@ -127,7 +129,7 @@
     session.controlOrigin === "lume"
     && !compactStarting
     && !hasQueuedPrompts
-    && client.scopes.includes("prompt")
+    && sessionScopes.includes("prompt")
     && (session.agent === "omp"
       ? session.status === "completed" && session.capabilities?.canPrompt
       : session.agent === "claude_code" || antigravityCompacts || (session.agent === "codex" && session.source !== "web" && !session.remote))
@@ -162,7 +164,7 @@
 
   const knownInlineChats = $derived<Omit<InlineChatChip, "id">[]>(
     client.orderedSessions
-      .filter((candidate) => candidate.id !== id)
+      .filter((candidate) => candidate.id !== id && (!sessionComputerId || candidate.computerId === sessionComputerId))
       .map((candidate) => {
         const name = sessionName(candidate);
         return {
@@ -179,7 +181,7 @@
 
   const availableCommands = $derived.by(() => {
     const list = [...commands];
-    if (running && client.scopes.includes("terminate") && session.capabilities?.canInterrupt) {
+    if (running && sessionScopes.includes("terminate") && session.capabilities?.canInterrupt) {
       list.push({
         name: "lume-interrupt",
         description: client.tr("Interrupt the current prompt", "Interromper o prompt atual"),
@@ -199,7 +201,7 @@
     if (!activeMention || activeMention.kind !== "chat" || activeNoteQuery !== null) return [];
     const needle = activeMention.query.trim().toLowerCase();
     return client.orderedSessions
-      .filter((candidate) => candidate.id !== id)
+      .filter((candidate) => candidate.id !== id && (!sessionComputerId || candidate.computerId === sessionComputerId))
       .map((candidate) => {
         const name = sessionName(candidate);
         const handle = chatMentionHandle(name);
@@ -707,7 +709,7 @@
       try {
         if (notesSnapshot.length) {
           const budget = Math.max(512, 16 * 1024 - new TextEncoder().encode(transported).length - 64);
-          const preparedNotes = await client.prepareAttachedNotes(notesSnapshot.map((item) => item.id), budget);
+          const preparedNotes = await client.prepareAttachedNotes(notesSnapshot.map((item) => item.id), budget, id);
           transported += preparedNotes.transport;
         }
         if (activeMentions.length) {
@@ -747,7 +749,7 @@
     <section class="permission risk-{permission.risk}" transition:slide={{ duration: 180, easing: cubicOut }}>
       <header><LumeIcon name="warning" size={15} /><strong>{displayText(client.language, permission.summary)}</strong></header>
       {#if permission.resource}<code>{permission.resource}</code>{/if}
-      {#if client.scopes.includes("approve") && session.capabilities?.canApprove}
+      {#if client.canApprove(session)}
         <div class="actions">
           {#each session.permissionProfile?.availableActions ?? ["allow_once", "deny"] as action (action)}
             <button class:allow={action === "allow_once"} class:deny={action === "deny"} type="button" disabled={Boolean(deciding)} onclick={() => void decide(action)}>
@@ -1060,7 +1062,7 @@
       </button>
     </form>
   {:else if !permission && !question}
-    <p class="unavailable">{client.scopes.includes("prompt")
+    <p class="unavailable">{sessionScopes.includes("prompt")
       ? client.tr("This session cannot receive messages from the phone.", "Esta sessão não recebe mensagens pelo celular.")
       : client.tr("Prompts are off for this phone. Turn them on in Lume on your computer.", "Os prompts estão desligados para este celular. Ative no Lume do computador.")}</p>
   {/if}

@@ -170,6 +170,40 @@
           <small class="hint">{client.tr("Change these in Lume on your computer, under Mobile access.", "Mude isso no Lume do computador, em Acesso pelo celular.")}</small>
         </div>
       {/if}
+      {#if client.savedComputers.length > 1}
+        <div class="block multi-pc-block">
+          <span class="label">{client.tr("Simultaneous monitoring", "Monitoramento simultâneo")}</span>
+          <small class="hint">{client.tr("Keep 2 or more saved computers live in the same list and notification.", "Acompanhe 2 ou mais PCs salvos juntos na mesma lista e notificação.")}</small>
+          <div class="multi-pc-list">
+            {#each client.savedComputers.filter((item) => !item.revoked) as computer (computer.id)}
+              {@const monitored = client.isComputerMonitored(computer.id)}
+              {@const runtime = client.computerStates.find((item) => item.id === computer.id)}
+              <button
+                class="multi-pc-item"
+                class:on={monitored}
+                type="button"
+                onclick={() => void client.toggleMonitoredComputer(computer.id)}
+              >
+                <span class="multi-pc-copy">
+                  <span class="multi-pc-head">
+                    <i class="pc-dot {runtime?.status ?? 'idle'}" aria-hidden="true"></i>
+                    <strong>{computer.name}</strong>
+                  </span>
+                  <small>{monitored ? (runtime?.label ?? client.tr("Connecting…", "Conectando…")) : client.tr("Not monitored", "Não monitorado")}</small>
+                </span>
+                <i class:on={monitored} class="switch"></i>
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+      <button class="row" type="button" onclick={() => void client.startPairingAnotherComputer()}>
+        <span>
+          <strong>{client.tr("Pair another computer", "Parear outro computador")}</strong>
+          <small>{client.tr("Add a new PC without disconnecting your saved computers", "Adicionar outro PC sem perder os computadores salvos")}</small>
+        </span>
+        <LumeIcon name="plus" size={16} />
+      </button>
       <button class="row" type="button" onclick={() => void client.switchComputer()}>
         <span>
           <strong>{client.tr("Switch computer", "Trocar computador")}</strong>
@@ -253,4 +287,16 @@
   .rename-inline { width: 100%; display: flex; align-items: center; gap: 7px; }
   .rename-inline input { min-width: 0; flex: 1; height: 36px; padding: 0 10px; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-strong); background: var(--workspace-bg); font-size: 14px; outline: 0; }
   .rename-inline input:focus { border-color: color-mix(in srgb, var(--workspace-accent) 65%, var(--workspace-line)); }
+  .multi-pc-block { gap: 8px; }
+  .multi-pc-list { display: grid; gap: 7px; margin-top: 2px; }
+  .multi-pc-item { width: 100%; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border: 1px solid var(--workspace-line); border-radius: 13px; background: var(--workspace-bg); text-align: left; }
+  .multi-pc-item.on { border-color: color-mix(in srgb, var(--workspace-accent) 44%, var(--workspace-line)); }
+  .multi-pc-copy { min-width: 0; display: grid; gap: 2px; }
+  .multi-pc-head { display: flex; align-items: center; gap: 6px; }
+  .multi-pc-head strong { color: var(--workspace-strong); font-size: 14px; font-weight: 680; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .multi-pc-copy small { color: var(--workspace-muted); font-size: 12px; }
+  .pc-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--workspace-faint); }
+  .pc-dot.online { background: #4fb37f; box-shadow: 0 0 0 2px rgba(79, 179, 127, .2); }
+  .pc-dot.connecting { background: #6ea6d6; }
+  .pc-dot.offline { background: #d28a4b; }
 </style>

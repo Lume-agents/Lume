@@ -2939,6 +2939,7 @@ pub fn execute_hub_command(
                 "uiFont": preferences.ui_font,
                 "codeFont": preferences.code_font,
                 "darkMode": preferences.dark_mode,
+                "mascot": preferences.mascot,
             }))
         }),
         protocol::HubCommand::GetDesktopComposerSettings {} => state.preferences().map(|preferences| {
@@ -3298,6 +3299,7 @@ mod tests {
                 activity: None,
                 activities: Vec::new(),
                 wait_for_decision: false,
+                parent_native_session_id: None,
             })
             .expect("managed session");
         let mut session = state.sessions().expect("sessions").remove(0);
@@ -3355,6 +3357,7 @@ mod tests {
                 activity: None,
                 activities: Vec::new(),
                 wait_for_decision: false,
+                parent_native_session_id: None,
             })
             .expect("observed session");
 
@@ -3499,6 +3502,7 @@ mod tests {
                 activity: None,
                 activities: Vec::new(),
                 wait_for_decision: false,
+                parent_native_session_id: None,
             })
             .expect("sessão externa");
         let session = state.sessions().expect("sessões").remove(0);
@@ -3564,6 +3568,7 @@ mod tests {
                 }),
                 activities: Vec::new(),
                 wait_for_decision: false,
+                parent_native_session_id: None,
             })
             .expect("resposta");
         let session = state.sessions().expect("sessões").remove(0);
@@ -3723,6 +3728,7 @@ mod tests {
                 activity: None,
                 activities: Vec::new(),
                 wait_for_decision: false,
+                parent_native_session_id: None,
             }
         };
 
@@ -3876,6 +3882,7 @@ mod tests {
                 activity: None,
                 activities: Vec::new(),
                 wait_for_decision: false,
+                parent_native_session_id: None,
             })
             .expect("sessão");
 

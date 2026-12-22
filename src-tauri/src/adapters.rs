@@ -286,12 +286,12 @@ fn map_event_with_context(
         provider,
         lume_env("LUME_ANTIGRAVITY_STREAM").as_deref(),
     );
-    let (process_id, source, headless_resume, nested_in_agent) =
+    let (process_id, source, headless_resume, nested_in_agent, parent_native_session_id) =
         if matches!(&agent, AgentKind::Antigravity | AgentKind::Gemini) {
-            (None, SessionSource::Cli, false, false)
+            (None, SessionSource::Cli, false, false, None)
         } else if provider == "codex" && codex_context.is_some() {
             let (pid, source) = codex_context?;
-            (pid, source, false, false)
+            (pid, source, false, false, None)
         } else {
             agent_process_context(provider, string(raw, "session_id").as_deref())
         };
@@ -477,6 +477,7 @@ fn map_event_with_context(
         activity,
         activities,
         wait_for_decision: direct_response,
+        parent_native_session_id,
     })
 }
 
@@ -2356,16 +2357,17 @@ fn status_label(hook: &str, event: &HookEventKind) -> Option<&'static str> {
     }
 }
 
-fn agent_process_context(
-    provider: &str,
-    session_id: Option<&str>,
-) -> (Option<u32>, SessionSource, bool, bool) {
+/// The process of the conversation, where it runs, whether it is a headless resume, whether another agent
+/// started it, and that agent's conversation when it can be told (a test an agent ran from its shell).
+type AgentProcessContext = (Option<u32>, SessionSource, bool, bool, Option<String>);
+
+fn agent_process_context(provider: &str, session_id: Option<&str>) -> AgentProcessContext {
     if provider == "codex" {
         let (pid, source) = crate::codex_identity_probe::hook_process_context();
-        return (pid, source, false, false);
+        return (pid, source, false, false, None);
     }
     let Some(current_pid) = get_current_pid().ok() else {
-        return (None, SessionSource::Cli, false, false);
+        return (None, SessionSource::Cli, false, false, None);
     };
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -2382,7 +2384,7 @@ fn agent_process_context(
         .process(current_pid)
         .and_then(|process| process.parent())
     else {
-        return (None, SessionSource::Cli, false, false);
+        return (None, SessionSource::Cli, false, false, None);
     };
     let mut chain: Vec<(u32, String, Vec<String>)> = Vec::new();
     let mut source = SessionSource::Cli;
@@ -2436,7 +2438,50 @@ fn agent_process_context(
         .ok()
         .and_then(|path| path.file_stem().map(|stem| stem.to_string_lossy().to_lowercase()));
     let nested = picked.is_some_and(|pid| nested_in_another_agent(provider, &chain, pid, lume_name.as_deref()));
-    (picked, source, headless_resume, nested)
+    let parent = picked
+        .and_then(|pid| parent_agent_pid(provider, &chain, pid, lume_name.as_deref()))
+        .and_then(|parent| {
+            crate::integrations::claude_registered_session(parent)
+                .or_else(|| conversation_in_arguments(&chain, parent))
+        })
+        .filter(|parent| Some(parent.as_str()) != session_id);
+    (picked, source, headless_resume, nested, parent)
+}
+
+/// The agent whose shell started this one: the nearest agent process above it, short of Lume.
+fn parent_agent_pid(
+    provider: &str,
+    chain: &[(u32, String, Vec<String>)],
+    picked: u32,
+    lume_name: Option<&str>,
+) -> Option<u32> {
+    let index = chain.iter().position(|(pid, _, _)| *pid == picked)?;
+    for (pid, name, arguments) in &chain[index + 1..] {
+        let stem = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let stem = stem.strip_suffix(".exe").unwrap_or(stem);
+        if lume_name.is_some_and(|lume| stem == lume) {
+            return None;
+        }
+        if crate::discovery::is_claude_daemon_arguments(arguments) {
+            return None;
+        }
+        if hook_parent_is_user_agent(provider, name, arguments)
+            || crate::discovery::detect_agent_arguments(name, arguments).is_some()
+        {
+            return Some(*pid);
+        }
+    }
+    None
+}
+
+/// The conversation an agent process was started on, from its `--resume` or `--session-id`.
+fn conversation_in_arguments(chain: &[(u32, String, Vec<String>)], pid: u32) -> Option<String> {
+    let (_, _, arguments) = chain.iter().find(|(candidate, _, _)| *candidate == pid)?;
+    arguments
+        .windows(2)
+        .find(|pair| matches!(pair[0].as_str(), "--resume" | "--session-id" | "-r"))
+        .map(|pair| pair[1].clone())
+        .filter(|id| !id.starts_with('-') && !id.trim().is_empty())
 }
 
 /// Whether another agent process sits between the conversation's process and Lume (or the top of the tree): the
@@ -2527,7 +2572,7 @@ fn hook_parent_is_user_agent(provider: &str, name: &str, arguments: &[String]) -
 
 #[cfg(test)]
 mod process_context_tests {
-    use super::{hook_parent_is_user_agent, nested_in_another_agent, pick_agent_pid};
+    use super::{conversation_in_arguments, hook_parent_is_user_agent, nested_in_another_agent, parent_agent_pid, pick_agent_pid};
 
     // `argv` as the OS gives it. Claude retitles its daemon processes, so their
     // `argv[0]` is one string such as "claude bg-pty-host".
@@ -2573,6 +2618,30 @@ mod process_context_tests {
             ancestor(3_329_380, "claude", &["claude"]),
             ancestor(3_329_132, "bash", &["bash"]),
         ]
+    }
+
+    #[test]
+    fn the_agent_whose_shell_started_another_is_its_parent() {
+        let chain = vec![
+            ancestor(30, "claude", &["claude", "--print", "--effort", "max"]),
+            ancestor(29, "bash", &["bash", "-c", "claude --print"]),
+            ancestor(28, "claude", &["/home/me/.local/bin/claude", "--print", "--resume", "3a799a1f-f622", "--input-format", "stream-json"]),
+            ancestor(27, "lume", &["lume"]),
+        ];
+        assert_eq!(parent_agent_pid("claude", &chain, 30, Some("lume")), Some(28));
+        assert_eq!(conversation_in_arguments(&chain, 28).as_deref(), Some("3a799a1f-f622"));
+        // Lume's own chat has no agent above it, and neither does a CLI opened in a terminal.
+        assert_eq!(parent_agent_pid("claude", &chain, 28, Some("lume")), None);
+        let terminal = vec![ancestor(50, "claude", &["claude"]), ancestor(49, "zsh", &["-zsh"]), ancestor(48, "kitty", &["kitty"])];
+        assert_eq!(parent_agent_pid("claude", &terminal, 50, Some("lume")), None);
+        // Claude's background daemon is how Claude runs, not an agent that started this one.
+        let daemon = vec![
+            ancestor(60, "claude", &["claude", "--print"]),
+            ancestor(59, "claude", &["/home/me/.local/bin/claude", "daemon", "run", "--origin", "transient"]),
+            ancestor(58, "claude", &["claude"]),
+        ];
+        assert_eq!(parent_agent_pid("claude", &daemon, 60, Some("lume")), None);
+        assert_eq!(conversation_in_arguments(&chain, 30), None);
     }
 
     #[test]

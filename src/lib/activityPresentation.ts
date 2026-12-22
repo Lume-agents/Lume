@@ -1,4 +1,4 @@
-import type { SessionActivity } from "$lib/domain";
+import type { AgentSession, SessionActivity } from "$lib/domain";
 import type { Language } from "$lib/i18n";
 // Node executes this module directly in the focused presentation test; Vite resolves the same source in the app.
 // @ts-expect-error TypeScript's bundler mode disallows the explicit source extension used by Node.
@@ -9,6 +9,8 @@ import { isUsageLimitActivity } from "./agentNotices.ts";
 import { mcpActivityInfo, mcpEventTitle, mcpRunTitle, parseMcpToolName, sameMcpTool } from "./mcpEvents.ts";
 // @ts-expect-error Node runs the same source in the focused presentation tests.
 import { fileDiffChunk } from "./reviewDiffs.ts";
+// @ts-expect-error Node runs the same source in the focused presentation tests.
+import { sessionShells } from "./sessionShells.ts";
 
 export type ActivityCategory = "edit" | "git" | "read" | "search" | "test" | "command" | "tool" | "plan" | "skill" | "instruction" | "mcp";
 export type ActivityThinkingState = "working" | "searching" | "solving" | "listening" | "connecting" | "weaving" | "composing" | "breathing" | "shaping";
@@ -22,6 +24,38 @@ function normalizedToolTitle(value: string): string {
     .replace(/^functions\s*[·:]\s*/i, "")
     .replace(/^functions[.:/]/i, "")
     .trim();
+}
+
+const waitingTool = /^(?:yield|wait|wait_agent|sleep|(?:task|bash|agent)_?output(?:_?tool)?)$/i;
+
+/**
+ * A tool with no path, command or query is titled with its raw input ("{}", `{"pattern":…}`): not something to
+ * read. This is the one field of it that says what the tool did, or null when the title is a normal one.
+ */
+function rawInputSubject(title: string): string | null {
+  if (!/^\{\s*(?:"|\})/.test(title)) return null;
+  const input = parsedInput(title);
+  const subject = ["description", "title", "subject", "name", "pattern"].map((key) => input?.[key]).find((value) => typeof value === "string" && value.trim());
+  return subject ? firstLine(String(subject)) : "";
+}
+
+function parsedInput(title: string): Record<string, unknown> | null {
+  if (!title.startsWith("{") || !title.endsWith("}")) return null;
+  try {
+    return JSON.parse(title);
+  } catch {
+    return null;
+  }
+}
+
+/** The agent is doing nothing but waiting for work it left in the background. */
+export function isWaitingActivity(activity: SessionActivity): boolean {
+  if (activity.kind !== "tool") return false;
+  const title = normalizedToolTitle(activity.title);
+  if (waitingTool.test(title)) return true;
+  const input = parsedInput(title);
+  if (!input) return false;
+  return Object.keys(input).length === 0 || "bash_id" in input || ("task_id" in input && "block" in input);
 }
 
 const instructionFile = /(?:^|[\\/\s"'`])(CLAUDE(?:\.local)?\.md|AGENTS(?:\.override)?\.md|GEMINI\.md|\.cursorrules|copilot-instructions\.md|(?:\.claude|\.agents?)[\\/]rules[\\/][^\s"'`]+\.md)(?=$|[\s"'`;|&)])/i;
@@ -77,6 +111,7 @@ export function activityThinkingState(activity: SessionActivity): ActivityThinki
   if (["prompt", "queued_prompt", "codex_queued_prompt"].includes(activity.kind)) return "listening";
   if (activity.kind === "message") return "composing";
   if (activity.kind === "analysis") return "breathing";
+  if (isWaitingActivity(activity)) return "breathing";
   switch (activityCategory(activity)) {
     case "edit": return "shaping";
     case "read": return "listening";
@@ -85,7 +120,8 @@ export function activityThinkingState(activity: SessionActivity): ActivityThinki
     case "command": return "working";
     case "git": return "working";
     case "plan": return "weaving";
-    default: return "connecting";
+    case "mcp": return "connecting";
+    default: return "working";
   }
 }
 
@@ -103,6 +139,21 @@ export function activityThinkingLabel(state: ActivityThinkingState, language: La
     shaping: ["Shaping…", "Editando…"],
   };
   return labels[state][portuguese ? 1 : 0];
+}
+
+/**
+ * What the agent is doing now. While it only waits for a background command, the command is named: a bare
+ * "Running…" that lasts for half an hour looks like an agent that froze.
+ */
+export function sessionThinkingLabel(session: Pick<AgentSession, "status" | "activities">, activity: SessionActivity | undefined, language: Language): string {
+  if (!activity) return activityThinkingLabel("breathing", language);
+  if (activity.status !== "running" || !isWaitingActivity(activity)) return activityThinkingLabel(activityThinkingState(activity), language);
+  const pt = language === "pt-BR";
+  const shells = sessionShells(session).filter((shell) => shell.status === "running");
+  if (!shells.length) return pt ? "Esperando…" : "Waiting…";
+  const title = firstLine(shells[0].title);
+  const name = title.length > 60 ? `${title.slice(0, 59).trimEnd()}…` : title;
+  return `${pt ? "Esperando" : "Waiting for"}: ${name}${shells.length > 1 ? ` +${shells.length - 1}` : ""}`;
 }
 
 export function isPresentableTraceActivity(activity: SessionActivity): boolean {
@@ -162,6 +213,8 @@ export function needsUserAuthorization(text?: string): boolean {
 }
 
 export function activityPreview(activity: SessionActivity): string {
+  // An empty input says nothing: shown, it reads as a glitch.
+  if (/^(?:\{\s*\}|\[\s*\]|null)$/.test(activity.detail?.trim() ?? "")) return "";
   const line = firstLine(activity.detail)
     .replace(/^\{\s*"cmd"\s*:\s*"/i, "")
     .replace(/"\s*\}\s*$/, "");
@@ -201,8 +254,12 @@ export function activityDisplayTitle(activity: SessionActivity, language: Langua
   if (category === "search") return pt ? "Busca no projeto" : "Searched the project";
   if (category === "test") return pt ? "Validação executada" : "Ran a check";
   if (category === "command") return pt ? "Comando executado" : "Ran a command";
+  if (isWaitingActivity(activity)) {
+    if (activity.status === "running") return pt ? "Esperando um comando em segundo plano" : "Waiting for a background command";
+    return pt ? "Esperou um comando em segundo plano" : "Waited for a background command";
+  }
   const title = normalizedToolTitle(activity.title);
-  return title || (pt ? "Ferramenta utilizada" : "Used a tool");
+  return (rawInputSubject(title) ?? title) || (pt ? "Ferramenta utilizada" : "Used a tool");
 }
 
 export type ActivityRun = { id: string; category: ActivityCategory | "analysis"; activities: SessionActivity[] };

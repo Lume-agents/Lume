@@ -5,7 +5,7 @@
   import type { HubSession } from "$lib/hubProtocol";
   import { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses } from "$lib/sessionConversation";
   import { displayFileChangePath, normalizeFileChangePath, summarizeFileChanges } from "$lib/fileChanges";
-  import { activityDisplayTitle, activityThinkingLabel, activityThinkingState, formatAgentDuration, isGenericAnalysisPlaceholder } from "$lib/activityPresentation";
+  import { activityDisplayTitle, activityThinkingState, formatAgentDuration, isGenericAnalysisPlaceholder, sessionThinkingLabel } from "$lib/activityPresentation";
   import { compactNoticeText, connectionNoticeText, interruptNoticeText, modelChangeNoticeText } from "$lib/interruptNotice";
   import ChatSeparatorNotice from "$lib/ChatSeparatorNotice.svelte";
   import { renderWorkspaceMarkdownWithFileBadges } from "$lib/workspaceFileReferences.js";
@@ -81,10 +81,8 @@
     const promptIndex = feed.findLastIndex((item) => item.kind === "entry" && item.entry.activity.kind === "prompt");
     return traceIndex >= promptIndex && traceIndex >= 0 ? feed[traceIndex].id : null;
   });
-  const thinking = $derived.by(() => {
-    const activity = chatActivities.findLast((item: SessionActivity) => item.kind !== "subagent");
-    return activity ? activityThinkingState(activity) : "breathing";
-  });
+  const thinkingActivity = $derived(chatActivities.findLast((item: SessionActivity) => item.kind !== "subagent"));
+  const thinking = $derived(thinkingActivity ? activityThinkingState(thinkingActivity) : "breathing");
   const promptStartedAt = $derived.by(() => {
     const latestFinal = entries.reduce((latest, entry) => entry.isFinalResponse ? Math.max(latest, entry.activity.createdAt) : latest, 0);
     return chatActivities.findLast((activity: SessionActivity) => activity.kind === "prompt" && activity.createdAt > latestFinal)?.createdAt ?? null;
@@ -299,7 +297,7 @@
           {#if running}
             <div class="typing">
               <ThinkingOrb state={thinking} size={36} speed={0.92} label={client.tr(`${sessionName(session)} is working`, `${sessionName(session)} está trabalhando`)} />
-              <span class="typing-label">{activityThinkingLabel(thinking, client.language)}</span>
+              <span class="typing-label">{session ? sessionThinkingLabel(session, thinkingActivity, client.language) : ""}</span>
               {#if promptStartedAt}<span class="elapsed">{formatAgentDuration(Math.max(0, clock - promptStartedAt))}</span>{/if}
             </div>
           {/if}

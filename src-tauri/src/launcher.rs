@@ -525,7 +525,36 @@ pub fn claude_turn_stalled(session: &crate::domain::AgentSession) -> bool {
 
 /// Ends a turn whose process is gone with a notice saying so, and lets the chat take messages again.
 pub fn end_stalled_claude_turn(app: &AppHandle, state: &AppState, session_id: &str, native_id: &str) {
+    // The process can go away after its last reply is already in the chat (its closing result
+    // never reached Lume). That turn finished; ending it with an error would put a failure under
+    // the answer.
+    let answered = state
+        .connected_session(session_id)
+        .is_ok_and(|session| turn_ended_with_reply(&session.activities));
+    if answered {
+        settle_claude_prompt(app, state, session_id, native_id, Ok(String::new()), true);
+        return;
+    }
     finish_claude_prompt(app, state, session_id, native_id, Err(STALLED_TURN_NOTICE.into()));
+}
+
+/// Whether the latest turn's last step is a reply from Claude, with no tool or other step after it.
+fn turn_ended_with_reply(activities: &[SessionActivity]) -> bool {
+    let start = activities
+        .iter()
+        .rposition(|activity| activity.kind == "prompt")
+        .map_or(0, |index| index + 1);
+    activities[start..]
+        .iter()
+        .rev()
+        .find(|activity| activity.title != "Thinking")
+        .is_some_and(|activity| {
+            activity.kind == "message"
+                && activity
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| !detail.trim().is_empty())
+        })
 }
 
 const STALLED_TURN_NOTICE: &str =
@@ -1315,6 +1344,7 @@ fn claude_prompt_event(session_id: &str, native_id: &str) -> HookEvent {
         activity: None,
         activities: Vec::new(),
         wait_for_decision: false,
+        parent_native_session_id: None,
     }
 }
 
@@ -1692,6 +1722,23 @@ mod tests {
         assert!(turn_was_compaction(&[activity("prompt", "x"), activity("compact", "")]));
         assert!(!turn_was_compaction(&[activity("prompt", "/compact"), activity("prompt", "fix it")]));
         assert!(!turn_was_compaction(&[]));
+    }
+
+    #[test]
+    fn a_turn_whose_last_step_is_a_reply_counts_as_answered() {
+        let activity = |kind: &str, title: &str, detail: &str| SessionActivity {
+            id: kind.into(), kind: kind.into(), title: title.into(), detail: Some(detail.into()),
+            status: "completed".into(), created_at: 0, files: Vec::new(), attachments: Vec::new(), append_detail: false,
+        };
+        let prompt = activity("prompt", "", "fix it");
+        let reply = activity("message", "Resposta do agente", "Done.");
+        let tool = activity("tool", "Bash", "cargo test");
+        let thinking = activity("message", "Thinking", "hmm");
+        assert!(turn_ended_with_reply(&[prompt.clone(), tool.clone(), reply.clone()]));
+        assert!(turn_ended_with_reply(&[prompt.clone(), reply.clone(), thinking.clone()]));
+        assert!(!turn_ended_with_reply(&[prompt.clone(), reply.clone(), tool.clone()]));
+        assert!(!turn_ended_with_reply(&[reply.clone(), prompt.clone()]));
+        assert!(!turn_ended_with_reply(&[prompt, activity("message", "Resposta do agente", "  ")]));
     }
 
     #[test]

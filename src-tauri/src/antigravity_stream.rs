@@ -1159,6 +1159,7 @@ fn base_event(id: &str, event: HookEventKind) -> HookEvent {
         activity: None,
         activities: Vec::new(),
         wait_for_decision: false,
+        parent_native_session_id: None,
     }
 }
 

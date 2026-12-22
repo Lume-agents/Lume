@@ -307,6 +307,7 @@
   let cliAssociationSessionId = $state<string | null>(null);
   let renameTakeoverSession = $state<HubSession | null>(null);
   let streamMessages = $state(true);
+  let showResponseTime = $state(false);
   let workspaceBackgroundImage = $state("");
   let workspaceBackgroundImageOpacity = $state(100);
   // Where the image sits when it is larger than the window: 0 is one edge, 100 the other.
@@ -461,10 +462,17 @@
   const workspaceLayoutKey = "lume:workspace-layout:v1";
   let restoredPaneReferences: Record<string, WorkspaceSessionReference> = {};
   const workspaceStreamMessagesKey = "lume:workspace-stream-messages:v1";
+  const workspaceResponseTimeKey = "lume:workspace-response-time:v1";
   const workspaceBackgroundImageKey = "lume:workspace-background-image:v1";
   const workspaceBackgroundImageOpacityKey = "lume:workspace-background-image-opacity:v1";
   const workspaceBackgroundImageOffsetKey = "lume:workspace-background-image-offset:v1";
   const agentMessageSurfaceKey = "lume:workspace-agent-message-surface:v1";
+
+  function setShowResponseTime(enabled: boolean) {
+    showResponseTime = enabled;
+    try { localStorage.setItem(workspaceResponseTimeKey, String(enabled)); }
+    catch { /* The preference remains active for this window. */ }
+  }
 
   function setStreamMessages(enabled: boolean) {
     streamMessages = enabled;
@@ -598,6 +606,31 @@
     "NorthWest",
   ] as const;
 
+  // An agent another agent started from its shell (a test run, a script) is listed under the one that started it,
+  // and under that one's own parent when it has one, so the list keeps the conversations a person opened.
+  const childSessionsBySession = $derived.by(() => {
+    const byId = new Map(sessions.map((session) => [session.id, session]));
+    const rootOf = (session: HubSession) => {
+      let current = session;
+      for (let depth = 0; depth < 8; depth += 1) {
+        const parent = current.parentSessionId ? byId.get(current.parentSessionId) : undefined;
+        if (!parent || parent.id === session.id) break;
+        current = parent;
+      }
+      return current;
+    };
+    const children = new Map<string, HubSession[]>();
+    for (const session of sessions) {
+      // One waiting for a permission stays in the list, where it can be answered.
+      if (!session.parentSessionId || !byId.has(session.parentSessionId) || session.status === "permission_required" || session.pendingPermission || session.pendingQuestion) continue;
+      const root = rootOf(session);
+      if (root.id === session.id) continue;
+      children.set(root.id, [...(children.get(root.id) ?? []), session]);
+    }
+    for (const list of children.values()) list.sort((left, right) => right.updatedAt - left.updatedAt);
+    return children;
+  });
+  const childSessionIds = $derived(new Set([...childSessionsBySession.values()].flat().map((session) => session.id)));
   const orderedSessions = $derived.by(() => {
     const paneOrder = [primaryId, secondaryId, tertiaryId];
     const priority: Record<HubSession["status"], number> = {
@@ -607,7 +640,7 @@
       failed: 3,
       waiting_for_input: 4,
     };
-    return sessions.filter((session) => !isUnidentifiedCodexCli(session)).sort((left, right) => {
+    return sessions.filter((session) => !isUnidentifiedCodexCli(session) && !childSessionIds.has(session.id)).sort((left, right) => {
       const leftPane = paneOrder.indexOf(left.id);
       const rightPane = paneOrder.indexOf(right.id);
       if (leftPane !== -1 || rightPane !== -1) {
@@ -644,6 +677,7 @@
         session.agentLabel,
         session.workingDirectory ?? "",
         ...(subagentsBySession.get(session.id) ?? []).map((agent) => agent.label),
+        ...(childSessionsBySession.get(session.id) ?? []).map(sessionName),
       ].some((value) => value.toLocaleLowerCase().includes(needle));
     });
   });
@@ -907,7 +941,11 @@
       if (children.some((child) => !observed.has(child.id) && (child.status === "running" || Date.now() - child.startedAt < 2_500))) {
         newlyActiveParents.push(session.id);
       }
-      observedSubagentIds.set(session.id, new Set(children.map((child) => child.id)));
+      const childSessions = childSessionsBySession.get(session.id) ?? [];
+      if (childSessions.some((child) => !observed.has(`session:${child.id}`) && child.status === "running")) {
+        newlyActiveParents.push(session.id);
+      }
+      observedSubagentIds.set(session.id, new Set([...children.map((child) => child.id), ...childSessions.map((child) => `session:${child.id}`)]));
     }
     for (const sessionId of observedSubagentIds.keys()) {
       if (!liveSessionIds.has(sessionId)) observedSubagentIds.delete(sessionId);
@@ -3125,6 +3163,8 @@
     restoreWorkspaceLayout();
     try { streamMessages = localStorage.getItem(workspaceStreamMessagesKey) !== "false"; }
     catch { /* Use the default when local storage is unavailable. */ }
+    try { showResponseTime = localStorage.getItem(workspaceResponseTimeKey) === "true"; }
+    catch { /* Use the default when local storage is unavailable. */ }
     try { workspaceBackgroundImage = localStorage.getItem(workspaceBackgroundImageKey) ?? ""; }
     catch { /* Keep the theme background when local storage is unavailable. */ }
     try { agentMessageSurface = localStorage.getItem(agentMessageSurfaceKey) !== "false"; }
@@ -3669,6 +3709,8 @@
           {@const index = row.index}
           {@const nested = row.nested}
           {@const childAgents = subagentsBySession.get(session.id) ?? []}
+          {@const childSessions = childSessionsBySession.get(session.id) ?? []}
+          {@const childCount = childAgents.length + childSessions.length}
           {@const waitingForChildren = parentWaitingForSubagents(session, childAgents)}
           {@const selected = currentPaneIds().includes(session.id)}
           {@const workflowSteps = workflowStepsFor(session)}
@@ -3685,7 +3727,7 @@
             ondragend={finishSidebarSessionDrag}
             oncontextmenu={(event) => { event.preventDefault(); openSessionContextMenu(session, event.clientX, event.clientY); }}
           >
-            <button class="session-select" type="button" aria-label={`${sessionName(session)} · ${waitingForChildren ? tr("Waiting for subagents", "Aguardando subagentes") : statusLabel(session)}${workflowStep ? " · " + workflowStepLabel(workflowStep) + (workflowSteps.length > 1 ? " · " + tr(`+${workflowSteps.length - 1} more workflows`, `+${workflowSteps.length - 1} outros workflows`) : "") : ""}`} aria-current={session.id === focusedPaneId ? "page" : undefined} aria-expanded={childAgents.length ? expandedSubagentSessions.has(session.id) : undefined} aria-controls={childAgents.length ? `workspace-subagents-${session.id}` : undefined} onclick={() => activateSidebarSession(session, childAgents.length > 0)} onkeydown={(event) => { if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); const rect = event.currentTarget.getBoundingClientRect(); openSessionContextMenu(session, rect.left + rect.width / 2, rect.bottom); } }}>
+            <button class="session-select" type="button" aria-label={`${sessionName(session)} · ${waitingForChildren ? tr("Waiting for subagents", "Aguardando subagentes") : statusLabel(session)}${workflowStep ? " · " + workflowStepLabel(workflowStep) + (workflowSteps.length > 1 ? " · " + tr(`+${workflowSteps.length - 1} more workflows`, `+${workflowSteps.length - 1} outros workflows`) : "") : ""}`} aria-current={session.id === focusedPaneId ? "page" : undefined} aria-expanded={childCount ? expandedSubagentSessions.has(session.id) : undefined} aria-controls={childCount ? `workspace-subagents-${session.id}` : undefined} onclick={() => activateSidebarSession(session, childCount > 0)} onkeydown={(event) => { if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); const rect = event.currentTarget.getBoundingClientRect(); openSessionContextMenu(session, rect.left + rect.width / 2, rect.bottom); } }}>
               <span class="session-icon"><ThreadAvatar seed={session.nativeSessionId || session.sessionName || session.id} label={sessionName(session)} size={34} /><i class="session-status-dot status-{waitingForChildren ? 'subagents' : session.status}" aria-hidden="true"></i>{#if workflowStep}<i class="session-workflow-dot tone-{presenceTone(workflowStep)}" aria-hidden="true"></i>{/if}</span>
               <span class="session-copy">
                 <span class="session-title-row">
@@ -3702,23 +3744,32 @@
                 <small class="session-meta"><BrandIcon name={session.agent} size={10} /><span>{sessionMeta(session)}</span>{#if session.forkedFrom}<span class="session-fork" title={tr(`Forked from conversation ${session.forkedFrom.slice(0, 8)}`, `Fork da conversa ${session.forkedFrom.slice(0, 8)}`)} aria-label={tr("Fork", "Fork")}><LumeIcon name="fork" size={10} /></span>{/if}</small>
                 <em class="status-{waitingForChildren ? 'subagents' : session.status}"><i></i>{waitingForChildren ? tr("Waiting for subagents", "Aguardando subagentes") : statusLabel(session)}</em>
               </span>
-            {#if childAgents.length}
+            {#if childCount}
               <span class:open={expandedSubagentSessions.has(session.id)} class="subagent-toggle" aria-hidden="true">
-                <span>{childAgents.length}</span><LumeIcon name="chevron-down" size={12} />
+                <span>{childCount}</span><LumeIcon name="chevron-down" size={12} />
               </span>
             {/if}
             </button>
             <span class="session-environment-marker"><SessionEnvironmentMenu sessionId={session.id} {language} variant="sidebar" compact={sidebarCollapsed} shells={sessionShells(session)} /></span>
           </div>
-          {#if childAgents.length}
+          {#if childCount}
             <div id={`workspace-subagents-${session.id}`} class:open={expandedSubagentSessions.has(session.id)} class="subagent-list-shell" aria-hidden={!expandedSubagentSessions.has(session.id)}>
-            <div class="subagent-list" role="list" style:--rows={childAgents.length} aria-label={tr(`Subagents of ${sessionName(session)}`, `Subagentes de ${sessionName(session)}`)}>
+            <div class="subagent-list" role="list" style:--rows={childCount} aria-label={tr(`Agents started by ${sessionName(session)}`, `Agentes iniciados por ${sessionName(session)}`)}>
               <div class="subagent-track">
               {#each childAgents as child (child.id)}
                 <div class="subagent-row" role="listitem">
                   <span class="subagent-branch" aria-hidden="true"></span>
                   <span class="subagent-avatar"><ThreadAvatar seed={`${session.id}:subagent:${child.id}`} label={child.label} size={24} /></span>
                   <span class="subagent-copy"><strong>{child.label}</strong><small class="subagent-status status-{child.status}">{child.status === "running" ? tr("Working", "Executando") : child.status === "failed" ? tr("Failed", "Falhou") : child.status === "waiting" ? tr("Waiting", "Aguardando") : child.status === "interrupted" ? tr("Interrupted", "Interrompido") : tr("Finished", "Concluído")}</small></span>
+                </div>
+              {/each}
+              {#each childSessions as child (child.id)}
+                <div class:selected={currentPaneIds().includes(child.id)} class="subagent-row child-session-row" role="listitem">
+                  <span class="subagent-branch" aria-hidden="true"></span>
+                  <button class="child-session-open" type="button" title={tr(`${sessionName(child)} · started by this agent from its terminal`, `${sessionName(child)} · iniciada por este agente pelo terminal`)} onclick={() => selectSession(child)} oncontextmenu={(event) => { event.preventDefault(); openSessionContextMenu(child, event.clientX, event.clientY); }}>
+                    <span class="subagent-avatar"><ThreadAvatar seed={child.nativeSessionId || child.id} label={sessionName(child)} size={24} /></span>
+                    <span class="subagent-copy"><strong>{sessionName(child)}</strong><small class="subagent-status status-{child.status}"><BrandIcon name={child.agent} size={9} /> {statusLabel(child)}</small></span>
+                  </button>
                 </div>
               {/each}
               </div>
@@ -3991,6 +4042,10 @@
             <label class="workspace-setting-row" data-tooltip={tr("Reveal new replies as they arrive", "Mostra novas respostas à medida que chegam")}>
               <span><strong>{tr("Stream agent messages", "Mensagens em Stream")}</strong></span>
               <input class="workspace-switch" type="checkbox" checked={streamMessages} onchange={(event) => setStreamMessages(event.currentTarget.checked)} />
+            </label>
+            <label class="workspace-setting-row" data-tooltip={tr("Show when the final reply arrived", "Mostra a hora em que a resposta final chegou")}>
+              <span><strong>{tr("Always show reply time", "Sempre mostrar o horário da resposta")}</strong></span>
+              <input class="workspace-switch" type="checkbox" checked={showResponseTime} onchange={(event) => setShowResponseTime(event.currentTarget.checked)} />
             </label>
             <label class="workspace-setting-row" data-tooltip={tr("Keep Lume available", "Mantenha o Lume disponível")}>
               <span><strong>{tr("Start with the system", "Iniciar com o sistema")}</strong></span>
@@ -4362,6 +4417,7 @@
           externalWriterConflict={externalWriterConflicts[maximizedSession.id] ?? null}
           {language}
           {streamMessages}
+          {showResponseTime}
           focused
           maximized
           onFocus={() => focusPane(maximizedSession.id)}
@@ -4396,6 +4452,7 @@
           externalWriterConflict={externalWriterConflicts[primary.id] ?? null}
           {language}
           {streamMessages}
+          {showResponseTime}
           focused={focusedPaneId === primary.id}
           onFocus={() => focusPane(primary.id)}
           onFork={(threadId) => openForkedCodexSession(threadId, primary)}
@@ -4446,6 +4503,7 @@
             externalWriterConflict={externalWriterConflicts[secondary.id] ?? null}
             {language}
             {streamMessages}
+            {showResponseTime}
             closable
             focused={focusedPaneId === secondary.id}
             onClose={() => closeSidePane(secondary.id)}
@@ -4498,6 +4556,7 @@
               externalWriterConflict={externalWriterConflicts[tertiary.id] ?? null}
               {language}
               {streamMessages}
+              {showResponseTime}
               closable
               focused={focusedPaneId === tertiary.id}
               onClose={() => closeSidePane(tertiary.id)}
@@ -5033,6 +5092,11 @@
   .subagent-list-shell.open .subagent-row { animation: subagent-enter 240ms cubic-bezier(.16, 1, .3, 1) 120ms both; }
   .subagent-branch { position: absolute; top: 0; left: 26px; box-sizing: border-box; width: 15px; height: 50%; border-bottom: 2px solid var(--subagent-line); border-left: 2px solid var(--subagent-line); border-bottom-left-radius: 9px; transform-origin: top left; animation: subagent-branch-in 300ms cubic-bezier(.16, 1, .3, 1) 40ms both; }
   .subagent-row:not(:last-child)::after { position: absolute; top: 50%; bottom: 0; left: 26px; border-left: 2px solid var(--subagent-line); content: ""; transform-origin: top; animation: subagent-rail-grow 280ms cubic-bezier(.16, 1, .3, 1) 160ms both; }
+  .child-session-row { border-radius: 8px; }
+  .child-session-row:hover, .child-session-row.selected { background: color-mix(in srgb, var(--workspace-text) 6%, transparent); }
+  .child-session-open { min-width: 0; height: 100%; flex: 1; padding: 0; display: flex; align-items: center; gap: 7px; border: 0; border-radius: 8px; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+  .child-session-open:focus-visible { outline: 2px solid var(--workspace-accent, #4d99cc); outline-offset: -2px; }
+  .subagent-copy small :global(.brand-icon) { vertical-align: -1px; }
   .subagent-avatar { position: relative; width: 24px; height: 24px; display: grid; place-items: center; flex: 0 0 auto; }
   .subagent-copy { min-width: 0; display: grid; gap: 1px; }.subagent-copy strong { max-width: 165px; overflow: hidden; color: var(--workspace-text); font-size: 10px; font-weight: 690; text-overflow: ellipsis; white-space: nowrap; }.subagent-copy small { color: var(--workspace-faint); font-size: 10px; }.subagent-copy small.status-running { color: #4d99cc; }.subagent-copy small.status-failed { color: #c86662; }
   .internal-heading { margin: 14px 7px 5px; padding-top: 11px; display: flex; align-items: center; gap: 7px; border-top: 1px solid var(--workspace-line); color: var(--workspace-faint); font-size: 10px; font-weight: 750; letter-spacing: .02em; }.internal-heading span { flex: 1; }.internal-heading small { color: var(--workspace-muted); font-size: 10px; }

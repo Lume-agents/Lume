@@ -94,6 +94,7 @@ fn base_event(session_id: &str, native_id: &str, mode: Option<&str>) -> HookEven
         activity: None,
         activities: Vec::new(),
         wait_for_decision: true,
+        parent_native_session_id: None,
     }
 }
 

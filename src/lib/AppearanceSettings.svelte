@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import AccentColorPicker from "$lib/AccentColorPicker.svelte";
+  import EffortMascot from "$lib/EffortMascot.svelte";
+  import { normalizeMascot, type EffortTier, type MascotVariant } from "$lib/effortMood";
   import type { Backdrop, Preferences, SurfacePalette } from "$lib/domain";
   import type { Language } from "$lib/i18n";
   import {
@@ -85,8 +87,23 @@
     { id: "accent", label: tr("Accent", "Destaque") },
     ...(showBackdrop ? [{ id: "backdrop", label: tr("Background", "Fundo") }] : []),
     ...(typography ? [{ id: "type", label: tr("Typography", "Tipografia") }] : []),
+    { id: "mascot", label: tr("Mascot", "Mascote") },
   ]);
   let active = $state("mode");
+
+  // The mascot cards act out every effort in turn, so the choice is seen moving.
+  const mascot = $derived(normalizeMascot(preferences.mascot));
+  const mascots = $derived<Array<{ id: MascotVariant; label: string; hint: string }>>([
+    { id: "new", label: tr("New", "Novo"), hint: tr("The smarter Lume of 1.0", "O Lume mais esperto da 1.0") },
+    { id: "classic", label: tr("Classic", "Clássico"), hint: tr("The beloved original pixel dino", "O querido dino de pixel original") },
+  ]);
+  let previewTier = $state<EffortTier>(0);
+  $effect(() => {
+    if (active !== "mascot") return;
+    previewTier = 0;
+    const timer = setInterval(() => (previewTier = ((previewTier + 1) % 7) as EffortTier), 1500);
+    return () => clearInterval(timer);
+  });
 </script>
 
 <div class="appearance" class:dark style={appearance.baseCss} data-appearance={appearance.theme} style:--ap-accent={accent}>
@@ -214,6 +231,18 @@
     </section>
   {:else if active === "type" && typography}
     <section class="ap-section ap-extra" aria-label={tr("Typography", "Tipografia")}>{@render typography()}</section>
+  {:else if active === "mascot"}
+    <section class="ap-section" aria-label={tr("Mascot", "Mascote")}>
+      <div class="ap-mascots" role="radiogroup" aria-label={tr("Mascot", "Mascote")}>
+        {#each mascots as item (item.id)}
+          <button class:on={mascot === item.id} type="button" role="radio" aria-checked={mascot === item.id} {disabled} onclick={() => patch({ mascot: item.id })}>
+            <span class="ap-mascot-stage"><EffortMascot tier={previewTier} variant={item.id} size={64} /></span>
+            <strong>{item.label}</strong><small>{item.hint}</small>
+          </button>
+        {/each}
+      </div>
+      <p class="ap-hint">{tr("It shows up on the Orb, in the chat and on your phone, and rides the reasoning effort slider acting out each level.", "Ele aparece no Orb, no chat e no celular, e anda no seletor de esforço de raciocínio mudando a cada nível.")}</p>
+    </section>
   {/if}
 </div>
 
@@ -269,6 +298,14 @@
   .ap-row small { overflow: hidden; color: var(--ap-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
   .ap-range input { width: 46%; min-width: 96px; accent-color: var(--ap-accent); }
   .ap-extra { display: grid; min-width: 0; }
+  .ap-mascots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .ap-mascots button { min-width: 0; padding: 10px 10px 12px; display: grid; justify-items: center; gap: 3px; border: 1px solid var(--ap-line); border-radius: 12px; color: var(--ap-muted); background: transparent; font: inherit; cursor: pointer; transition: border-color 140ms ease, background 140ms ease, color 140ms ease; }
+  .ap-mascots button:hover { color: var(--ap-text); background: color-mix(in srgb, var(--ap-muted) 6%, transparent); }
+  .ap-mascots button.on { color: var(--ap-text); border-color: color-mix(in srgb, var(--ap-accent) 68%, var(--ap-line)); background: color-mix(in srgb, var(--ap-accent) 7%, transparent); }
+  .ap-mascots button:disabled { opacity: .55; cursor: default; }
+  .ap-mascots strong { font-size: 12px; font-weight: 700; }
+  .ap-mascots small { font-size: 10.5px; text-align: center; }
+  .ap-mascot-stage { width: 100%; height: 76px; margin-bottom: 4px; display: grid; place-items: end center; border-radius: 8px; background: color-mix(in srgb, var(--ap-muted) 8%, transparent); }
   button:focus-visible, input:focus-visible { outline: 2px solid var(--ap-accent); outline-offset: 2px; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>

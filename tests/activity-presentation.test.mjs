@@ -11,7 +11,10 @@ import {
   groupConsecutiveTraceActivities,
   isGenericAnalysisPlaceholder,
   isHiddenAgentActivity,
+  isWaitingActivity,
+  activityPreview,
   needsUserAuthorization,
+  sessionThinkingLabel,
 } from "../src/lib/activityPresentation.ts";
 
 const activity = (kind, title, detail = "", files = []) => ({
@@ -42,7 +45,37 @@ assert.equal(activityThinkingState(activity("prompt", "User prompt")), "listenin
 assert.equal(activityThinkingState(activity("message", "Agent response")), "composing");
 assert.equal(activityThinkingState(activity("analysis", "Reasoning")), "breathing");
 assert.equal(activityThinkingState(activity("command", "Command", "npm run dev")), "working");
-assert.equal(activityThinkingState(activity("tool", "functions · notify", "ready")), "connecting");
+assert.equal(activityThinkingState(activity("tool", "functions · notify", "ready")), "working");
+assert.equal(activityThinkingState(activity("tool", "mcp__jira__search", "{}")), "connecting");
+
+// An agent that only waits for a background command says so, and says for which one.
+{
+  const waiting = { ...activity("tool", "{}", "{}"), status: "running" };
+  const shell = (id, title, status = "running", createdAt = 1) => ({ ...activity("shell", title, "npm run render"), id, status, createdAt });
+  const session = (...activities) => ({ status: "running", activities });
+  assert.equal(isWaitingActivity(waiting), true);
+  assert.equal(isWaitingActivity(activity("tool", '{"block":true,"task_id":"b1"}')), true);
+  assert.equal(isWaitingActivity(activity("tool", '{"task_id":"b1"}')), false, "stopping a task is not waiting for it");
+  assert.equal(isWaitingActivity(activity("tool", "TaskOutput")), true);
+  assert.equal(isWaitingActivity(activity("command", "sleep 5")), false);
+  assert.equal(activityThinkingState(waiting), "breathing");
+  assert.equal(sessionThinkingLabel(session(shell("a", "Render the video"), waiting), waiting, "pt-BR"), "Esperando: Render the video");
+  assert.equal(sessionThinkingLabel(session(shell("a", "Render the video"), waiting), waiting, "en"), "Waiting for: Render the video");
+  assert.equal(sessionThinkingLabel(session(shell("a", "First", "running", 1), shell("b", "Second", "running", 2), waiting), waiting, "pt-BR"), "Esperando: Second +1");
+  assert.equal(sessionThinkingLabel(session(shell("a", "Done", "completed", Date.now()), waiting), waiting, "pt-BR"), "Esperando…");
+  assert.equal(sessionThinkingLabel(session(shell("a", "x".repeat(90)), waiting), waiting, "en").length, "Waiting for: ".length + 60);
+  assert.equal(sessionThinkingLabel(session(shell("a", "Render"), waiting), { ...waiting, status: "completed" }, "pt-BR"), "Pensando…", "the wait is over");
+  assert.equal(sessionThinkingLabel(session(shell("a", "Render")), activity("command", "npm test", "npm run dev"), "pt-BR"), "Executando…");
+  assert.equal(sessionThinkingLabel(session(), undefined, "en"), "Thinking…");
+  assert.equal(activityDisplayTitle(waiting, "pt-BR"), "Esperando um comando em segundo plano");
+  assert.equal(activityDisplayTitle({ ...waiting, status: "completed" }, "en"), "Waited for a background command");
+}
+// The raw input of a tool is never its title.
+assert.equal(activityDisplayTitle(activity("tool", '{"pattern":"**/*.ts"}'), "pt-BR"), "**/*.ts");
+assert.equal(activityDisplayTitle(activity("tool", '{"limit":3}'), "pt-BR"), "Ferramenta utilizada");
+assert.equal(activityDisplayTitle(activity("tool", '{"prompt":"cut in the mid'), "en"), "Used a tool");
+assert.equal(activityPreview(activity("tool", "x", "{}")), "");
+assert.equal(activityPreview(activity("tool", "x", "ready")), "ready");
 assert.equal(activityThinkingState(activity("plan", "Plan updated")), "weaving");
 assert.equal(activityThinkingLabel("solving", "en"), "Solving…");
 assert.equal(activityThinkingLabel("solving", "pt-BR"), "Resolvendo…");

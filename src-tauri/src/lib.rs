@@ -4462,6 +4462,7 @@ pub(crate) fn launch_session_impl(
             activity: warning_activity,
             activities: vec![],
             wait_for_decision: false,
+            parent_native_session_id: None,
         };
         crate::event_server::publish_event(state, app, event)?;
         if failed {
@@ -4787,6 +4788,7 @@ fn lume_claude_session_event(
             .map(|preview| vec![resume_preview_activity(native_id, preview)])
             .unwrap_or_default(),
         wait_for_decision: false,
+        parent_native_session_id: None,
     }
 }
 
@@ -4860,6 +4862,7 @@ fn prepared_codex_session_event(
             .map(|preview| vec![resume_preview_activity(&prepared.thread_id, preview)])
             .unwrap_or_default(),
         wait_for_decision: false,
+        parent_native_session_id: None,
     }
 }
 
@@ -4908,6 +4911,7 @@ fn prepared_resume_preview_event(
         activity: None,
         activities: vec![resume_preview_activity(&native_session_id, preview)],
         wait_for_decision: false,
+        parent_native_session_id: None,
     })
 }
 

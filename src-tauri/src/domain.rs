@@ -423,6 +423,10 @@ pub struct AgentSession {
     /// Set for a session that runs on another computer paired through the Relay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteOrigin>,
+    /// The Lume session whose agent started this one from its shell (a test run, a script calling an agent):
+    /// it is listed under that session instead of on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
 }
 
 /// Where a session from another computer comes from, and what that computer lets this one do with it.
@@ -958,6 +962,8 @@ pub struct Preferences {
     pub workflow_settings: WorkflowSettings,
     pub composer_triggers: ComposerTriggers,
     pub confirm_chat_handoffs: bool,
+    /// Which Lume mascot the interface draws: "classic" (the pixel dino) or "new" (the blocky one).
+    pub mascot: String,
     pub context_compaction: ContextCompactionSettings,
     pub global_shortcut: String,
     pub open_shortcut: String,
@@ -1011,6 +1017,7 @@ impl Default for Preferences {
             workflow_settings: WorkflowSettings::default(),
             composer_triggers: ComposerTriggers::default(),
             confirm_chat_handoffs: false,
+            mascot: "new".into(),
             context_compaction: ContextCompactionSettings::default(),
             global_shortcut: "Ctrl+Shift+Space".into(),
             open_shortcut: "Ctrl+Alt+Shift+L".into(),
@@ -1080,6 +1087,9 @@ pub struct HookEvent {
     pub activities: Vec<SessionActivity>,
     #[serde(default)]
     pub wait_for_decision: bool,
+    /// The conversation of the agent that started this one from its shell, when the hook could tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_native_session_id: Option<String>,
 }
 
 #[cfg(test)]

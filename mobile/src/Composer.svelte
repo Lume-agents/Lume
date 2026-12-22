@@ -275,12 +275,13 @@
   }
 
   function effortLabel(value: string) {
-    return ({ minimal: client.tr("Minimal", "Mínimo"), low: client.tr("Low", "Baixo"), medium: client.tr("Medium", "Médio"), high: client.tr("High", "Alto"), xhigh: client.tr("Extra high", "Muito alto"), max: client.tr("Max", "Máximo") } as Record<string, string>)[value] ?? value;
+    return ({ minimal: client.tr("Minimal", "Mínimo"), low: client.tr("Low", "Baixo"), medium: client.tr("Medium", "Médio"), high: client.tr("High", "Alto"), xhigh: client.tr("Extra high", "Muito alto"), max: client.tr("Max", "Máximo"), ultracode: "Ultracode" } as Record<string, string>)[value] ?? value;
   }
 
   function effortTone(value: string) {
     switch (value.toLowerCase()) {
-      case "ultra": return "#9a70e8";
+      case "ultra":
+      case "ultracode": return "#9a70e8";
       case "max": return "#d85c64";
       case "xhigh": return "#e6813f";
       case "high": return "#ed9a48";
@@ -1089,7 +1090,7 @@
         {@const efforts = pickedOption.supportedReasoningEfforts.map((effort) => effort.value)}
         {@const effortIndex = Math.max(0, efforts.indexOf(pickedEffort))}
         {@const effortRatio = efforts.length > 1 ? effortIndex / (efforts.length - 1) : 0}
-        <div class:max={pickedEffort.toLowerCase() === "max"} class:ultra={pickedEffort.toLowerCase() === "ultra"} class="effort-field"
+        <div class:max={pickedEffort.toLowerCase() === "max"} class:ultra={["ultra", "ultracode"].includes(pickedEffort.toLowerCase())} class="effort-field"
           style={`--effort-tone:${effortTone(pickedEffort)};--effort-progress:${effortRatio * 100}%;--effort-ratio:${effortRatio};`}>
           <b class="effort-value" aria-live="polite">{effortLabel(pickedEffort) || pickedEffort}</b>
           <div class="effort-track">

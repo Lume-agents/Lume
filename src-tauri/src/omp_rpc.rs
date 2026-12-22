@@ -1403,6 +1403,7 @@ fn base_event(session_id: &str) -> HookEvent {
         activity: None,
         activities: vec![],
         wait_for_decision: false,
+        parent_native_session_id: None,
     }
 }
 

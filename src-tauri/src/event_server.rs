@@ -300,6 +300,7 @@ mod tests {
             activity: None,
             activities: Vec::new(),
             wait_for_decision: false,
+            parent_native_session_id: None,
         }
     }
 

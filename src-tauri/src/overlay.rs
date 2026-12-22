@@ -776,6 +776,120 @@ mod linux {
         started
     }
 
+    thread_local! {
+        static X11_DRAG_ID: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Drags the Orb on X11 and XWayland. The window manager moves the window itself, so it stays
+    /// under the cursor at any speed: positions measured against a window that is moving arrive
+    /// late on XWayland and add up, which made the Orb outrun a fast mouse. Lume only watches where
+    /// the window goes, so the page can follow along and snap it to an edge once the button is let go.
+    pub fn begin_x11_drag(window: &WebviewWindow, config: super::LayerDragConfig) -> bool {
+        if !uses_x11_window_coordinates() {
+            return false;
+        }
+        let Ok(gtk_window) = window.gtk_window() else {
+            return false;
+        };
+        let Some(display) = gtk::gdk::Display::default() else {
+            return false;
+        };
+        let Some(pointer) = display
+            .default_seat()
+            .and_then(|seat| gtk::gdk::prelude::SeatExt::pointer(&seat))
+        else {
+            return false;
+        };
+        let Some(root) = display.default_screen().root_window() else {
+            return false;
+        };
+        let (_, start_x, start_y, mask) = root.device_position(&pointer);
+        let debug = std::env::var_os("LUME_ORB_DEBUG").is_some();
+        if !mask.contains(gtk::gdk::ModifierType::BUTTON1_MASK) {
+            if debug {
+                eprintln!("Lume orb: arraste recusado, botão já solto");
+            }
+            return false;
+        }
+        gtk_window.begin_move_drag(1, start_x, start_y, 0);
+        if debug {
+            eprintln!(
+                "Lume orb: arraste do gerenciador iniciado em ({start_x}, {start_y}), origem ({}, {})",
+                config.origin_x, config.origin_y
+            );
+        }
+
+        let drag_id = X11_DRAG_ID.with(|current| {
+            current.set(current.get().wrapping_add(1));
+            current.get()
+        });
+        let window = window.clone();
+        let origin = (config.origin_x, config.origin_y);
+        let mut position = origin;
+        let started = Instant::now();
+        let mut last_motion = started;
+        let mut was_released = false;
+        gtk::glib::timeout_add_local(Duration::from_millis(16), move || {
+            if X11_DRAG_ID.with(Cell::get) != drag_id {
+                return gtk::glib::ControlFlow::Break;
+            }
+            if let Some(next) = super::position(&window) {
+                if next != position {
+                    position = next;
+                    last_motion = Instant::now();
+                    let _ = window.emit(
+                        "lume://overlay-drag-move",
+                        super::LayerDragMovePayload { x: next.0, y: next.1 },
+                    );
+                }
+            }
+            let (_, _, _, mask) = root.device_position(&pointer);
+            let released = !mask.contains(gtk::gdk::ModifierType::BUTTON1_MASK);
+            if debug && released != was_released {
+                eprintln!(
+                    "Lume orb: botão {} em ({}, {}) após {:?}",
+                    if released { "solto" } else { "pressionado" },
+                    position.0,
+                    position.1,
+                    started.elapsed()
+                );
+            }
+            was_released = released;
+            // XWayland only learns the pointer state from events over its own windows, and during
+            // the window manager's move it can report the button as up while it is still held,
+            // more often with the small closed Orb that a quick move outruns. Ending the drag
+            // then would let the snap animation move the window while the window manager is
+            // still moving it, and the two fight. So the drag only ends once the button is up
+            // and the window has also stopped moving.
+            let ended = released
+                && started.elapsed() > Duration::from_millis(60)
+                && last_motion.elapsed() > Duration::from_millis(150);
+            if ended || started.elapsed() > Duration::from_secs(120) {
+                let moved = (position.0 - origin.0).abs() + (position.1 - origin.1).abs() >= 3;
+                if debug {
+                    eprintln!(
+                        "Lume orb: arraste terminado em ({}, {}), moveu: {moved}, em {:?}",
+                        position.0,
+                        position.1,
+                        started.elapsed()
+                    );
+                }
+                let _ = window.emit(
+                    "lume://overlay-drag-end",
+                    super::LayerDragEndPayload {
+                        x: position.0,
+                        y: position.1,
+                        moved,
+                        cancelled: false,
+                    },
+                );
+                return gtk::glib::ControlFlow::Break;
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+        true
+    }
+
     fn rounded_window_region(width: i32, height: i32, radius: i32) -> gtk::cairo::Region {
         let radius = radius.clamp(0, width.min(height) / 2);
         let radius_squared = f64::from(radius * radius);
@@ -1445,8 +1559,10 @@ mod linux {
             let Some(monitor) = super::select_monitor(&monitors, primary, monitor_id) else {
                 return false;
             };
-            let target_x = monitor.position().x + x;
-            let target_y = monitor.position().y + y;
+            // GTK places windows in logical pixels; the monitor and the Orb use physical ones.
+            let scale = f64::from(gtk_window.scale_factor().max(1));
+            let target_x = (f64::from(monitor.position().x + x) / scale).round() as i32;
+            let target_y = (f64::from(monitor.position().y + y) / scale).round() as i32;
             gtk_window.move_(target_x, target_y);
             return true;
         }
@@ -1823,6 +1939,9 @@ pub fn is_layer_window_label(label: &str) -> bool {
 pub fn begin_layer_drag(window: &tauri::WebviewWindow, config: LayerDragConfig) -> bool {
     #[cfg(target_os = "linux")]
     {
+        if linux::uses_x11_window_coordinates() {
+            return linux::begin_x11_drag(window, config);
+        }
         linux::begin_layer_drag(window, config)
     }
     #[cfg(not(target_os = "linux"))]

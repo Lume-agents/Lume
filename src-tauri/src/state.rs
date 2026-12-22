@@ -3451,12 +3451,25 @@ impl AppState {
             sessions.push(session_from_event(&event, now));
             event.session_id.clone()
         };
+        let parent_session_id = event
+            .parent_native_session_id
+            .as_deref()
+            .and_then(|native_id| {
+                sessions.iter().find(|candidate| {
+                    candidate.id != target_session_id
+                        && candidate.native_session_id.as_deref() == Some(native_id)
+                })
+            })
+            .map(|parent| parent.id.clone());
         let session = sessions
             .iter_mut()
             .find(|session| session.id == target_session_id)
             .expect("a sessão acabou de ser inserida");
 
         apply_metadata(session, &event);
+        if session.parent_session_id.is_none() {
+            session.parent_session_id = parent_session_id;
+        }
         if session.control_origin == SessionControlOrigin::Lume {
             let override_mode = self
                 .permission_mode_overrides
@@ -4550,6 +4563,7 @@ impl AppState {
                 prompt_token_usage: Vec::new(),
                 forked_from: None,
                 remote: None,
+                parent_session_id: None,
             };
             snapshots.push(session.clone());
             sessions.push(session);
@@ -4729,6 +4743,7 @@ fn session_from_event(event: &HookEvent, now: i64) -> AgentSession {
         prompt_token_usage: Vec::new(),
         forked_from: None,
         remote: None,
+        parent_session_id: None,
     }
 }
 
@@ -7208,6 +7223,7 @@ mod tests {
             activity: None,
             activities: Vec::new(),
             wait_for_decision: false,
+            parent_native_session_id: None,
         }
     }
     #[test]
@@ -7319,6 +7335,35 @@ mod tests {
         let note_chip = activity.attachments.iter().find(|item| item.mime_type == "text/x-lume-note").expect("note chip");
         assert_eq!(note_chip.name, "Deploy 'steps'");
         assert_eq!(attached_notes_transport(&[], 2_000).0, "");
+    }
+
+    #[test]
+    fn an_agent_started_from_another_agents_shell_is_listed_under_it() {
+        let state = AppState::new(Path::new(":memory:")).expect("state");
+        let mut parent = started_event("claude:parent", 4100);
+        parent.native_session_id = Some("parent-native".into());
+        state.ingest(parent).expect("parent");
+        let mut child = started_event("claude:child", 4200);
+        child.native_session_id = Some("child-native".into());
+        child.parent_native_session_id = Some("parent-native".into());
+        state.ingest(child.clone()).expect("child");
+        let mut stranger = started_event("claude:stranger", 4300);
+        stranger.native_session_id = Some("stranger-native".into());
+        stranger.parent_native_session_id = Some("not-a-lume-session".into());
+        state.ingest(stranger).expect("stranger");
+
+        let parent_of = |id: &str| {
+            state.sessions.lock().unwrap().iter().find(|session| session.id == id).and_then(|session| session.parent_session_id.clone())
+        };
+        assert_eq!(parent_of("claude:child").as_deref(), Some("claude:parent"));
+        assert_eq!(parent_of("claude:parent"), None);
+        assert_eq!(parent_of("claude:stranger"), None, "an agent Lume does not list stays on its own");
+
+        // Later events of the child, which the hook may report without its parent, keep the link.
+        child.parent_native_session_id = None;
+        child.event = HookEventKind::Completed;
+        state.ingest(child).expect("child again");
+        assert_eq!(parent_of("claude:child").as_deref(), Some("claude:parent"));
     }
 
     #[test]
@@ -10601,6 +10646,7 @@ mod tests {
                     activity: None,
                     activities: Vec::new(),
                     wait_for_decision: false,
+                    parent_native_session_id: None,
                 })
                 .expect("chat do VS Code");
         }

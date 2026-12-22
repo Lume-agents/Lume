@@ -571,6 +571,7 @@ fn session_of(
             can_prompt: summary["canPrompt"].as_bool().unwrap_or(false),
             can_interrupt: summary["canInterrupt"].as_bool().unwrap_or(false),
         }),
+        parent_session_id: None,
     })
 }
 

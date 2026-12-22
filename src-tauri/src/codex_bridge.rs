@@ -3207,6 +3207,7 @@ fn prompt_monitor_settled_event(thread_id: &str) -> HookEvent {
         activity: None,
         activities: Vec::new(),
         wait_for_decision: false,
+        parent_native_session_id: None,
     }
 }
 
@@ -3475,6 +3476,7 @@ fn user_input_response(
         activity: None,
         activities: Vec::new(),
         wait_for_decision: true,
+        parent_native_session_id: None,
     };
     event_server::publish_event(state, app, event)?;
     let timeout = params
@@ -3595,6 +3597,7 @@ fn approval_response(
         activity: None,
         activities: Vec::new(),
         wait_for_decision: true,
+        parent_native_session_id: None,
     };
     event_server::publish_event(state, app, event)?;
     let action = state
@@ -3815,6 +3818,7 @@ fn activity_event(
         activity: Some(activity),
         activities: Vec::new(),
         wait_for_decision: false,
+        parent_native_session_id: None,
     })
 }
 
@@ -4396,6 +4400,7 @@ fn notification_event(
         activity: None,
         activities: Vec::new(),
         wait_for_decision: false,
+        parent_native_session_id: None,
     })
 }
 

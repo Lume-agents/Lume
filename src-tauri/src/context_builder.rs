@@ -1375,6 +1375,7 @@ mod tests {
             prompt_token_usage: Vec::new(),
             forked_from: None,
             remote: None,
+            parent_session_id: None,
         }
     }
 

@@ -118,6 +118,7 @@ export const defaultPreferences: Preferences = {
     commands: "/",
   },
   confirmChatHandoffs: false,
+  mascot: "new",
   contextCompaction: {
     warningTokens: 150_000,
     autoCompactEnabled: false,

@@ -5,6 +5,7 @@ import type { AgentSlashCommand } from "$lib/slashCommands";
 import type { CodexThreadModelSettings, McpActionResult, McpAddRequest, McpServer, PathMention, PreparedChatMentions } from "$lib/lume";
 import { defaultComposerTriggers, normalizeComposerTriggers } from "$lib/composerTriggers";
 import { defaultContextCompactionSettings, normalizeContextCompaction } from "$lib/contextCompaction";
+import { useMascot } from "$lib/mascotChoice.svelte";
 import { emptyAgentListPrefs, normalizeAgentListPrefs, reorderSessionInList, sortMobileSessions, togglePinnedSession, type AgentListPrefs } from "./agentOrder";
 import { decodeBytes, decryptPayload, encodeBytes, encryptPayload, keyFromSecret, randomBytes, type Envelope } from "./crypto";
 import { ed25519PublicKey, generateEd25519Seed } from "./ed25519";
@@ -75,6 +76,7 @@ export type DesktopAppearance = {
   uiFont: string;
   codeFont: string;
   darkMode?: boolean | null;
+  mascot?: string;
 };
 const defaultAppearance: MobileAppearance = { theme: "lume", mode: "system", darkBase: "theme", lightBase: "theme", accentColor: "", accentOpacity: 100, uiFont: "", codeFont: "", textSize: "default", followDesktop: false };
 function storedAppearance(): MobileAppearance {
@@ -375,6 +377,7 @@ export class MobileClient {
     this.desktopAppearanceAt = Date.now();
     try {
       this.desktopAppearance = (await this.command({ type: "get_desktop_appearance" }, { refresh: false })).data as DesktopAppearance;
+      useMascot(this.desktopAppearance?.mascot);
     } catch {
       // Older desktops do not know the command; the phone keeps its own look.
     }

@@ -19,6 +19,10 @@ use crate::domain::{AgentRateLimit, PermissionSettings, SessionModelOverride};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIALIZE_CACHE_TTL: Duration = Duration::from_secs(300);
 const FALLBACK_EFFORT: &str = "high";
+/// Claude Code's top step, past max: `--effort ultracode` runs every task of the session as a dynamic
+/// workflow of subagents. The CLI does not list it among a model's effort levels, so Lume adds it to
+/// every model that has them.
+const ULTRACODE_EFFORT: &str = "ultracode";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -419,7 +423,7 @@ pub fn model_catalog(initialize: &Value) -> ClaudeModelCatalog {
         if value == "default" || catalog.options.iter().any(|option| option.model == id) {
             continue;
         }
-        let efforts = model
+        let mut efforts = model
             .get("supportedEffortLevels")
             .and_then(Value::as_array)
             .into_iter()
@@ -430,11 +434,19 @@ pub fn model_catalog(initialize: &Value) -> ClaudeModelCatalog {
                 description: String::new(),
             })
             .collect::<Vec<_>>();
+        if !efforts.is_empty() && !efforts.iter().any(|effort| effort.value == ULTRACODE_EFFORT) {
+            efforts.push(ClaudeEffortOption {
+                value: ULTRACODE_EFFORT.to_string(),
+                description: String::new(),
+            });
+        }
         let default_effort = if efforts.iter().any(|effort| effort.value == FALLBACK_EFFORT) {
             FALLBACK_EFFORT.to_string()
         } else {
             efforts
-                .last()
+                .iter()
+                .rev()
+                .find(|effort| effort.value != ULTRACODE_EFFORT)
                 .map(|effort| effort.value.clone())
                 .unwrap_or_default()
         };
@@ -718,6 +730,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(efforts("opus").contains(&"ultra".to_string()));
+        assert_eq!(
+            efforts("claude-sonnet-4-6"),
+            ["low", "medium", "high", "max", "ultracode"],
+            "ultracode is the last step of every model with effort levels"
+        );
         assert!(catalog.option("opus").unwrap().supports_auto_mode);
         assert!(!catalog.option("haiku").unwrap().supports_auto_mode);
         assert!(!efforts("claude-sonnet-4-6").contains(&"xhigh".to_string()));

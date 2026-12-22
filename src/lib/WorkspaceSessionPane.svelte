@@ -27,6 +27,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import CollapsibleUserMessage from "$lib/CollapsibleUserMessage.svelte";
   import BrandIcon from "$lib/BrandIcon.svelte";
   import LumeMascot from "$lib/LumeMascot.svelte";
+  import EffortSlider from "$lib/EffortSlider.svelte";
+  import { effortTone } from "$lib/effortMood";
   import LumeIcon from "$lib/LumeIcon.svelte";
   import McpAddDialog from "$lib/McpAddDialog.svelte";
   import McpPanelList from "$lib/McpPanelList.svelte";
@@ -90,7 +92,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import AttachmentImage from "$lib/AttachmentImage.svelte";
   import { displayText } from "$lib/i18n";
   import { displayFileChangePath, summarizeFileChanges } from "$lib/fileChanges";
-  import { activityThinkingLabel, activityThinkingState, formatAgentDuration, isGenericAnalysisPlaceholder } from "$lib/activityPresentation";
+  import { activityThinkingState, formatAgentDuration, isGenericAnalysisPlaceholder, sessionThinkingLabel } from "$lib/activityPresentation";
   import { collectAgentAlerts } from "$lib/agentAlerts";
   import { hasUsageAlertDismissal, usageAlertDismissals } from "$lib/usageAlertDismissals";
   import { renderWorkspaceMarkdownWithFileBadges } from "$lib/workspaceFileReferences.js";
@@ -171,6 +173,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     focused = false,
     maximized = false,
     streamMessages = true,
+    showResponseTime = false,
     visible = true,
     onClose,
     onFocus,
@@ -205,6 +208,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     focused?: boolean;
     maximized?: boolean;
     streamMessages?: boolean;
+    /** Shows the final reply's time in its footer instead of only on hover. */
+    showResponseTime?: boolean;
     visible?: boolean;
     onClose?: () => void;
     onFocus?: () => void;
@@ -809,10 +814,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     );
     return traceIndex >= promptIndex && traceIndex >= 0 ? feed[traceIndex].id : null;
   });
-  const activeThinkingState = $derived.by(() => {
-    const activity = chatActivities.findLast((item) => item.kind !== "subagent");
-    return activity ? activityThinkingState(activity) : "breathing";
-  });
+  const thinkingActivity = $derived(chatActivities.findLast((item) => item.kind !== "subagent"));
+  const activeThinkingState = $derived(thinkingActivity ? activityThinkingState(thinkingActivity) : "breathing");
   const promptIsRunning = $derived(session.status === "running");
   let nativeCompacting = $state(false);
   let compactStarting = $state(false);
@@ -989,6 +992,14 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       || controlsSaving
       || (session.agent === "claude_code" && promptBlocksSettings)
   );
+  // The effort slider stays usable while a change is saved: the save runs behind it and the
+  // latest choice is saved after the one in flight.
+  const effortControlsDisabled = $derived(
+    session.controlOrigin !== "lume"
+      || controlsLoading
+      || (session.agent === "claude_code" && promptBlocksSettings)
+  );
+  let controlsSaveQueued = false;
   const runtimeControlsDisabled = $derived(
     session.controlOrigin !== "lume"
       || controlsLoading
@@ -1797,44 +1808,22 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       case "minimal": return "Min";
       case "medium": return "Med";
       case "inherit": return tr("Auto", "Auto");
+      case "ultracode": return "Ultra";
       default: return value || tr("Default", "Padrão");
     }
   }
 
-  function effortTone(value: string) {
-    switch (value.toLowerCase()) {
-      case "ultra": return "#9a70e8";
-      case "max": return "#d85c64";
-      case "xhigh": return "#e6813f";
-      case "high": return "#ed9a48";
-      case "medium": return "#eeb561";
-      case "low": return "#43b47d";
-      default: return "#4e98ca";
-    }
-  }
-
-  function effortProgress() {
-    const values = effortValues();
-    if (values.length < 2) return 0;
-    return currentEffortIndex() / (values.length - 1) * 100;
-  }
-
-  function chooseEffortValue(effort: string) {
+  function pickEffort(effort: string) {
     if (codexCliOwnsSettings) { void requestSettingsTakeover(); return; }
-    if (modelControlsDisabled) return;
-    if (session.agent === "claude_code") claudeEffort = effort;
-    else selectedEffort = effort;
-    void saveAgentControls();
-  }
-
-  function chooseEffortIndex(event: Event) {
-    if (codexCliOwnsSettings) { void requestSettingsTakeover(); return; }
-    const values = effortValues();
-    const index = Number((event.currentTarget as HTMLInputElement).value);
-    const effort = values[Math.max(0, Math.min(values.length - 1, index))] ?? "";
     if (session.agent === "claude_code") claudeEffort = effort;
     else selectedEffort = effort;
   }
+
+  function recommendedEffort() {
+    if (session.agent === "claude_code") return claudeModels.find((option) => option.model === claudeModel)?.defaultReasoningEffort ?? "";
+    return currentModelOption()?.defaultReasoningEffort ?? "";
+  }
+
 
   function chooseModel(model: string) {
     if (codexCliOwnsSettings) { void requestSettingsTakeover(); return; }
@@ -2004,6 +1993,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
 
   async function saveAgentControls() {
     if (codexCliOwnsSettings) { await requestSettingsTakeover(); return; }
+    if (controlsSaving) { controlsSaveQueued = true; return; }
     if (modelControlsDisabled) return;
     controlsSaving = true;
     controlsError = "";
@@ -2012,6 +2002,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
         if ((session.agent !== "antigravity" && !selectedModel) || (session.agent === "codex" && !selectedEffort)) return;
         const savedSettings = await setSessionModelSettings(session.id, selectedModel, selectedEffort);
         modelSettings = savedSettings;
+        // A newer choice made meanwhile is saved next; this answer must not undo it on screen.
+        if (controlsSaveQueued) return;
         selectedModel = savedSettings.model;
         selectedEffort = savedSettings.reasoningEffort
           ?? savedSettings.models.find((option) => option.model === savedSettings.model)?.defaultReasoningEffort
@@ -2021,6 +2013,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
         if (session.remote) {
           const savedSettings = await setSessionModelSettings(session.id, claudeModel.trim(), claudeEffort);
           claudeModels = savedSettings.models;
+          if (controlsSaveQueued) return;
           claudeModel = savedSettings.model;
           claudeEffort = savedSettings.reasoningEffort ?? "";
           fastMode = false;
@@ -2031,12 +2024,14 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
             claudeEffort || undefined,
           );
           claudeModels = settings.models;
+          if (controlsSaveQueued) return;
           claudeModel = settings.model;
           claudeEffort = settings.reasoningEffort ?? "";
           fastMode = await getSessionFastMode(session.id);
         }
       }
     } catch (error) {
+      if (controlsSaveQueued) return;
       controlsError = String(error).replace(/^Error:\s*/, "");
       if (session.agent === "opencode" || session.agent === "grok") {
         try {
@@ -2047,6 +2042,10 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       }
     } finally {
       controlsSaving = false;
+      if (controlsSaveQueued) {
+        controlsSaveQueued = false;
+        void saveAgentControls();
+      }
     }
   }
 
@@ -3558,6 +3557,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
                   <footer class="response-footer">
                     <!-- An unknown duration says nothing useful, so it is left out. -->
                     {#if entry.durationMs !== undefined}<span class="response-duration">{`${tr("Worked for", "Trabalhou por")} ${formatAgentDuration(entry.durationMs)}`}</span>{/if}
+                    {#if showResponseTime}<time class="response-time" datetime={new Date(item.createdAt).toISOString()}>{time(item.createdAt)}</time>{/if}
                     <div class="final-actions" aria-label={tr("Response actions", "Ações da resposta")}>
                       <button type="button" title={tr("Copy response", "Copiar resposta")} aria-label={tr("Copy response", "Copiar resposta")} onclick={() => void copyResponse(cleanDetail)}><LumeIcon name="copy" size={14} /></button>
                       {#if session.nativeSessionId}
@@ -3658,7 +3658,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           speed={0.92}
           label={compacting ? tr("Compacting context", "Compactando contexto") : tr(`${sessionName()} is working`, `${sessionName()} está trabalhando`)}
         />
-        <span class="typing-label" class:compacting>{compacting ? tr("Compacting context…", "Compactando contexto…") : activityThinkingLabel(activeThinkingState, language)}</span>
+        <span class="typing-label" class:compacting>{compacting ? tr("Compacting context…", "Compactando contexto…") : sessionThinkingLabel(session, thinkingActivity, language)}</span>
         <span class="typing-elapsed" aria-label={tr("Elapsed time", "Tempo decorrido")}>{formatAgentDuration(Math.max(0, typingClock - (activePromptStartedAt ?? observedRunningSince ?? typingClock)))}</span>
       </div>
     {/if}
@@ -4334,41 +4334,15 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
                   </label>
                 {/if}
                 {#if effortValues().length}
-                  {@const efforts = effortValues()}
-                  {@const activeEffortIndex = currentEffortIndex()}
-                  <div class:max={currentEffort().toLowerCase() === "max"} class:ultra={currentEffort().toLowerCase() === "ultra"} class="controls-field effort-field"
-                    style={`--effort-tone:${effortTone(currentEffort())};--effort-progress:${effortProgress()}%;--effort-ratio:${effortProgress() / 100};`}>
-                    <span>{tr("Reasoning effort", "Esforço de raciocínio")}<b class="effort-pill" aria-live="polite">{effortLabel()}</b></span>
-                    <div class="effort-track">
-                      <span class="effort-rail" aria-hidden="true">
-                        <span class="effort-progress"></span>
-                      </span>
-                      {#each efforts as effort, index (effort || index)}
-                        {@const ratio = efforts.length > 1 ? (index / (efforts.length - 1)) * 100 : 0}
-                        <i class="effort-node" class:passed={index <= activeEffortIndex} class:current={index === activeEffortIndex} style:left={`${ratio}%`} aria-hidden="true"></i>
-                      {/each}
-                      <span class="effort-thumb" aria-hidden="true"></span>
-                      <input type="range" min="0" max={Math.max(0, efforts.length - 1)} step="1"
-                        value={activeEffortIndex} disabled={modelControlsDisabled}
-                        aria-label={tr("Reasoning effort", "Nível de raciocínio")} aria-valuetext={effortLabel()}
-                        oninput={chooseEffortIndex} onchange={() => void saveAgentControls()} />
-                    </div>
-                    {#if efforts.length > 1}
-                      <div class="effort-steps" aria-hidden="true">
-                        {#each efforts as effort, index (effort || index)}
-                          {@const ratio = (index / (efforts.length - 1)) * 100}
-                          <button type="button" class:active={index === activeEffortIndex} class:passed={index < activeEffortIndex}
-                            disabled={modelControlsDisabled} tabindex="-1" style:left={`${ratio}%`}
-                            onclick={() => chooseEffortValue(effort)}>{effortShortLabel(effort)}</button>
-                        {/each}
-                      </div>
-                    {/if}
+                  <div class="controls-field effort-field">
+                    <EffortSlider efforts={effortValues()} value={currentEffort()} {language} label={tr("Reasoning effort", "Esforço de raciocínio")}
+                      recommended={recommendedEffort()} disabled={effortControlsDisabled} labelFor={effortLabel} shortLabelFor={effortShortLabel}
+                      oninput={pickEffort} onchange={() => void saveAgentControls()} />
                   </div>
                 {/if}
                 {#if promptIsRunning && session.agent !== "opencode" && session.agent !== "grok"}<p class="controls-note">{session.agent === "codex" || session.agent === "antigravity"
                   ? tr("Changes made now will apply when this prompt finishes.", "Mudanças feitas agora serão aplicadas ao final deste prompt.")
                   : tr("Finish or interrupt the current prompt to apply changes.", "Finalize ou interrompa o prompt atual para aplicar mudanças.")}</p>{/if}
-                {#if controlsSaving}<p class="controls-saving" role="status">{tr("Saving…", "Salvando…")}</p>{/if}
               {/if}
             </section>
           {/if}
@@ -4496,7 +4470,9 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .pane-identity small { display: flex; align-items: center; gap: 4px; color: var(--workspace-muted); font-size: 10px; }
   .fork-mark { flex: 0 0 auto; margin-left: 3px; padding: 1px 5px 1px 4px; display: inline-flex; align-items: center; gap: 3px; border-radius: 999px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font-weight: 720; }
   .source-badge, .status-badge { min-height: 23px; padding: 0 7px; display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-muted); background: transparent; font-size: 8px; font-weight: 740; }
-  .status-badge { border-color: transparent; background: var(--workspace-subtle); }
+  /* Long statuses (errors, step names) are cut short; the full text is in the tooltip. */
+  .status-badge { max-width: min(190px, 40cqw); min-width: 0; border-color: transparent; background: var(--workspace-subtle); }
+  .status-badge .badge-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .status-badge i { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: var(--pane-status-color); }
   .status-badge.status-running i { animation: status-pulse 1.8s ease-out infinite; }
   .status-badge.status-subagents i { background: var(--workspace-accent); }
@@ -4523,34 +4499,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .controls-field { margin-top: 11px; display: grid; gap: 7px; }
   .agent-controls-popover .controls-field:first-child { margin-top: 0; }
   .controls-field > span { display: flex; align-items: center; justify-content: space-between; color: var(--workspace-muted); font-size: 10px; font-weight: 760; }
-  .controls-field > span b { color: var(--effort-tone, var(--workspace-accent)); font-size: 10px; text-transform: capitalize; transition: color 180ms ease, transform 220ms cubic-bezier(.16, 1, .3, 1); }
   .controls-field :global(.lume-select) { width: 100%; }
   .effort-field { gap: 4px; }
-  .effort-field > span b.effort-pill { height: 20px; padding: 0 8px; display: inline-flex; align-items: center; border: 1px solid color-mix(in srgb, var(--effort-tone, var(--workspace-accent)) 45%, transparent); border-radius: 999px; color: var(--effort-tone, var(--workspace-accent)); background: color-mix(in srgb, var(--effort-tone, var(--workspace-accent)) 14%, transparent); box-shadow: 0 0 12px color-mix(in srgb, var(--effort-tone, var(--workspace-accent)) 18%, transparent); font-size: 10px; font-weight: 760; letter-spacing: .01em; text-transform: capitalize; transition: color 180ms ease, border-color 180ms ease, background 180ms ease, box-shadow 180ms ease; }
-  .effort-track { position: relative; height: 28px; margin: 2px 13px 0; display: flex; align-items: center; isolation: isolate; }
-  .effort-rail { position: absolute; right: -11px; left: -11px; height: 14px; border: 1px solid color-mix(in srgb, var(--workspace-muted) 22%, var(--workspace-line)); border-radius: 999px; background: color-mix(in srgb, var(--workspace-pane) 76%, rgba(4, 10, 8, .34)); box-shadow: inset 0 1px 3px rgba(0, 0, 0, .28); overflow: hidden; pointer-events: none; }
-  .effort-progress { position: absolute; inset: 0; width: calc(11px + (100% - 22px) * var(--effort-ratio)); border-radius: 999px; background: linear-gradient(90deg, #43b47d 0%, color-mix(in srgb, #43b47d 38%, var(--effort-tone)) 48%, var(--effort-tone) 100%); box-shadow: 0 0 14px color-mix(in srgb, var(--effort-tone) 32%, transparent); transition: width 240ms cubic-bezier(.16, 1, .3, 1), background 180ms ease, box-shadow 180ms ease; }
-  .effort-node { position: absolute; z-index: 1; top: 50%; width: 5px; height: 5px; border-radius: 50%; background: color-mix(in srgb, var(--workspace-muted) 42%, var(--workspace-line)); pointer-events: none; transform: translate(-50%, -50%); transition: background 180ms ease, box-shadow 180ms ease, transform 180ms ease, opacity 150ms ease; }
-  .effort-node.passed { background: rgba(255, 255, 255, .78); box-shadow: 0 0 5px rgba(255, 255, 255, .35); }
-  .effort-node.current { opacity: 0; transform: translate(-50%, -50%) scale(.4); }
-  .effort-thumb { position: absolute; z-index: 2; left: var(--effort-progress); box-sizing: border-box; width: 22px; height: 22px; border: 3px solid var(--effort-tone); border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--effort-tone) 42%, var(--workspace-raised)) 0 42%, #fff 46% 100%); box-shadow: 0 0 0 3px color-mix(in srgb, var(--effort-tone) 24%, transparent), 0 0 14px color-mix(in srgb, var(--effort-tone) 48%, transparent), 0 3px 8px rgba(0, 0, 0, .32); pointer-events: none; transform: translateX(-50%); transition: left 240ms cubic-bezier(.16, 1, .3, 1), border-color 180ms ease, background 180ms ease, transform 180ms cubic-bezier(.16, 1, .3, 1), box-shadow 180ms ease; }
-  .effort-track input { position: absolute; z-index: 3; top: 0; right: -11px; bottom: 0; left: -11px; width: calc(100% + 22px); height: 100%; margin: 0; appearance: none; opacity: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-  .effort-track:hover .effort-thumb { transform: translateX(-50%) scale(1.08); box-shadow: 0 0 0 4px color-mix(in srgb, var(--effort-tone) 30%, transparent), 0 0 18px color-mix(in srgb, var(--effort-tone) 56%, transparent), 0 4px 10px rgba(0, 0, 0, .36); }
-  .effort-track:has(input:active) .effort-thumb { transform: translateX(-50%) scale(1.13); }
-  .effort-track:has(input:focus-visible) .effort-rail { outline: 2px solid color-mix(in srgb, var(--workspace-accent) 68%, transparent); outline-offset: 3px; }
-  .effort-track:has(input:disabled) { opacity: .46; }
-  .effort-track:has(input:disabled) input { cursor: default; }
-  .effort-steps { position: relative; height: 18px; margin: 1px 13px 0; }
-  .composer .effort-steps > button { position: absolute; top: 0; width: auto; height: 18px; padding: 0 3px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 5px; color: var(--workspace-muted); background: transparent; font-size: 10px; font-weight: 640; letter-spacing: -.01em; text-transform: capitalize; white-space: nowrap; transform: translateX(-50%); cursor: pointer; transition: color 150ms ease, font-weight 150ms ease; }
-  .composer .effort-steps > button:first-child { transform: translateX(-28%); }
-  .composer .effort-steps > button:last-child { transform: translateX(-72%); }
-  .composer .effort-steps > button:hover:not(:disabled) { color: var(--workspace-strong); background: transparent; }
-  .composer .effort-steps > button.passed { color: color-mix(in srgb, var(--workspace-strong) 72%, var(--workspace-muted)); }
-  .composer .effort-steps > button.active { color: var(--effort-tone, var(--workspace-accent)); font-weight: 780; }
-  .effort-field.max .effort-thumb { animation: max-thumb-pulse 1.8s ease-in-out infinite alternate; }
-  .effort-field.ultra .effort-rail { background: linear-gradient(90deg, color-mix(in srgb, #7652c6 28%, transparent), color-mix(in srgb, #b48aff 44%, transparent), color-mix(in srgb, #7652c6 28%, transparent)); background-size: 220% 100%; box-shadow: inset 0 1px 2px rgba(50, 31, 83, .18), 0 3px 12px rgba(154, 112, 232, .2); animation: ultra-slider-flow 2.4s linear infinite; }
-  .effort-field.ultra .effort-progress { background: linear-gradient(90deg, #7652c6, #c6a9ff, #8d62df); background-size: 180% 100%; box-shadow: 0 3px 12px rgba(154, 112, 232, .35); animation: ultra-slider-flow 2.4s linear infinite; }
-  .effort-field.ultra .effort-thumb { box-shadow: 0 0 0 3px rgba(154, 112, 232, .28), 0 0 16px rgba(154, 112, 232, .56); }
   .controls-model-row { min-width: 0; min-height: 34px; margin-top: 0; display: grid; grid-template-columns: 32px minmax(0, 1fr) 32px; align-items: center; gap: 5px; }
   .model-picker { min-width: 0; width: 100%; }
   .model-picker :global(.lume-select) { width: 100%; }
@@ -4694,6 +4644,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .markdown-content :global(.align-right) { text-align: right; }
   .markdown-content :global(img) { max-width: 100%; height: auto; border-radius: 9px; }
   .markdown-content :global(hr) { margin: 1em 0; border: 0; border-top: 1px solid var(--workspace-line); }
+  .response-time { color: var(--workspace-muted); font-size: var(--workspace-chat-small-size); font-weight: 600; font-variant-numeric: tabular-nums; opacity: .8; }
+  .response-duration + .response-time::before { content: "·"; margin-right: 8px; }
   .response-duration { width: max-content; display: block; color: var(--workspace-muted); font-size: var(--workspace-chat-small-size); font-weight: 600; font-variant-numeric: tabular-nums; }
   .analysis-message { min-width: 0; padding: 5px 0 7px; color: var(--workspace-muted); }
   .analysis-message .markdown-content { font-size: calc(max(10px, 11px + var(--workspace-chat-small-adjust)) * var(--lume-chat-unzoom, 1)); line-height: 1.62; }
@@ -4993,8 +4945,6 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   @keyframes takeover-fade { from { opacity: 0; } }
   @keyframes takeover-arrive { from { opacity: 0; transform: translateY(7px) scale(.975); } }
   @keyframes controls-arrive { from { opacity: 0; transform: translateY(-5px) scale(.985); } }
-  @keyframes max-thumb-pulse { to { box-shadow: 0 0 0 3px color-mix(in srgb, var(--effort-tone) 24%, transparent), 0 0 18px color-mix(in srgb, var(--effort-tone) 34%, transparent); } }
-  @keyframes ultra-slider-flow { to { background-position: -220% 0; } }
   @container (max-width: 500px) {
     .pane-header { padding-right: 9px; padding-left: 12px; gap: 7px; }
     .source-badge { width: 23px; padding: 0; justify-content: center; }
@@ -5006,5 +4956,4 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   }
   @media (max-height: 640px) { .conversation { padding-top: 17px; padding-bottom: 18px; }.pane-header { min-height: 56px; }.composer { padding-top: 9px; padding-bottom: 10px; } }
   @media (prefers-reduced-motion: reduce) { .session-pane, .latest-button, .status-badge.status-running i, .send-spinner, .plane-launch, .takeover-backdrop, .takeover-dialog, .writer-conflict-backdrop, .writer-conflict-dialog, .load-earlier-icon.loading, .agent-typing .typing-label, .agent-typing .typing-label.compacting, .composer-field.beam, .composer-field.beam::before, .composer-field.beam::after, .final-actions button.loading :global(.lume-icon) { animation: none; }.agent-typing .typing-label { color: #5a91b5; background: none; }.pane-header::after, .pane-actions button, .writer-conflict-dialog footer button, .changed-file, .changed-file > :global(.lume-icon:last-child), .changed-files-toggle > :global(.lume-icon:last-child), .composer-field, .composer, .composer.crossfade-out, .composer.crossfade-in, .composer button, .composer button :global(.lume-icon), .composer button :global(.send-plane-icon), .time-gutter time, .final-actions, .final-actions button { transition: none; } }
-  @media (prefers-reduced-motion: reduce) { .effort-field.max .effort-thumb, .effort-field.ultra .effort-rail, .effort-field.ultra .effort-progress { animation: none; }.effort-thumb, .effort-node, .effort-progress, .effort-field > span b.effort-pill { transition: none; } }
 </style>

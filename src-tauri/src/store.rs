@@ -775,7 +775,10 @@ impl Store {
 
     pub fn is_archivable_conversation_activity(activity: &SessionActivity) -> bool {
         Self::is_event_summary(activity)
-            || matches!(activity.kind.as_str(), "prompt" | "queued_prompt")
+            || activity.kind == "prompt"
+            // A message still waiting in the queue lives in the running queue, not in the history: when it
+            // goes it becomes a prompt under another id, and a copy kept from before would come back as queued.
+            || (activity.kind == "queued_prompt" && activity.status != "waiting")
             || (activity.kind == "message" && activity.status != "running")
             || matches!(activity.kind.as_str(), "plan" | "plan_document" | "warning" | "compact" | "connection" | "model_change")
             || (activity.kind == "tool"
@@ -2212,6 +2215,13 @@ mod tests {
     }
 
     #[test]
+    fn a_message_waiting_in_the_queue_is_not_kept_in_the_history() {
+        assert!(!Store::is_archivable_conversation_activity(&event("queued_prompt", "Queued prompt", "next", "waiting")));
+        assert!(Store::is_archivable_conversation_activity(&event("queued_prompt", "Queued prompt was not replayed", "next", "failed")));
+        assert!(Store::is_archivable_conversation_activity(&event("prompt", "Prompt sent by Lume", "next", "completed")));
+    }
+
+    #[test]
     fn goal_tools_and_chat_messages_keep_their_own_archive_rules() {
         assert!(!Store::is_event_summary(&event("tool", "update_goal", "x", "completed")));
         assert!(Store::is_archivable_conversation_activity(&event("tool", "update_goal", "x", "completed")));
@@ -2271,6 +2281,7 @@ mod tests {
             prompt_token_usage: Vec::new(),
             forked_from: None,
             remote: None,
+            parent_session_id: None,
         };
         store.save_session(&session).expect("salva a sessão");
         let loaded = store.load_sessions().expect("carrega as sessões");
@@ -2863,6 +2874,7 @@ mod tests {
             prompt_token_usage: Vec::new(),
             forked_from: None,
             remote: None,
+            parent_session_id: None,
         };
         store.save_session(&session).expect("save");
 
@@ -2954,6 +2966,7 @@ mod tests {
             prompt_token_usage: Vec::new(),
             forked_from: None,
             remote: None,
+            parent_session_id: None,
         };
         store.save_session(&session).expect("save session");
 

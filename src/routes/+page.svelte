@@ -207,7 +207,13 @@
   let startupChooserOpen = $state(false);
   let view = $state<View>("sessions");
   let sessions = $state<AgentSession[]>(isTauri ? [] : structuredClone(demoSessions));
-  let visibleAgentSessions = $derived(sessions.filter((session) => !isUnidentifiedCodexCli(session)));
+  // An agent another agent started from its shell is shown under that one in the Workspace, not here, unless it asks for a permission.
+  let visibleAgentSessions = $derived.by(() => {
+    const ids = new Set(sessions.map((session) => session.id));
+    return sessions.filter((session) => !isUnidentifiedCodexCli(session)
+      && !(session.parentSessionId && session.parentSessionId !== session.id && ids.has(session.parentSessionId)
+        && session.status !== "permission_required" && !session.pendingPermission && !session.pendingQuestion));
+  });
   let preferences = $state<Preferences>({ ...defaultPreferences });
   let monitors = $state<MonitorOption[]>([]);
   let integrations = $state<IntegrationStatus[]>([]);
@@ -1444,9 +1450,21 @@
     return double;
   }
 
+  // In the XWayland fallback the window manager moves the Orb itself. Asking it to activate the
+  // window at the same moment disturbs that move, and the closed Orb usually has no focus, so it
+  // would ask on every press. There the focus request waits until the drag or click is over.
+  function defersFocusForDrag(event: PointerEvent) {
+    if (displayBackend !== "xwayland-fallback" || event.button !== 0) return false;
+    const target = event.target as Element | null;
+    if (!target?.closest) return false;
+    if (target.closest(".lume-orb")) return true;
+    return Boolean(target.closest(".panel-header"))
+      && !target.closest("button, input, select, textarea, .system-banner-stack");
+  }
+
   function beginOverlayDrag(event: PointerEvent, compact = false) {
     if (!isTauri || !overlayReady || event.button !== 0 || morphing) return;
-    bringOverlayToFront();
+    if (!defersFocusForDrag(event)) bringOverlayToFront();
     if (!compact && (event.target as HTMLElement).closest("button, input, select, textarea, .system-banner-stack")) {
       return;
     }
@@ -1468,7 +1486,9 @@
         });
       return;
     }
-    if (displayBackend === "wayland-layer-shell") {
+    // Layer Shell and XWayland (GNOME) are dragged by the app following the real cursor: the page's own
+    // pointer positions arrive late there while the window moves, so the Orb would slip behind the mouse.
+    if (displayBackend === "wayland-layer-shell" || displayBackend === "xwayland-fallback") {
       interruptOrbSettlement();
       const targetSize = compact ? compactSize : currentExpandedSize();
       const maxX = Math.max(
@@ -1530,7 +1550,8 @@
   }
 
   // The listener must not pass its event as `force`.
-  function focusOverlayOnPointerDown() {
+  function focusOverlayOnPointerDown(event: PointerEvent) {
+    if (defersFocusForDrag(event)) return;
     void bringOverlayToFront();
   }
 
@@ -1647,6 +1668,7 @@
   async function handleLayerDragEnd(payload: { x: number; y: number; moved: boolean; cancelled: boolean }) {
     const completed = layerDragSession;
     layerDragSession = null;
+    if (displayBackend === "xwayland-fallback") void bringOverlayToFront();
     if (!completed) {
       dragging = false;
       return;

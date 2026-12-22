@@ -21,6 +21,7 @@ const effortNames: Record<string, [string, string]> = {
   none: ["None", "Nenhum"], minimal: ["Minimal", "Mínimo"], "extra-low": ["Extra low", "Muito baixo"],
   low: ["Low", "Baixo"], medium: ["Medium", "Médio"],
   high: ["High", "Alto"], xhigh: ["Extra high", "Muito alto"], max: ["Max", "Máximo"],
+  ultra: ["Ultra", "Ultra"], ultracode: ["Ultracode", "Ultracode"],
 };
 
 /** A reasoning effort as the person reads it ("xhigh" is "Muito alto"). */

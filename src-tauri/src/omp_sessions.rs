@@ -755,6 +755,7 @@ fn event_for(file: &ObservedFile, event: HookEventKind) -> HookEvent {
             .filter_map(|child| child.activity.clone())
             .collect(),
         wait_for_decision: false,
+        parent_native_session_id: None,
     }
 }
 

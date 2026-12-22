@@ -26,6 +26,7 @@
   import ThinkingOrb from "$lib/ThinkingOrb.svelte";
   import LumeLogo from "$lib/LumeLogo.svelte";
   import LumeMascot from "$lib/LumeMascot.svelte";
+  import EffortSlider from "$lib/EffortSlider.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
   import McpAddDialog from "$lib/McpAddDialog.svelte";
   import McpPanelList from "$lib/McpPanelList.svelte";
@@ -2623,13 +2624,16 @@
     return Math.max(0, effortValues().indexOf(currentEffort()));
   }
 
-  function chooseEffortIndex(event: Event) {
-    const values = effortValues();
-    const index = Number((event.currentTarget as HTMLInputElement).value);
-    const effort = values[Math.max(0, Math.min(values.length - 1, index))] ?? "";
+  function pickEffort(effort: string) {
     if (session?.agent === "claude_code") claudeEffort = effort;
     else selectedEffort = effort;
   }
+
+  function recommendedEffort() {
+    if (session?.agent === "claude_code") return claudeModels.find((option) => option.model === claudeModel)?.defaultReasoningEffort ?? "";
+    return currentModelOption()?.defaultReasoningEffort ?? "";
+  }
+
 
   function effortLabel(value = currentEffort()) {
     return value || tr("Default", "Padrão");
@@ -3995,16 +3999,9 @@
               {@render permissionSection()}
               {@render fastModeSection()}
               {#if effortValues().length}
-              <section class="model-settings-section">
-                <span class="model-settings-label">{tr("Reasoning effort", "Nível de raciocínio")}<b>{effortLabel()}</b></span>
-                <div class="effort-slider">
-                  <input aria-label={tr("Reasoning effort", "Nível de raciocínio")} type="range" min="0" max={Math.max(0, effortValues().length - 1)} step="1" value={currentEffortIndex()} oninput={chooseEffortIndex} />
-                  <div class="effort-scale" aria-hidden="true">
-                    {#each effortValues() as effort (effort || "default")}
-                      <span class:active={currentEffort() === effort}>{effortLabel(effort)}</span>
-                    {/each}
-                  </div>
-                </div>
+              <section class="model-settings-section effort-host">
+                <EffortSlider efforts={effortValues()} value={currentEffort()} {language} label={tr("Reasoning effort", "Nível de raciocínio")}
+                  recommended={recommendedEffort()} labelFor={effortLabel} oninput={pickEffort} />
               </section>
               {/if}
             {:else if session.agent === "antigravity" && !modelSettings}
@@ -4034,16 +4031,9 @@
                 </section>
               {/if}
               {#if effortValues().length}
-                <section class="model-settings-section">
-                  <span class="model-settings-label">{tr("Reasoning effort", "Nível de raciocínio")}<b>{effortLabel()}</b></span>
-                  <div class="effort-slider">
-                    <input aria-label={tr("Reasoning effort", "Nível de raciocínio")} type="range" min="0" max={Math.max(0, effortValues().length - 1)} step="1" value={currentEffortIndex()} oninput={chooseEffortIndex} />
-                    <div class="effort-scale" aria-hidden="true">
-                      {#each effortValues() as effort (effort || "default")}
-                        <span class:active={currentEffort() === effort}>{effortLabel(effort)}</span>
-                      {/each}
-                    </div>
-                  </div>
+                <section class="model-settings-section effort-host">
+                  <EffortSlider efforts={effortValues()} value={currentEffort()} {language} label={tr("Reasoning effort", "Nível de raciocínio")}
+                    recommended={recommendedEffort()} labelFor={effortLabel} oninput={pickEffort} />
                 </section>
               {/if}
             {/if}
@@ -4805,6 +4795,7 @@
   .model-settings-icon { width: 31px; height: 31px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 9px; color: #397a5c; background: rgba(57, 122, 92, 0.09); }
   .model-settings-icon svg { width: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
   .model-settings-section { min-height: 0; display: grid; gap: 6px; }
+  .effort-host { --workspace-muted: var(--lume-ink-muted-light, #63746b); --workspace-strong: var(--lume-ink-strong-light, #243a30); --workspace-line: var(--lume-line-light, #c4d2c7); }
   .model-settings-section:first-of-type { overflow: hidden; }
   .fast-mode-setting { min-height: 48px; padding: 7px 9px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border: 1px solid rgba(68, 126, 96, .13); border-radius: 10px; background: linear-gradient(110deg, rgba(58, 145, 99, .055), rgba(63, 108, 87, .025)); }
   .fast-mode-setting > div { min-width: 0; display: grid; gap: 3px; }
@@ -4828,12 +4819,6 @@
   .model-options button > span { min-width: 0; display: flex; align-items: center; gap: 5px; }
   .model-options button strong { min-width: 0; overflow: hidden; color: #40564b; font-size: var(--chat-small-font-size); text-overflow: ellipsis; white-space: nowrap; }
   .model-options button small { padding: 2px 4px; border-radius: 4px; color: #4c8067; background: rgba(63, 137, 101, 0.09); font: 750 var(--chat-tiny-font-size) var(--lume-font-ui, Inter, sans-serif); }
-  .effort-slider { display: grid; gap: 5px; }
-  .effort-slider input { width: 100%; height: 16px; margin: 0; accent-color: #3d8b64; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-  .effort-slider input:focus:not(:focus-visible) { outline: none; box-shadow: none; }
-  .effort-scale { display: flex; align-items: center; justify-content: space-between; gap: 3px; }
-  .effort-scale span { min-width: 0; color: #93a098; font: 650 max(10px, calc(var(--chat-tiny-font-size) - 1px)) var(--lume-font-ui, Inter, sans-serif); text-transform: capitalize; transition: color 140ms ease, transform 140ms ease; }
-  .effort-scale span.active { color: #397d5d; font-weight: 820; transform: translateY(-1px); }
   .model-settings-loading { min-height: 110px; place-content: center; color: #718078; font: 650 var(--chat-small-font-size) var(--lume-font-ui, Inter, sans-serif); }
   .model-settings-loading span { width: 16px; height: 16px; margin: 0 auto 4px; border: 2px solid rgba(61, 128, 99, 0.18); border-top-color: #3d8063; border-radius: 50%; animation: model-spin 0.8s linear infinite; }
   .model-pending-note { margin: 0; padding: 7px 9px; border-radius: 8px; color: #7b673e; background: rgba(190, 143, 62, .1); font: 650 var(--chat-tiny-font-size)/1.4 var(--lume-font-ui, Inter, sans-serif); }
@@ -5122,6 +5107,7 @@
   .terminal-window.dark .terminate-dialog p { color: #a7b7af; }
   .terminal-window.dark .terminate-dialog button:not(.danger) { color: #afbeb7; border-color: rgba(205, 222, 213, 0.13); }
   .terminal-window.dark .model-settings-dialog { border-color: rgba(133, 188, 161, 0.16); }
+  .terminal-window.dark .effort-host { --workspace-muted: var(--lume-ink-muted-dark, #a8b9ae); --workspace-strong: var(--lume-ink-strong-dark, #e9f2eb); --workspace-line: var(--lume-line-dark, #344339); }
   .terminal-window.dark .model-settings-dialog > header strong,
   .terminal-window.dark .model-options button strong { color: #d0e1d8; }
   .terminal-window.dark .model-settings-icon { color: #8ed0b0; background: rgba(99, 181, 141, 0.1); }
@@ -5134,8 +5120,6 @@
   .terminal-window.dark .model-settings-error { color: #e0a39d; border-color: rgba(211, 128, 121, 0.19); background: rgba(211, 128, 121, 0.08); }
   .terminal-window.dark .model-settings-error > button { color: #e0a39d; border-color: rgba(211, 128, 121, 0.22); background: rgba(211, 128, 121, 0.07); }
   .terminal-window.dark .model-settings-label b { color: #8fd0af; background: rgba(91, 177, 136, 0.1); }
-  .terminal-window.dark .effort-scale span { color: #71847a; }
-  .terminal-window.dark .effort-scale span.active { color: #8fd0af; }
   .terminal-window.dark .claude-model-settings > small { color: #91a299; }
   .terminal-window.dark .model-pending-note { color: #d5ba83; background: rgba(195, 145, 61, .11); }
   .terminal-window.dark .terminate-dialog .model-options > button { border-color: rgba(205, 222, 213, 0.08); background: rgba(213, 233, 223, 0.025); }

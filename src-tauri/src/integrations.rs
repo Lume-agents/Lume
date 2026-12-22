@@ -665,6 +665,25 @@ pub fn claude_registered_pids(session_id: &str) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+/// The conversation Claude's registry says a process holds.
+pub fn claude_registered_session(pid: u32) -> Option<String> {
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
+    claude_registered_session_in(&PathBuf::from(home).join(".claude/sessions"), pid)
+}
+
+fn claude_registered_session_in(directory: &Path, pid: u32) -> Option<String> {
+    let text = fs::read_to_string(directory.join(format!("{pid}.json"))).ok()?;
+    let record = serde_json::from_str::<Value>(&text).ok()?;
+    if record.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)) {
+        return None;
+    }
+    record
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 fn claude_registered_pids_in(directory: &Path, session_id: &str) -> Vec<u32> {
     let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
@@ -3956,6 +3975,19 @@ pub(crate) fn code_command() -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_registry_names_the_conversation_a_process_holds() {
+        let directory = std::env::temp_dir().join(format!("lume-claude-registry-session-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("261682.json"), r#"{"pid":261682,"sessionId":"3a799a1f","cwd":"/tmp"}"#).unwrap();
+        fs::write(directory.join("7.json"), r#"{"pid":8,"sessionId":"reused"}"#).unwrap();
+        assert_eq!(claude_registered_session_in(&directory, 261682).as_deref(), Some("3a799a1f"));
+        assert_eq!(claude_registered_session_in(&directory, 7), None, "a record of another process is not this one's");
+        assert_eq!(claude_registered_session_in(&directory, 9), None);
+        let _ = fs::remove_dir_all(&directory);
+    }
 
     fn decoded_or_raw_command(command: &str) -> String {
         decode_powershell_command(command).unwrap_or_else(|| command.to_string())

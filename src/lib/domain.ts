@@ -108,6 +108,8 @@ export interface AgentSession {
   forkedFrom?: string;
   /** Set for a session that runs on another computer paired through the Relay. */
   remote?: { computerId: string; computer: string; canPrompt: boolean; canInterrupt: boolean };
+  /** The Lume session whose agent started this one from its shell (a test run, a script calling an agent). */
+  parentSessionId?: string;
 }
 
 export interface PromptTokenUsage {
@@ -344,6 +346,8 @@ export interface Preferences {
   workflowSettings: WorkflowSettings;
   composerTriggers: ComposerTriggers;
   confirmChatHandoffs: boolean;
+  /** Which Lume mascot the interface draws. */
+  mascot?: "classic" | "new";
   contextCompaction: ContextCompactionSettings;
   globalShortcut: string;
   openShortcut: string;

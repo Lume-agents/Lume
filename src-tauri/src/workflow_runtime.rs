@@ -387,6 +387,9 @@ impl WorkflowRuntime {
             .get_mut(workflow_id)
             .filter(|active| active.run.id == snapshot.run.id)
             .ok_or_else(|| "The workflow run changed while advancing".to_string())?;
+        let Some(paused) = sent_while(snapshot.run.status, active.run.status) else {
+            return Ok(active.run.clone());
+        };
         let now = now_millis();
         let target_run = active
             .run
@@ -417,6 +420,9 @@ impl WorkflowRuntime {
             &format!("{} started", role_label(target)),
             now,
         );
+        if paused {
+            stay_paused(active);
+        }
         persist_active(state, active)?;
         let run = active.run.clone();
         drop(runs);
@@ -551,6 +557,9 @@ impl WorkflowRuntime {
             .get_mut(workflow_id)
             .filter(|active| active.run.id == snapshot.run.id)
             .ok_or_else(|| "The workflow run changed while retrying".to_string())?;
+        let Some(paused) = sent_while(snapshot.run.status, active.run.status) else {
+            return Ok(active.run.clone());
+        };
         let now = now_millis();
         let step_run = active
             .run
@@ -578,6 +587,9 @@ impl WorkflowRuntime {
             &format!("{} retried", role_label(step)),
             now,
         );
+        if paused {
+            stay_paused(active);
+        }
         persist_active(state, active)?;
         let run = active.run.clone();
         drop(runs);
@@ -900,6 +912,9 @@ impl WorkflowRuntime {
             .get_mut(workflow_id)
             .filter(|active| active.run.id == snapshot.run.id)
             .ok_or_else(|| "The workflow run changed while answering".to_string())?;
+        let Some(paused) = sent_while(snapshot.run.status, active.run.status) else {
+            return Ok(active.run.clone());
+        };
         let now = now_millis();
         start_step(active, &target.id, prompt, baseline, now)?;
         // The orchestrator still owes the step that asked first an answer; otherwise the doubt is closed.
@@ -915,6 +930,9 @@ impl WorkflowRuntime {
             "The user answered the question",
             now,
         );
+        if paused {
+            stay_paused(active);
+        }
         persist_active(state, active)?;
         let run = active.run.clone();
         drop(runs);
@@ -995,6 +1013,9 @@ impl WorkflowRuntime {
             .get_mut(workflow_id)
             .filter(|active| active.run.id == snapshot.run.id)
             .ok_or_else(|| "The workflow run changed while routing a question".to_string())?;
+        let Some(paused) = sent_while(snapshot.run.status, active.run.status) else {
+            return Ok(active.run.clone());
+        };
         let now = now_millis();
         start_step(active, &target.id, prompt, baseline, now)?;
         active.run.transition_count = active.run.transition_count.saturating_add(1);
@@ -1009,6 +1030,9 @@ impl WorkflowRuntime {
             &format!("{} started", role_label(target)),
             now,
         );
+        if paused {
+            stay_paused(active);
+        }
         persist_active(state, active)?;
         let run = active.run.clone();
         drop(runs);
@@ -1798,6 +1822,21 @@ fn set_step_status(active: &mut ActiveWorkflowRun, step_id: &str, status: Workfl
     }
 }
 
+/// Sending a prompt takes seconds, and the user may stop the run meanwhile. None when they moved it on
+/// (cancelled it, skipped the step): the step must not start then. Otherwise, whether they paused it.
+fn sent_while(before: WorkflowRunStatus, now: WorkflowRunStatus) -> Option<bool> {
+    if now == before {
+        return Some(false);
+    }
+    (now == WorkflowRunStatus::Paused).then_some(true)
+}
+
+/// The step started, but the run stays paused as the user left it: resuming finds the step running.
+fn stay_paused(active: &mut ActiveWorkflowRun) {
+    active.paused_from = Some(WorkflowRunStatus::Running);
+    active.run.status = WorkflowRunStatus::Paused;
+}
+
 /// Marks a step as running a prompt Lume just sent it.
 fn start_step(
     active: &mut ActiveWorkflowRun,
@@ -2160,6 +2199,27 @@ mod tests {
         assert_eq!(active.run.status, WorkflowRunStatus::WaitingForApproval);
         assert_eq!(active.run.pending_connection_id.as_deref(), Some("one-two"));
         assert!(!active.run.handoff_approved);
+    }
+
+    #[test]
+    fn stopping_a_run_while_its_next_prompt_is_sent_is_respected() {
+        use WorkflowRunStatus::{Cancelled, Failed, Paused, Ready};
+        assert_eq!(sent_while(Ready, Ready), Some(false));
+        assert_eq!(sent_while(Ready, Cancelled), None);
+        assert_eq!(sent_while(Failed, Ready), None, "the step being retried was skipped");
+        assert_eq!(sent_while(Ready, Paused), Some(true));
+
+        let group = WorkflowGroupDefinition {
+            id: "workflow".into(),
+            terminal_group_id: "terminals".into(),
+            steps: vec![step("one"), step("two")],
+            connections: vec![connection("one", "two")],
+        };
+        let mut active = active_run(group, "one");
+        start_step(&mut active, "two", "Go".into(), HashSet::new(), 42).expect("step");
+        stay_paused(&mut active);
+        assert_eq!(active.run.status, Paused);
+        assert_eq!(status_after_pause(&active), WorkflowRunStatus::Running, "resuming follows the step that started");
     }
 
     #[test]

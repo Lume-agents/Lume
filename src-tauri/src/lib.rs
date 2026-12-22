@@ -719,14 +719,14 @@ async fn toggle_scheduled_task(
 ) -> Result<ScheduledTask, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut task = state
-            .scheduled_task(&task_id)?
-            .ok_or_else(|| "Scheduled task not found".to_string())?;
         let now = state::now_millis();
-        task.enabled = enabled;
-        task.updated_at = now;
-        task.next_run_at = scheduler::compute_next_run_at(&task, now);
-        state.save_scheduled_task(&task)?;
+        let task = state
+            .update_scheduled_task(&task_id, |task| {
+                task.enabled = enabled;
+                task.updated_at = now;
+                task.next_run_at = scheduler::compute_next_run_at(task, now);
+            })?
+            .ok_or_else(|| "Scheduled task not found".to_string())?;
         let _ = app.emit("lume://scheduled-tasks-changed", &task);
         Ok(task)
     })

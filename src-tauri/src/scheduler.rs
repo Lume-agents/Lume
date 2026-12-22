@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
@@ -70,13 +70,19 @@ impl SchedulerRuntime {
         let Ok(tasks) = state.list_scheduled_tasks() else {
             return;
         };
-        for mut task in tasks {
-            if task.enabled && task.next_run_at.is_none() {
-                task.next_run_at = compute_next_run_at(&task, now);
-                if task.next_run_at.is_none() && task.schedule_kind == ScheduleKind::Once {
-                    task.enabled = false;
-                }
-                let _ = state.save_scheduled_task(&task);
+        for task in tasks {
+            // A time still ahead is worked out again: the clock may have changed since it was saved.
+            // One already past stays, so a run missed while Lume was closed still happens.
+            let follows_clock = matches!(task.schedule_kind, ScheduleKind::Daily | ScheduleKind::Weekly)
+                && task.next_run_at.is_some_and(|next_at| next_at > now)
+                && task.next_run_at != compute_next_run_at(&task, now);
+            if task.enabled && (task.next_run_at.is_none() || follows_clock) {
+                let _ = state.update_scheduled_task(&task.id, |task| {
+                    task.next_run_at = compute_next_run_at(task, now);
+                    if task.next_run_at.is_none() && task.schedule_kind == ScheduleKind::Once {
+                        task.enabled = false;
+                    }
+                });
             }
         }
     }
@@ -152,18 +158,24 @@ impl SchedulerRuntime {
         let mut task = state
             .scheduled_task(task_id)?
             .ok_or_else(|| "Scheduled task not found".to_string())?;
+        if !manual && !task.enabled {
+            return Err("This automation is turned off".into());
+        }
         let started_at = now_millis();
 
         // Advance the schedule immediately so a crash or restart cannot fire duplicate runs.
         if !manual {
-            if task.schedule_kind == ScheduleKind::Once {
-                task.enabled = false;
-                task.next_run_at = None;
-            } else {
-                task.next_run_at = compute_next_run_at(&task, started_at);
-            }
-            task.updated_at = started_at;
-            let _ = state.save_scheduled_task(&task);
+            task = state
+                .update_scheduled_task(task_id, |task| {
+                    if task.schedule_kind == ScheduleKind::Once {
+                        task.enabled = false;
+                        task.next_run_at = None;
+                    } else {
+                        task.next_run_at = compute_next_run_at(task, started_at);
+                    }
+                    task.updated_at = started_at;
+                })?
+                .ok_or_else(|| "Scheduled task not found".to_string())?;
         }
 
         let dispatch = dispatch_task(app, state, bridge, browser, &task);
@@ -173,14 +185,7 @@ impl SchedulerRuntime {
             Err(error) => ("failed".to_string(), error, task.session_id.clone()),
         };
 
-        task.last_run_at = Some(started_at);
-        task.last_run_status = Some(status.clone());
-        task.last_run_summary = Some(summary.clone());
-        if session_id.is_some() {
-            task.last_session_id = session_id.clone();
-        }
-        task.updated_at = finished_at;
-        let _ = state.save_scheduled_task(&task);
+        let kept = record_outcome(state, task_id, started_at, finished_at, &status, &summary, session_id.as_deref());
 
         let run = ScheduledTaskRun {
             id: format!("run-{}-{started_at}", task.id),
@@ -192,7 +197,10 @@ impl SchedulerRuntime {
             started_at,
             finished_at,
         };
-        let _ = state.record_scheduled_task_run(&run);
+        // Deleted while it ran: its history went with it.
+        if kept {
+            let _ = state.record_scheduled_task_run(&run);
+        }
         let _ = app.emit("lume://scheduled-tasks-changed", &run);
 
         if task.notify_desktop {
@@ -234,6 +242,28 @@ impl SchedulerRuntime {
 
         Ok(run)
     }
+}
+
+/// Writes how a run went on the automation as it is now. False when it was deleted meanwhile.
+fn record_outcome(
+    state: &AppState,
+    task_id: &str,
+    started_at: i64,
+    finished_at: i64,
+    status: &str,
+    summary: &str,
+    session_id: Option<&str>,
+) -> bool {
+    let updated = state.update_scheduled_task(task_id, |task| {
+        task.last_run_at = Some(started_at);
+        task.last_run_status = Some(status.to_string());
+        task.last_run_summary = Some(summary.to_string());
+        if let Some(session_id) = session_id {
+            task.last_session_id = Some(session_id.to_string());
+        }
+        task.updated_at = finished_at;
+    });
+    !matches!(updated, Ok(None))
 }
 
 fn dispatch_task(
@@ -464,7 +494,12 @@ pub fn normalize_task_for_save(
 }
 
 /// Computes the next UTC epoch millisecond timestamp strictly after `now_ms`.
+/// The next run by this computer's clock, daylight saving included.
 pub fn compute_next_run_at(task: &ScheduledTask, now_ms: i64) -> Option<i64> {
+    compute_next_run_in(task, now_ms, &Local)
+}
+
+fn compute_next_run_in<Tz: TimeZone>(task: &ScheduledTask, now_ms: i64, tz: &Tz) -> Option<i64> {
     if !task.enabled {
         return None;
     }
@@ -479,13 +514,7 @@ pub fn compute_next_run_at(task: &ScheduledTask, now_ms: i64) -> Option<i64> {
         ScheduleKind::Once => task.run_at.filter(|&target| target > now_ms),
         ScheduleKind::Daily => {
             let (hour, minute) = parse_hh_mm(task.time_of_day.as_deref().unwrap_or("09:00"))?;
-            next_wall_clock_occurrence(
-                now_ms,
-                task.timezone_offset_minutes,
-                hour,
-                minute,
-                &[1, 2, 3, 4, 5, 6, 7],
-            )
+            next_wall_clock_occurrence(now_ms, tz, hour, minute, &[1, 2, 3, 4, 5, 6, 7])
         }
         ScheduleKind::Weekly => {
             let (hour, minute) = parse_hh_mm(task.time_of_day.as_deref().unwrap_or("09:00"))?;
@@ -494,22 +523,28 @@ pub fn compute_next_run_at(task: &ScheduledTask, now_ms: i64) -> Option<i64> {
             } else {
                 task.weekdays.clone()
             };
-            next_wall_clock_occurrence(now_ms, task.timezone_offset_minutes, hour, minute, &days)
+            next_wall_clock_occurrence(now_ms, tz, hour, minute, &days)
         }
     }
 }
 
-fn next_wall_clock_occurrence(
+/// The first moment of `date` whose clock reads `time`. When the clock jumps over it (daylight saving
+/// starts), the first moment after the jump; when it happens twice, the first one.
+fn wall_clock_moment<Tz: TimeZone>(tz: &Tz, date: NaiveDate, time: NaiveTime) -> Option<DateTime<Tz>> {
+    let wanted = date.and_time(time);
+    (0..=12)
+        .find_map(|quarter| tz.from_local_datetime(&(wanted + chrono::Duration::minutes(15 * quarter))).earliest())
+}
+
+fn next_wall_clock_occurrence<Tz: TimeZone>(
     now_ms: i64,
-    offset_minutes: i32,
+    tz: &Tz,
     hour: u32,
     minute: u32,
     allowed_weekdays: &[u8],
 ) -> Option<i64> {
-    let offset_secs = offset_minutes.clamp(-14 * 60, 14 * 60) * 60;
-    let tz = FixedOffset::east_opt(offset_secs)?;
     let now_utc = Utc.timestamp_millis_opt(now_ms).single()?;
-    let now_local = now_utc.with_timezone(&tz);
+    let now_local = now_utc.with_timezone(tz);
     let base_date = now_local.date_naive();
     let target_time = NaiveTime::from_hms_opt(hour, minute, 0)?;
 
@@ -519,9 +554,7 @@ fn next_wall_clock_occurrence(
         if !allowed_weekdays.contains(&iso_weekday) {
             continue;
         }
-        let naive = candidate_date.and_time(target_time);
-        let local_dt = tz.from_local_datetime(&naive).single()?;
-        let candidate_ms = local_dt.timestamp_millis();
+        let candidate_ms = wall_clock_moment(tz, candidate_date, target_time)?.timestamp_millis();
         if candidate_ms > now_ms {
             return Some(candidate_ms);
         }
@@ -543,6 +576,77 @@ fn parse_hh_mm(input: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{FixedOffset, MappedLocalTime, NaiveDateTime};
+
+    /// Lisbon in 2027: one hour ahead of UTC from March 28 to October 31, changing at 01:00 UTC.
+    #[derive(Clone, Copy, Debug)]
+    struct Lisbon;
+
+    impl TimeZone for Lisbon {
+        type Offset = FixedOffset;
+
+        fn from_offset(_: &FixedOffset) -> Self {
+            Self
+        }
+        fn offset_from_local_date(&self, _: &NaiveDate) -> MappedLocalTime<FixedOffset> {
+            unreachable!()
+        }
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> MappedLocalTime<FixedOffset> {
+            let fits = |hours: i64| {
+                let offset = self.offset_from_utc_datetime(&(*local - chrono::Duration::hours(hours)));
+                (i64::from(offset.local_minus_utc()) == hours * 3600).then_some(offset)
+            };
+            match (fits(1), fits(0)) {
+                (Some(first), Some(second)) => MappedLocalTime::Ambiguous(first, second),
+                (Some(only), None) | (None, Some(only)) => MappedLocalTime::Single(only),
+                (None, None) => MappedLocalTime::None,
+            }
+        }
+        fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
+            unreachable!()
+        }
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+            let at = |iso: &str| utc_ms(iso);
+            let now = utc.and_utc().timestamp_millis();
+            let summer = (at("2027-03-28T01:00:00Z")..at("2027-10-31T01:00:00Z")).contains(&now);
+            FixedOffset::east_opt(if summer { 3600 } else { 0 }).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_daily_run_keeps_its_time_when_the_clock_changes() {
+        let at = |time: &str| ScheduledTask {
+            enabled: true,
+            schedule_kind: ScheduleKind::Daily,
+            time_of_day: Some(time.into()),
+            ..Default::default()
+        };
+        let next = |time: &str, now: &str| compute_next_run_in(&at(time), utc_ms(now), &Lisbon);
+        assert_eq!(next("09:00", "2027-03-27T12:00:00Z"), Some(utc_ms("2027-03-28T08:00:00Z")), "the night the clock changes");
+        assert_eq!(next("09:00", "2027-04-05T00:00:00Z"), Some(utc_ms("2027-04-05T08:00:00Z")));
+        assert_eq!(next("09:00", "2027-10-30T12:00:00Z"), Some(utc_ms("2027-10-31T09:00:00Z")));
+        // 01:30 does not exist on March 28 and happens twice on October 31.
+        assert_eq!(next("01:30", "2027-03-27T12:00:00Z"), Some(utc_ms("2027-03-28T01:00:00Z")));
+        assert_eq!(next("01:30", "2027-10-30T12:00:00Z"), Some(utc_ms("2027-10-31T00:30:00Z")));
+        assert_eq!(next("01:30", "2027-10-31T00:30:00Z"), Some(utc_ms("2027-11-01T01:30:00Z")), "once a day, not twice");
+    }
+
+    #[test]
+    fn a_run_never_brings_back_an_automation_changed_while_it_ran() {
+        let state = AppState::new(std::path::Path::new(":memory:")).unwrap();
+        let task = ScheduledTask { id: "t".into(), name: "Old name".into(), enabled: true, next_run_at: Some(9), ..Default::default() };
+        state.save_scheduled_task(&task).unwrap();
+        // Edited and turned off while the run was going.
+        state.save_scheduled_task(&ScheduledTask { name: "New name".into(), enabled: false, next_run_at: None, ..task }).unwrap();
+        assert!(record_outcome(&state, "t", 1, 2, "triggered", "Done", Some("s")));
+        let saved = state.scheduled_task("t").unwrap().unwrap();
+        assert_eq!((saved.name.as_str(), saved.enabled, saved.next_run_at), ("New name", false, None));
+        assert_eq!((saved.last_run_at, saved.last_run_status.as_deref(), saved.last_session_id.as_deref()), (Some(1), Some("triggered"), Some("s")));
+        // Deleted while the run was going.
+        state.delete_scheduled_task("t").unwrap();
+        assert!(!record_outcome(&state, "t", 1, 2, "triggered", "Done", None));
+        assert!(state.scheduled_task("t").unwrap().is_none());
+    }
 
     fn utc_ms(iso: &str) -> i64 {
         chrono::DateTime::parse_from_rfc3339(iso)
@@ -576,19 +680,19 @@ mod tests {
             enabled: true,
             schedule_kind: ScheduleKind::Daily,
             time_of_day: Some("09:00".into()),
-            timezone_offset_minutes: -180,
             ..Default::default()
         };
+        let brt = FixedOffset::west_opt(3 * 3600).unwrap();
         // Next run is same day 09:00 BRT == 12:00 UTC
         assert_eq!(
-            compute_next_run_at(&task, morning_brt),
+            compute_next_run_in(&task, morning_brt, &brt),
             Some(utc_ms("2026-12-17T12:00:00Z"))
         );
 
         // At 12:00 UTC (exact 09:00 BRT), next run moves to tomorrow 09:00 BRT
         let exact_time = utc_ms("2026-12-17T12:00:00Z");
         assert_eq!(
-            compute_next_run_at(&task, exact_time),
+            compute_next_run_in(&task, exact_time, &brt),
             Some(utc_ms("2026-12-18T12:00:00Z"))
         );
     }
@@ -602,12 +706,11 @@ mod tests {
             schedule_kind: ScheduleKind::Weekly,
             time_of_day: Some("09:00".into()),
             weekdays: vec![1, 3, 5], // Mon, Wed, Fri
-            timezone_offset_minutes: 0,
             ..Default::default()
         };
         // Friday 09:00 already passed -> next is Monday 2026-12-21 09:00 UTC
         assert_eq!(
-            compute_next_run_at(&task, friday),
+            compute_next_run_in(&task, friday, &Utc),
             Some(utc_ms("2026-12-21T09:00:00Z"))
         );
     }

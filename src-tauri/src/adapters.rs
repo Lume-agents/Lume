@@ -802,8 +802,9 @@ fn hook_activity(
         });
     }
 
+    // A tool with nothing to name (`{}`, `{"task_id":…}`) goes by its own name, never by its raw input.
     let resource = input
-        .and_then(resource_from_input)
+        .and_then(named_resource)
         .unwrap_or_else(|| tool_name.clone());
     let lower_tool = tool_name.to_lowercase();
     let is_todo_tool = lower_tool.contains("todo");
@@ -832,7 +833,9 @@ fn hook_activity(
         "tool"
     };
     let result = response_value.and_then(|value| serde_json::to_string_pretty(value).ok());
-    let input_detail = input.and_then(|value| serde_json::to_string_pretty(value).ok());
+    let input_detail = input
+        .filter(|value| !value.as_object().is_some_and(serde_json::Map::is_empty))
+        .and_then(|value| serde_json::to_string_pretty(value).ok());
     // Claude's edit tools report a structured patch or the old and new strings, never a diff:
     // build one so the review center can show the changed lines.
     let file_diff = (kind == "file")
@@ -868,7 +871,7 @@ fn hook_activity(
     };
     let files = if kind == "file" {
         input
-            .and_then(resource_from_input)
+            .and_then(named_resource)
             .into_iter()
             .collect::<Vec<_>>()
     } else {
@@ -2210,11 +2213,17 @@ pub(crate) fn permission_request(provider: &str, raw: &Value, session_id: &str) 
     }
 }
 
+/// What a tool acts on, or its whole input when no field names it.
 fn resource_from_input(input: &Value) -> Option<String> {
+    named_resource(input).or_else(|| serde_json::to_string(input).ok())
+}
+
+fn named_resource(input: &Value) -> Option<String> {
     for key in [
         "command",
         "CommandLine",
         "file_path",
+        "notebook_path",
         "Path",
         "TargetFile",
         "AbsolutePath",
@@ -2230,7 +2239,7 @@ fn resource_from_input(input: &Value) -> Option<String> {
             return Some(value.to_string());
         }
     }
-    serde_json::to_string(input).ok()
+    None
 }
 
 fn risk_for(tool: &str, resource: &str) -> &'static str {
@@ -3704,6 +3713,25 @@ fn truncate(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_is_titled_by_what_it_acts_on_or_by_its_name() {
+        let show = |name: &str, input: Value| {
+            let raw = json!({ "tool_name": name, "tool_use_id": "1", "tool_input": input });
+            let activity = hook_activity("claude", "PreToolUse", &raw, "s", None).unwrap();
+            (activity.kind, activity.title, activity.detail.is_some(), activity.files)
+        };
+        let entry = |kind: &str, title: &str, detail: bool, files: &[&str]| {
+            (kind.to_string(), title.to_string(), detail, files.iter().map(|file| file.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(show("Yield", json!({})), entry("tool", "Yield", false, &[]));
+        assert_eq!(show("TaskOutput", json!({ "task_id": "b1", "block": true })), entry("tool", "TaskOutput", true, &[]));
+        assert_eq!(show("Read", json!({ "file_path": "/p/a.rs" })), entry("tool", "/p/a.rs", true, &[]));
+        assert_eq!(show("NotebookEdit", json!({ "notebook_path": "/p/a.ipynb", "new_source": "x" })), entry("file", "/p/a.ipynb", true, &["/p/a.ipynb"]));
+        // Asking for permission still shows everything the tool was given.
+        let request = permission_request("claude", &json!({ "tool_name": "X", "tool_use_id": "1", "tool_input": { "amount": 3 } }), "s");
+        assert_eq!(request.resource, r#"{"amount":3}"#);
+    }
 
     #[test]
     fn hook_stdin_reader_is_bounded_and_times_out() {

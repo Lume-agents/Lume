@@ -25,6 +25,8 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 /// How long to wait for a running process to answer a usage request.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long to wait for a running process to take a new model, effort or mode.
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a process whose output ended may take to exit before it is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
@@ -226,6 +228,76 @@ pub fn signature(arguments: &[String]) -> Vec<String> {
     kept
 }
 
+const ALLOW_BYPASS: &str = "--allow-dangerously-skip-permissions";
+
+/// The flags of a signature a running process can change, and everything else.
+#[derive(Default)]
+struct SessionFlags<'a> {
+    mode: Option<&'a str>,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+    settings: serde_json::Map<String, Value>,
+    other: Vec<&'a str>,
+}
+
+impl<'a> SessionFlags<'a> {
+    fn parse(signature: &'a [String]) -> Option<Self> {
+        let mut flags = Self::default();
+        let mut arguments = signature.iter().map(String::as_str);
+        while let Some(argument) = arguments.next() {
+            match argument {
+                "--permission-mode" => flags.mode = Some(arguments.next()?),
+                "--model" => flags.model = Some(arguments.next()?),
+                "--effort" => flags.effort = Some(arguments.next()?),
+                "--settings" => flags.settings = serde_json::from_str(arguments.next()?).ok()?,
+                ALLOW_BYPASS => {}
+                other => flags.other.push(other),
+            }
+        }
+        Some(flags)
+    }
+}
+
+/// The control requests that take a running process from one command line to another, or None when
+/// only a new process can. `can_bypass` is whether it was started allowed to skip permissions:
+/// Claude refuses that mode otherwise.
+fn live_changes(current: &[String], wanted: &[String], can_bypass: bool) -> Option<Vec<Value>> {
+    let (mut from, mut to) = (SessionFlags::parse(current)?, SessionFlags::parse(wanted)?);
+    let fast = (from.settings.remove("fastMode"), to.settings.remove("fastMode"));
+    if from.other != to.other || from.settings != to.settings {
+        return None;
+    }
+    let mut changes = Vec::new();
+    if from.model != to.model {
+        let mut request = json!({ "subtype": "set_model" });
+        if let Some(model) = to.model {
+            request["model"] = json!(model);
+        }
+        changes.push(request);
+    }
+    let mut settings = serde_json::Map::new();
+    if from.effort != to.effort {
+        // Ultracode is xhigh with a switch of its own, which stays on until it is turned off.
+        let ultracode = to.effort == Some("ultracode");
+        settings.insert("effortLevel".into(), if ultracode { json!("xhigh") } else { json!(to.effort) });
+        settings.insert("ultracode".into(), json!(ultracode));
+    }
+    if fast.0 != fast.1 {
+        settings.insert("fastMode".into(), json!(fast.1));
+    }
+    if !settings.is_empty() {
+        changes.push(json!({ "subtype": "apply_flag_settings", "settings": settings }));
+    }
+    if from.mode != to.mode {
+        let mode = to.mode.unwrap_or("default");
+        if mode == "bypassPermissions" && !can_bypass {
+            return None;
+        }
+        changes.push(json!({ "subtype": "set_permission_mode", "mode": mode }));
+    }
+    Some(changes)
+}
+
 /// Adds the streaming flags to a `claude` command line without a prompt.
 pub fn stream_arguments(arguments: &[String]) -> Vec<String> {
     let mut result = vec!["--print".to_string()];
@@ -320,7 +392,9 @@ impl Exit {
 }
 
 pub struct Live {
-    pub signature: Vec<String>,
+    signature: Mutex<Vec<String>>,
+    /// Started allowed to skip permissions; only then can it change to that mode later.
+    can_bypass: bool,
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Child>,
     running: AtomicBool,
@@ -360,7 +434,8 @@ impl Live {
         let stdin = child.stdin.take();
         let owned = crate::claude_control::OwnedProcess::new(child.id());
         let live = Arc::new(Self {
-            signature,
+            can_bypass: signature.iter().any(|argument| argument == ALLOW_BYPASS),
+            signature: Mutex::new(signature),
             stdin: Mutex::new(stdin),
             child: Mutex::new(child),
             running: AtomicBool::new(false),
@@ -557,20 +632,48 @@ impl Live {
         self.write_line(&control_response_line(id, response))
     }
 
-    /// Asks the process for the account's usage. It answers in the middle of a turn, which a separate
-    /// probe cannot do without colliding with that turn on the token refresh.
-    pub fn usage(self: &Arc<Self>) -> Result<Value, String> {
-        let (id, receiver) = self.controls.register("usage");
-        if let Err(error) = self.write_line(&control_request_line(
-            &id,
-            json!({ "subtype": "get_usage" }),
-        )) {
+    /// Sends a control request and waits for Claude's answer to it.
+    fn ask(&self, prefix: &str, request: Value, timeout: Duration) -> Result<Value, String> {
+        let (id, receiver) = self.controls.register(prefix);
+        if let Err(error) = self.write_line(&control_request_line(&id, request)) {
             self.controls.forget(&id);
             return Err(error);
         }
-        let response = receiver.recv_timeout(USAGE_TIMEOUT);
+        let response = receiver.recv_timeout(timeout);
         self.controls.forget(&id);
-        response.unwrap_or_else(|_| Err("Claude did not answer the usage request".into()))
+        response.unwrap_or_else(|_| Err(format!("Claude did not answer the {prefix} request")))
+    }
+
+    /// Asks the process for the account's usage. It answers in the middle of a turn, which a separate
+    /// probe cannot do without colliding with that turn on the token refresh.
+    pub fn usage(self: &Arc<Self>) -> Result<Value, String> {
+        self.ask("usage", json!({ "subtype": "get_usage" }), USAGE_TIMEOUT)
+    }
+
+    pub fn matches(&self, signature: &[String]) -> bool {
+        self.signature.lock().is_ok_and(|current| *current == signature)
+    }
+
+    /// The permission mode the process is in now, when its command line set one.
+    pub fn permission_mode(&self) -> Option<String> {
+        let signature = self.signature.lock().ok()?;
+        SessionFlags::parse(&signature)?.mode.map(str::to_string)
+    }
+
+    /// Takes a new model, effort or mode without a new process, which would leave the background
+    /// tasks of this one with nobody waiting for them. False when it could not take all of it.
+    pub fn adopt(&self, signature: &[String]) -> bool {
+        let current = self.signature.lock().map(|current| current.clone()).unwrap_or_default();
+        let Some(changes) = live_changes(&current, signature, self.can_bypass) else {
+            return false;
+        };
+        if changes.into_iter().any(|change| self.ask("change", change, CHANGE_TIMEOUT).is_err()) {
+            return false;
+        }
+        if let Ok(mut current) = self.signature.lock() {
+            *current = signature.to_vec();
+        }
+        true
     }
 
     /// Asks Claude to stop the turn; kills the process in the background if it does not confirm.
@@ -1076,5 +1179,55 @@ mod tests {
         wait_until(|| !recorder.exits.lock().unwrap().is_empty());
         assert_eq!(*recorder.exits.lock().unwrap(), vec![true]);
         assert!(!live.is_running());
+    }
+
+    fn flags(arguments: &[&str]) -> Vec<String> {
+        arguments.iter().map(|argument| argument.to_string()).collect()
+    }
+
+    #[test]
+    fn a_new_model_effort_or_mode_is_asked_of_the_running_process() {
+        let current = flags(&["--print", "--permission-mode", "default", "--settings", r#"{"fastMode":false,"hooks":{}}"#, "--model", "opus", "--effort", "ultracode"]);
+        let wanted = flags(&["--print", ALLOW_BYPASS, "--permission-mode", "bypassPermissions", "--settings", r#"{"fastMode":true,"hooks":{}}"#, "--model", "sonnet", "--effort", "high"]);
+        assert_eq!(
+            live_changes(&current, &wanted, true).unwrap(),
+            vec![
+                json!({ "subtype": "set_model", "model": "sonnet" }),
+                json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": "high", "ultracode": false, "fastMode": true } }),
+                json!({ "subtype": "set_permission_mode", "mode": "bypassPermissions" }),
+            ]
+        );
+        assert!(live_changes(&current, &wanted, false).is_none(), "Claude refuses to skip permissions when it was not started for it");
+        assert_eq!(
+            live_changes(&wanted, &current, true).unwrap()[1],
+            json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": "xhigh", "ultracode": true, "fastMode": false } })
+        );
+        assert_eq!(live_changes(&current, &current, false), Some(vec![]));
+        let other_hooks = flags(&["--print", "--permission-mode", "default", "--settings", r#"{"hooks":{"Stop":[]}}"#, "--model", "opus", "--effort", "ultracode"]);
+        assert!(live_changes(&current, &other_hooks, true).is_none());
+        assert!(live_changes(&current, &flags(&["--print", "--add-dir", "/x"]), true).is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_process_with_background_work_keeps_running_with_the_new_settings() {
+        let recorder = Arc::new(Recorder { exits: Mutex::new(Vec::new()), results: Mutex::new(Vec::new()) });
+        // Accepts the model, refuses the mode.
+        let script = r#"echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"x","run_in_background":true}}]}}'
+while read request; do id=$(echo "$request" | sed 's/.*"request_id":"\([^"]*\)".*/\1/'); case "$request" in
+*set_permission_mode*) echo '{"type":"control_response","response":{"subtype":"error","request_id":"'$id'","error":"no"}}';;
+*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"'$id'"}}';; esac; done"#;
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(script);
+        let live = Live::start(command, flags(&["--permission-mode", "default", "--model", "opus"]), recorder).unwrap();
+        wait_until(|| live.has_background_work());
+        let sonnet = flags(&["--permission-mode", "default", "--model", "sonnet"]);
+        assert!(!live.matches(&sonnet));
+        assert!(live.adopt(&sonnet));
+        assert!(live.matches(&sonnet) && live.is_alive());
+        assert_eq!(live.permission_mode().as_deref(), Some("default"));
+        assert!(!live.adopt(&flags(&["--permission-mode", "plan", "--model", "sonnet"])), "a refused change needs a new process");
+        assert!(live.matches(&sonnet));
+        live.kill();
     }
 }

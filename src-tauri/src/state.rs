@@ -2992,6 +2992,25 @@ impl AppState {
             .save_scheduled_task(task)
     }
 
+    /// Changes an automation as it is saved now, never an older copy of it: a run lasts for seconds, and
+    /// the automation may be edited, turned off or deleted meanwhile. None when it no longer exists.
+    pub fn update_scheduled_task(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut ScheduledTask),
+    ) -> Result<Option<ScheduledTask>, String> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| "Could not save scheduled task".to_string())?;
+        let Some(mut task) = store.scheduled_task(id)? else {
+            return Ok(None);
+        };
+        change(&mut task);
+        store.save_scheduled_task(&task)?;
+        Ok(Some(task))
+    }
+
     pub fn delete_scheduled_task(&self, id: &str) -> Result<(), String> {
         self.store
             .lock()

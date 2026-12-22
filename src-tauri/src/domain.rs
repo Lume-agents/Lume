@@ -1255,7 +1255,8 @@ pub struct ScheduledTask {
     pub weekdays: Vec<u8>,
     /// Epoch milliseconds when `schedule_kind == Once`.
     pub run_at: Option<i64>,
-    /// Local timezone offset in minutes relative to UTC (`east = positive`, e.g. `-180` for UTC-3).
+    /// The computer's offset from UTC in minutes when this was saved (`east = positive`). Runs follow the
+    /// computer's own clock; this is only for older versions that open the same data.
     pub timezone_offset_minutes: i32,
     pub notify_mobile: bool,
     pub notify_desktop: bool,

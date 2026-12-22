@@ -795,8 +795,12 @@ fn launch_claude_stream_prompt(
     let signature = crate::claude_session::signature(&payload.arguments);
     if let Some(live) = crate::claude_session::get(&session_id) {
         // A changed model or mode needs a new process, unless a turn is running: then the
-        // message joins it and the change applies to the next process.
-        if live.signature == signature || live.is_running() {
+        // message joins it and the change applies to the next process. With a background task still
+        // running the process itself takes the change, so Claude hears when the task ends.
+        if live.matches(&signature)
+            || live.is_running()
+            || (live.has_background_work() && live.adopt(&signature))
+        {
             return live.send_prompt(&prompt);
         }
         crate::claude_session::close(&session_id);
@@ -894,7 +898,7 @@ impl crate::claude_session::SessionEvents for ClaudeStreamEvents {
         let (session_id, native_id, mode) = (
             self.session_id.clone(),
             self.native_id.clone(),
-            self.permission_mode.clone(),
+            live.permission_mode().or_else(|| self.permission_mode.clone()),
         );
         // Each request waits on you, so it gets its own thread and the output keeps flowing.
         let _ = thread::Builder::new()

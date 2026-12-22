@@ -348,6 +348,11 @@ impl MobileGateway {
             .transpose()
     }
 
+    /// Whether a device that connected a while ago is still paired.
+    pub fn is_paired(&self, state: &AppState, device_id: &str) -> Result<bool, String> {
+        Ok(state.mobile_devices()?.iter().any(|device| device.id == device_id))
+    }
+
     pub fn accept_request_nonce(
         &self,
         device_id: &str,
@@ -366,7 +371,8 @@ impl MobileGateway {
             .request_nonces
             .lock()
             .map_err(|_| "Não foi possível validar a solicitação mobile".to_string())?;
-        nonces.retain(|_, seen_at| now.saturating_sub(*seen_at) <= REQUEST_TTL_MS);
+        // A phone whose clock is ahead signs times in the future, which stay valid for twice as long.
+        nonces.retain(|_, seen_at| now.saturating_sub(*seen_at) <= 2 * REQUEST_TTL_MS);
         Ok(nonces.insert(format!("{device_id}:{nonce}"), now).is_none())
     }
 
@@ -492,6 +498,23 @@ mod tests {
         assert!(gateway
             .complete_pairing(&state, &offer.code, "Outro")
             .is_err());
+    }
+
+    #[test]
+    fn a_request_from_a_phone_whose_clock_is_ahead_cannot_be_sent_again() {
+        let gateway = gateway();
+        let nonce = "0123456789abcdef-ahead";
+        assert!(gateway.accept_request_nonce("phone", nonce, now_millis() + 55_000).unwrap());
+        // 61 seconds later the request is still recent by its own time, but it was already used.
+        for seen in gateway.request_nonces.lock().unwrap().values_mut() {
+            *seen -= 61_000;
+        }
+        assert!(!gateway.accept_request_nonce("phone", nonce, now_millis() - 6_000).unwrap());
+        for seen in gateway.request_nonces.lock().unwrap().values_mut() {
+            *seen -= 121_000;
+        }
+        gateway.accept_request_nonce("phone", "another-nonce-0123456789", now_millis()).unwrap();
+        assert_eq!(gateway.request_nonces.lock().unwrap().len(), 1, "old ones are still forgotten");
     }
 
     #[test]

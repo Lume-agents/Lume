@@ -988,7 +988,7 @@ fn clean_text(value: &str, max_chars: usize, redactions: &mut RedactionCounts) -
         .replace("*** Begin Patch", "")
         .replace("*** End Patch", "");
     let mut lines = Vec::new();
-    for line in without_patch_markers.lines() {
+    for line in redact_private_keys(&without_patch_markers, redactions).lines() {
         let line = redact_sensitive_file_references(line, redactions);
         lines.push(redact_secret_line(&line, redactions));
     }
@@ -1069,37 +1069,218 @@ fn redact_secret_line(line: &str, redactions: &mut RedactionCounts) -> String {
         let Some((key, value)) = line.split_once(separator) else {
             continue;
         };
-        let key = key
-            .trim()
-            .trim_matches(|character: char| {
-                !character.is_ascii_alphanumeric() && character != '_' && character != '-'
-            })
-            .to_ascii_lowercase()
-            .replace(['-', ' '], "_");
-        let sensitive_key = [
-            "api_key",
-            "apikey",
-            "token",
-            "secret",
-            "access_token",
-            "auth_token",
-            "password",
-            "passwd",
-            "client_secret",
-            "private_key",
-        ]
-        .iter()
-        .any(|candidate| key.ends_with(candidate))
-            || key.ends_with("_token")
-            || key.ends_with("_secret")
-            || key.ends_with("_password")
-            || key.ends_with("_key");
-        if sensitive_key && !value.trim().is_empty() {
+        let key = normalized_key(key);
+        if sensitive_key(&key) && !value.trim().is_empty() {
             redactions.secrets += 1;
             return format!("{}{} [REDACTED]", key.trim(), separator);
         }
     }
-    line.to_string()
+    let line = redact_url_passwords(line, redactions);
+    let line = redact_inline_assignments(&line, redactions);
+    redact_known_tokens(&line, redactions)
+}
+
+fn normalized_key(key: &str) -> String {
+    key.trim()
+        .trim_matches(|character: char| {
+            !character.is_ascii_alphanumeric() && character != '_' && character != '-'
+        })
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+}
+
+fn sensitive_key(key: &str) -> bool {
+    ["apikey", "token", "secret", "password", "passwd"]
+        .iter()
+        .any(|candidate| key.ends_with(candidate))
+        || key.ends_with("_key")
+}
+
+const REDACTED_KEY: &str = "[REDACTED private key]";
+
+/// Replaces private keys, whether spread over lines (quoted or in a diff, too) or escaped into one.
+fn redact_private_keys(value: &str, redactions: &mut RedactionCounts) -> String {
+    if !value.contains("PRIVATE KEY") {
+        return value.to_string();
+    }
+    let key_text = |line: &str| {
+        let text = line.trim_start_matches(['+', '-', '>', '|', ' ', '\t']).trim_end();
+        text.is_empty()
+            || text.starts_with("Proc-Type:")
+            || text.starts_with("DEK-Info:")
+            || text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    };
+    let mut lines = Vec::new();
+    let mut inside = false;
+    for line in value.lines() {
+        let mut rest = line;
+        if inside {
+            if let Some(end) = private_key_marker(line, "-----END ") {
+                inside = false;
+                rest = &line[end.end..];
+                if rest.trim().is_empty() {
+                    continue;
+                }
+            } else if key_text(line) {
+                continue;
+            } else {
+                inside = false;
+            }
+        }
+        let mut output = String::new();
+        while let Some(begin) = private_key_marker(rest, "-----BEGIN ") {
+            redactions.secrets += 1;
+            output.push_str(&rest[..begin.start]);
+            output.push_str(REDACTED_KEY);
+            rest = &rest[begin.end..];
+            match private_key_marker(rest, "-----END ") {
+                Some(end) => rest = &rest[end.end..],
+                None => {
+                    inside = true;
+                    rest = "";
+                }
+            }
+        }
+        output.push_str(rest);
+        lines.push(output);
+    }
+    lines.join("\n")
+}
+
+/// Where a `-----BEGIN … PRIVATE KEY…-----` or its end is in a line.
+fn private_key_marker(line: &str, opening: &str) -> Option<std::ops::Range<usize>> {
+    let start = line.find(opening)?;
+    let name_start = start + opening.len();
+    let name_end = name_start + line[name_start..].find("-----")?;
+    line[name_start..name_end]
+        .contains("PRIVATE KEY")
+        .then_some(start..name_end + "-----".len())
+}
+
+/// `scheme://user:password@host` keeps everything but the password.
+fn redact_url_passwords(line: &str, redactions: &mut RedactionCounts) -> String {
+    let mut output = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("://") {
+        let start = at + "://".len();
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest
+            .find(|character: char| character.is_whitespace() || matches!(character, '/' | '"' | '\'' | '`' | '<' | '>'))
+            .unwrap_or(rest.len());
+        let Some(host) = rest[..end].rfind('@') else {
+            continue;
+        };
+        if let Some((user, password)) = rest[..host].split_once(':') {
+            if !password.is_empty() {
+                redactions.secrets += 1;
+                output.push_str(user);
+                output.push_str(":[REDACTED]");
+                rest = &rest[host..];
+            }
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+/// `NAME=value` in the middle of a line: a command's variables and flags, an address's parameters.
+fn redact_inline_assignments(line: &str, redactions: &mut RedactionCounts) -> String {
+    let mut output = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find('=') {
+        let name_start = rest[..at]
+            .rfind(|character: char| !character.is_ascii_alphanumeric() && !matches!(character, '_' | '-'))
+            .map_or(0, |index| index + rest[index..].chars().next().map_or(1, char::len_utf8));
+        let name = normalized_key(&rest[name_start..at]);
+        output.push_str(&rest[..=at]);
+        rest = &rest[at + 1..];
+        let quote = rest.chars().next().filter(|character| matches!(character, '"' | '\''));
+        let value = &rest[quote.map_or(0, char::len_utf8)..];
+        let end = value
+            .find(|character: char| match quote {
+                Some(quote) => character == quote,
+                None => character.is_whitespace() || matches!(character, '&' | '"' | '\'' | '`' | ';' | ',' | ')'),
+            })
+            .unwrap_or(value.len());
+        // Short values and code (`key={item}`, `token=$TOKEN`) are not secrets.
+        if sensitive_key(&name) && end >= 6 && !value.starts_with(['=', '{', '$', '(', '<', '[']) {
+            redactions.secrets += 1;
+            output.extend(quote);
+            output.push_str("[REDACTED]");
+            rest = &value[end..];
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Tokens that say what they are by how they start, wherever they appear.
+fn redact_known_tokens(line: &str, redactions: &mut RedactionCounts) -> String {
+    let part_of_token = |character: char| character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.');
+    let mut output = String::new();
+    let mut rest = line;
+    while let Some(start) = rest.find(part_of_token) {
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(|character| !part_of_token(character)).unwrap_or(rest.len());
+        let word = &rest[..end];
+        // The full stop that ends a sentence is not part of the token.
+        let token = word.trim_end_matches(['.', '-']);
+        if known_token(token) {
+            redactions.secrets += 1;
+            output.push_str("[REDACTED]");
+            output.push_str(&word[token.len()..]);
+        } else {
+            output.push_str(word);
+        }
+        rest = &rest[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
+fn known_token(token: &str) -> bool {
+    /// How a token starts and how many characters follow at the least.
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-", 20),
+        ("sk_live_", 16),
+        ("sk_test_", 16),
+        ("rk_live_", 16),
+        ("rk_test_", 16),
+        ("whsec_", 16),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("ghu_", 20),
+        ("ghs_", 20),
+        ("ghr_", 20),
+        ("github_pat_", 20),
+        ("glpat-", 16),
+        ("xoxa-", 10),
+        ("xoxb-", 10),
+        ("xoxp-", 10),
+        ("xoxr-", 10),
+        ("xoxs-", 10),
+        ("xapp-", 10),
+        ("AIza", 30),
+        ("ya29.", 20),
+        ("npm_", 30),
+        ("pypi-", 40),
+        ("hf_", 30),
+        ("SG.", 30),
+        ("shpat_", 20),
+        ("dop_v1_", 20),
+    ];
+    // Words joined by dashes ("sk-learn-compatible-estimators") have no digits or capitals.
+    let random = token.bytes().any(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase());
+    let prefixed = PREFIXES.iter().any(|(prefix, length)| {
+        token.strip_prefix(prefix).is_some_and(|tail| tail.len() >= *length)
+    });
+    let aws = token.len() == 20
+        && (token.starts_with("AKIA") || token.starts_with("ASIA"))
+        && token.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
+    let jwt = token.len() >= 40 && token.starts_with("eyJ") && token.matches('.').count() == 2;
+    aws || jwt || (random && prefixed)
 }
 
 fn redaction_summary(counts: RedactionCounts) -> Vec<WorkflowContextRedaction> {
@@ -1376,6 +1557,36 @@ mod tests {
             forked_from: None,
             remote: None,
             parent_session_id: None,
+        }
+    }
+
+    #[test]
+    fn secrets_are_hidden_wherever_they_appear() {
+        let hidden = |text: &str| redact_for_prompt(text, 4_000);
+        let check = |text: &str, expected: &str, count: usize| assert_eq!(hidden(text), (expected.to_string(), count), "{text}");
+        check("use sk-ant-api03-AAAAbbbb1111CCCC2222 to call it.", "use [REDACTED] to call it.", 1);
+        check("the token ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8, then", "the token [REDACTED], then", 1);
+        check("`AKIAIOSFODNN7EXAMPLE` and xoxb-123456789012-abcdef", "`[REDACTED]` and [REDACTED]", 2);
+        check("sent eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0.", "sent [REDACTED].", 1);
+        check("postgres://admin:hunter2@db.local/app", "postgres://admin:[REDACTED]@db.local/app", 1);
+        check("run DEBUG=1 DB_PASSWORD='two words' API_TOKEN=abc12345 npm start", "run DEBUG=1 DB_PASSWORD='[REDACTED]' API_TOKEN=[REDACTED] npm start", 2);
+        check("GET /v1?page=2&access_token=abc12345&x=1", "GET /v1?page=2&access_token=[REDACTED]&x=1", 1);
+        check(
+            "The key:\n+-----BEGIN RSA PRIVATE KEY-----\n+MIIEvQIBADANBgkqhkiG9w0BAQ/=\n+-----END RSA PRIVATE KEY-----\nThat is all",
+            "The key:\n+[REDACTED private key]\nThat is all",
+            1,
+        );
+        check("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\nNothing else here", "[REDACTED private key]\nNothing else here", 1);
+        check(r#"{"pem": "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----", "id": 1}"#, r#"{"pem": "[REDACTED private key]", "id": 1}"#, 1);
+        // Ordinary text and code stay as they are.
+        for text in [
+            "sk-learn-compatible-estimators-and-pipelines are fine",
+            "see https://github.com/a/b and ssh://git@github.com/a/b at 10:30",
+            "fix(auth): renew on every request; 42 tests passed in src/auth/session.ts",
+            "a -----BEGIN CERTIFICATE----- is public",
+            "ação → é, ü = 1",
+        ] {
+            check(text, text, 0);
         }
     }
 

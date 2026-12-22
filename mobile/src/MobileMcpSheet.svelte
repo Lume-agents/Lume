@@ -242,6 +242,11 @@
         addError = client.tr("Enter the command to start the server.", "Informe o comando para iniciar o servidor.");
         return;
       }
+      // The computer runs this command, so it takes the same permission as approving one.
+      if (!client.scopesForSession(session).includes("approve")) {
+        addError = client.tr("This phone needs the \"Manage approvals\" permission to add a command. Turn it on in Lume on the computer, or add a server by URL.", "Este celular precisa da permissão \"Gerenciar aprovações\" para adicionar um comando. Ative no Lume do computador ou adicione um servidor por URL.");
+        return;
+      }
       command = parsed.command;
       args = parsed.args;
     } else {

@@ -80,8 +80,10 @@ On the same network a device can pair without any link: **Settings → Remote co
 `lume node requests` / `approve` / `deny` on the Node). The device asks the Node, both screens show the same six-digit
 code, and the person at the Node approves only when the codes match. The code is derived on each side from the two
 identities, a nonce and the request id, so a machine in the middle, which makes the sides see different identities,
-produces different codes. A request grants nothing until approved, expires in two minutes, at most three can wait at once,
-and a refused device cannot ask again for two minutes. When the Node has a Relay
+produces different codes. The device first sends only a commitment to its nonce and reveals it once the Node gave the
+request an id, so neither side, nor anyone between them, can try values until two codes match. A request grants nothing until
+approved, expires in two minutes, at most three can wait at once, a Node takes at most ten in two minutes, and a refused
+device cannot ask again for two minutes. Both computers need a Lume with this exchange; with an older one, pair with a link. When the Node has a Relay
 configured, the approval also hands the device the Relay address, so the same computer can be reached away from home.
 Devices approved or revoked while the Node runs reach (or lose) the Relay within a few seconds.
 

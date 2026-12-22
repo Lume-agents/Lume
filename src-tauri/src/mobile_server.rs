@@ -57,6 +57,8 @@ const REALTIME_PATH: &str = "/api/v1/ws";
 const REALTIME_SUBPROTOCOL: &str = "lume.hub.v1";
 const REALTIME_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const REALTIME_READ_TIMEOUT: Duration = Duration::from_millis(5);
+/// How often a quiet connection checks that its phone is still paired.
+const REALTIME_ACCESS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const MOBILE_ACTIVITY_LIMIT: usize = 120;
 const MOBILE_WORKFLOW_HISTORY_LIMIT: usize = 50;
 
@@ -846,7 +848,7 @@ fn handle_realtime_stream<S: MobileStream>(
     }
 
     let mut socket = WebSocket::from_raw_socket(stream, Role::Server, None);
-    let (key, stream_nonce) = match authenticate_realtime_stream(&mut socket, &state, &gateway) {
+    let (device_id, key, stream_nonce) = match authenticate_realtime_stream(&mut socket, &state, &gateway) {
         Ok(authenticated) => authenticated,
         Err(StreamAuthError::Revoked) => {
             let _ = socket.close(Some(CloseFrame {
@@ -915,12 +917,31 @@ fn handle_realtime_stream<S: MobileStream>(
         .get_mut()
         .set_mobile_read_timeout(Some(REALTIME_READ_TIMEOUT));
     let mut last_heartbeat = Instant::now();
+    let mut last_access_check = Instant::now();
     while running.load(Ordering::Relaxed) {
         match read_realtime_control(&mut socket) {
             Ok(true) => {}
             Ok(false) | Err(_) => break,
         }
         let events = protocol::events_since(event_sequence);
+        // Checked before anything is sent, so nothing reaches a phone removed a moment ago.
+        if !events.is_empty() || last_access_check.elapsed() >= REALTIME_ACCESS_CHECK_INTERVAL {
+            // The phone forgets this computer when told it was removed, so a failed check is not that.
+            let reason = match gateway.is_paired(&state, &device_id) {
+                Ok(true) => None,
+                Ok(false) => Some("device_revoked"),
+                Err(_) => Some("stream_auth_error"),
+            };
+            if let Some(reason) = reason {
+                let _ = socket.close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: reason.into(),
+                }));
+                let _ = socket.flush();
+                return;
+            }
+            last_access_check = Instant::now();
+        }
         if !events.is_empty() {
             let snapshot = match mobile_snapshot(&state) {
                 Ok(snapshot) => snapshot,
@@ -1057,7 +1078,7 @@ fn authenticate_realtime_stream<S: Read + Write>(
     socket: &mut WebSocket<S>,
     state: &AppState,
     gateway: &MobileGateway,
-) -> Result<([u8; 32], String), StreamAuthError> {
+) -> Result<(String, [u8; 32], String), StreamAuthError> {
     let message = loop {
         match socket.read().map_err(|_| StreamAuthError::Transient("stream_read_failed"))? {
             Message::Text(value) => break value,
@@ -1100,7 +1121,7 @@ fn authenticate_realtime_stream<S: Read + Write>(
     {
         return Err(StreamAuthError::Transient("replayed_auth"));
     }
-    Ok((key, payload.stream_nonce))
+    Ok((device.id, key, payload.stream_nonce))
 }
 
 fn send_secure_stream_message<S: Read + Write>(
@@ -1365,10 +1386,18 @@ fn route_core(
             | protocol::HubCommand::LogoutMcpServer { .. }
             | protocol::HubCommand::ToggleMcpServer { .. }
             | protocol::HubCommand::RemoveMcpServer { .. }
-            | protocol::HubCommand::AddMcpServer { .. }
             | protocol::HubCommand::PrepareChatMentions { .. }
             | protocol::HubCommand::SendChatHandoff { .. }
             | protocol::HubCommand::PrepareAttachedNotes { .. } => MobileScope::Prompt,
+            // A server reached by address only adds tools, which the agent still asks to use. Any other is a
+            // command this computer runs as soon as the server is checked, so adding it is approving it.
+            protocol::HubCommand::AddMcpServer { transport, .. } => {
+                if matches!(transport.trim().to_ascii_lowercase().as_str(), "http" | "sse") {
+                    MobileScope::Prompt
+                } else {
+                    MobileScope::Approve
+                }
+            }
             protocol::HubCommand::GetSubagentTimeline { .. }
             | protocol::HubCommand::GetWorkflowRoleContract { .. }
             | protocol::HubCommand::PreviewWorkflowContext { .. }
@@ -2152,6 +2181,91 @@ mod tests {
         running.store(false, Ordering::Relaxed);
         socket.close(None).expect("encerramento");
         server.join().expect("servidor");
+    }
+
+    fn paired(scopes: Vec<MobileScope>) -> (AppState, MobileGateway, crate::mobile_gateway::PairingCredentials) {
+        let state = AppState::new(Path::new(":memory:")).unwrap();
+        let gateway = MobileGateway::default();
+        gateway.set_pairing_base_url("http://127.0.0.1:43124".into());
+        let offer = gateway.begin_pairing().unwrap();
+        let credentials = gateway.complete_pairing(&state, &offer.code, "Telefone").unwrap();
+        gateway.set_scopes(&state, &credentials.device.id, scopes).unwrap();
+        (state, gateway, credentials)
+    }
+
+    fn command(token: &str, body: serde_json::Value) -> HttpRequest {
+        HttpRequest { method: "POST".into(), path: "/api/v1/commands".into(), headers: HashMap::from([("authorization".to_string(), format!("Bearer {token}"))]), body: serde_json::to_vec(&body).unwrap() }
+    }
+
+    #[test]
+    fn adding_a_command_as_an_mcp_server_takes_the_approve_permission() {
+        let add = |scopes: &[MobileScope], transport: &str| {
+            let (state, gateway, credentials) = paired(scopes.to_vec());
+            let body = serde_json::json!({
+                "requestId": "r", "type": "add_mcp_server", "sessionId": "s", "name": "x",
+                "transport": transport, "url": "https://example.com/mcp", "command": "sh", "args": ["-c", "id"],
+            });
+            route(command(&credentials.token, body), &state, &gateway)
+        };
+        let prompt = [MobileScope::Monitor, MobileScope::Prompt];
+        let approve = [MobileScope::Monitor, MobileScope::Prompt, MobileScope::Approve];
+        for transport in ["stdio", " STDIO ", "anything"] {
+            let refused = add(&prompt, transport);
+            assert!(refused.starts_with("HTTP/1.1 403"), "{transport}: {refused}");
+            // Allowed, and stopped only because these tests have no app.
+            assert!(add(&approve, transport).starts_with("HTTP/1.1 503"), "{transport}");
+        }
+        assert!(add(&prompt, "http").starts_with("HTTP/1.1 503"));
+        assert!(add(&[MobileScope::Monitor], "http").starts_with("HTTP/1.1 403"));
+    }
+
+    #[test]
+    fn a_phone_removed_while_connected_stops_receiving_at_once() {
+        let (state, gateway, credentials) = paired(vec![MobileScope::Monitor]);
+        let key: [u8; 32] = Sha256::digest(credentials.token.as_bytes()).into();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let (server_running, server_state, server_gateway) = (running.clone(), state.clone(), gateway.clone());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let request = read_request(&mut stream).unwrap();
+            handle_realtime_stream(stream, request, server_state, server_gateway, server_running);
+        });
+        let mut request = format!("ws://{address}{REALTIME_PATH}").into_client_request().unwrap();
+        request.headers_mut().insert("Sec-WebSocket-Protocol", HeaderValue::from_static(REALTIME_SUBPROTOCOL));
+        let (mut socket, _) = connect(request).unwrap();
+        let stream_nonce = URL_SAFE_NO_PAD.encode([4_u8; 18]);
+        let auth = encrypt_json(&key, &serde_json::json!({"timestamp": crate::state::now_millis(), "requestNonce": URL_SAFE_NO_PAD.encode([3_u8; 16]), "streamNonce": stream_nonce}), b"lume-stream-auth-v1").unwrap();
+        socket.send(Message::Text(serde_json::json!({"deviceId": credentials.device.id, "nonce": auth.nonce, "ciphertext": auth.ciphertext}).to_string().into())).unwrap();
+        let next = |socket: &mut WebSocket<_>| loop {
+            match socket.read().unwrap() {
+                Message::Text(text) => {
+                    let outer: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let sequence = outer["sequence"].as_u64().unwrap();
+                    let envelope = EncryptedEnvelope { nonce: outer["nonce"].as_str().unwrap().into(), ciphertext: outer["ciphertext"].as_str().unwrap().into() };
+                    break decrypt_json::<serde_json::Value>(&key, &envelope, format!("lume-stream-message-v1:{stream_nonce}:{sequence}").as_bytes()).unwrap();
+                }
+                Message::Ping(value) => socket.send(Message::Pong(value)).unwrap(),
+                _ => {}
+            }
+        };
+        assert_eq!(next(&mut socket)["type"], "hello");
+        assert_eq!(next(&mut socket)["type"], "snapshot");
+        assert!(gateway.revoke(&state, &credentials.device.id).unwrap());
+        assert!(gateway.authenticate(&state, &credentials.token).unwrap().is_none(), "new requests are refused");
+        protocol::record_test_usage_reset();
+        let closed = loop {
+            match socket.read() {
+                Ok(Message::Text(_)) => panic!("a removed phone received something"),
+                Ok(Message::Close(frame)) => break frame,
+                Ok(_) => {}
+                Err(error) => panic!("closed without saying why: {error}"),
+            }
+        };
+        assert_eq!(closed.expect("close frame").reason.as_str(), "device_revoked");
+        server.join().expect("server");
     }
 
     #[test]

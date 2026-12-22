@@ -30,6 +30,12 @@ const STATUS_KIND: &str = "pair-status-v1";
 const CODE_DOMAIN: &[u8] = b"lume-pair-code-v1\0";
 const REQUEST_TTL_MS: i64 = 2 * 60 * 1_000;
 const MAX_PENDING_REQUESTS: usize = 3;
+/// How long a device has to reveal the nonce it committed to.
+const REVEAL_TTL_MS: i64 = 15 * 1_000;
+/// Requests taken in `REQUEST_TTL_MS` from everyone. Each one is a guess at the code, even when it is
+/// dropped before the person at the Node sees it.
+const MAX_RECENT_REQUESTS: usize = 10;
+const COMMITMENT_DOMAIN: &[u8] = b"lume-pair-commitment-v1\0";
 const STATEMENT_CLOCK_WINDOW_MS: i64 = 60_000;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -94,6 +100,7 @@ struct PairingState {
     active_offer: Option<StoredPairingOffer>,
     clients: Vec<PairedNodeClient>,
     requests: Vec<StoredPairRequest>,
+    recent_requests: Vec<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -259,6 +266,11 @@ pub fn revoke(directory: &Path, device_id: &str) -> Result<bool, String> {
 // each side derives from what it saw (both identities, a nonce and the request id). Whoever sits at the
 // Node approves only when the codes match, so a machine in the middle, which makes the two sides see
 // different identities, produces different codes and gets refused.
+//
+// Six digits are few, so nobody may choose a value after seeing the others: a machine in the middle would
+// try values until its two codes matched. The device therefore first sends only a commitment to its nonce,
+// the Node answers with the request id it picked, and then the device reveals the nonce. The Node shows a
+// request only once it is revealed, and takes few of them at a time, revealed or not.
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -266,7 +278,10 @@ struct StoredPairRequest {
     request_id: String,
     identity: PublicDeviceIdentity,
     display_name: String,
+    /// Empty until the device reveals it.
     nonce: String,
+    #[serde(default)]
+    commitment: String,
     scopes: Vec<NodeScope>,
     created_at: i64,
     expires_at: i64,
@@ -274,6 +289,13 @@ struct StoredPairRequest {
     client: Option<PairedNodeClient>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     platform: Option<String>,
+}
+
+impl StoredPairRequest {
+    /// Waiting for the person at the Node, with a code they can compare.
+    fn is_answerable(&self, now: i64) -> bool {
+        self.status == "pending" && self.expires_at > now && !self.commitment.is_empty() && !self.nonce.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -316,15 +338,30 @@ pub fn pair_code(node_fingerprint: &str, client_fingerprint: &str, nonce: &str, 
     format!("{number:06}")
 }
 
-/// What the device signs to ask for pairing (the nonce is also part of the code).
+fn nonce_commitment(client_fingerprint: &str, nonce: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(COMMITMENT_DOMAIN);
+    digest.update(client_fingerprint.as_bytes());
+    digest.update(nonce.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest.finalize())
+}
+
+/// What the device signs to ask for pairing, and the nonce it only commits to here. The nonce is part of
+/// the code and goes out with `pair_reveal_statement`, after the Node gave the request its id.
 pub fn pair_request_statement(identity: &NodeIdentity, node_id: &str, display_name: &str, scopes: &[NodeScope]) -> Result<(SignedDeviceStatement, String), String> {
     let nonce = random_token(18)?;
-    let payload = serde_json::json!({ "kind": REQUEST_KIND, "nodeId": node_id, "displayName": display_name, "nonce": nonce, "scopes": scopes, "at": now_millis(), "clientPlatform": current_platform() });
+    let commitment = nonce_commitment(&identity.public().fingerprint, &nonce);
+    let payload = serde_json::json!({ "kind": REQUEST_KIND, "nodeId": node_id, "displayName": display_name, "nonceCommitment": commitment, "scopes": scopes, "at": now_millis(), "clientPlatform": current_platform() });
     Ok((identity.sign(payload)?, nonce))
 }
 
 pub fn pair_status_statement(identity: &NodeIdentity, request_id: &str) -> Result<SignedDeviceStatement, String> {
     identity.sign(serde_json::json!({ "kind": STATUS_KIND, "requestId": request_id, "at": now_millis() }))
+}
+
+/// Reveals the nonce of a request. The answer is the request's status.
+pub fn pair_reveal_statement(identity: &NodeIdentity, request_id: &str, nonce: &str) -> Result<SignedDeviceStatement, String> {
+    identity.sign(serde_json::json!({ "kind": STATUS_KIND, "requestId": request_id, "nonce": nonce, "at": now_millis() }))
 }
 
 fn checked_statement(statement: &SignedDeviceStatement, kind: &str, now: i64) -> Result<serde_json::Value, String> {
@@ -350,10 +387,11 @@ pub fn submit_request(directory: &Path, node_id: &str, statement: &SignedDeviceS
     if display_name.trim().is_empty() || display_name.chars().count() > 80 || display_name.chars().any(char::is_control) {
         return Err("invalid client display name".into());
     }
-    let nonce = payload["nonce"].as_str().unwrap_or_default().to_string();
-    let decoded = URL_SAFE_NO_PAD.decode(&nonce).map_err(|_| "invalid client pairing nonce".to_string())?;
-    if decoded.len() < 16 || decoded.len() > 64 {
-        return Err("invalid client pairing nonce".into());
+    let Some(commitment) = payload["nonceCommitment"].as_str().map(str::to_string) else {
+        return Err("this device has an older Lume; update it, or pair with a link instead".into());
+    };
+    if URL_SAFE_NO_PAD.decode(&commitment).map_or(true, |decoded| decoded.len() != 32) {
+        return Err("invalid client pairing commitment".into());
     }
     let scopes = normalized_scopes(serde_json::from_value(payload["scopes"].clone()).map_err(|_| "invalid scopes".to_string())?);
     if scopes.is_empty() || scopes.iter().any(|scope| !allowed_scopes.contains(scope)) {
@@ -361,7 +399,13 @@ pub fn submit_request(directory: &Path, node_id: &str, statement: &SignedDeviceS
     }
     let _lock = PairingLock::acquire(directory)?;
     let mut state = load_state(directory)?;
-    state.requests.retain(|request| request.expires_at > now);
+    state.requests.retain(|request| {
+        request.expires_at > now && (!request.nonce.is_empty() || request.status != "pending" || request.created_at + REVEAL_TTL_MS > now)
+    });
+    state.recent_requests.retain(|at| (now - at).abs() < REQUEST_TTL_MS);
+    if state.recent_requests.len() >= MAX_RECENT_REQUESTS {
+        return Err("too many pairing requests in the last minutes; wait before asking again".into());
+    }
     let fingerprint = &statement.identity.fingerprint;
     if state.requests.iter().any(|request| request.identity.fingerprint == *fingerprint && request.status == "denied") {
         return Err("this device was refused a moment ago; wait before asking again".into());
@@ -370,10 +414,11 @@ pub fn submit_request(directory: &Path, node_id: &str, statement: &SignedDeviceS
     if state.requests.iter().filter(|request| request.status == "pending").count() >= MAX_PENDING_REQUESTS {
         return Err("too many pairing requests are waiting; answer them first".into());
     }
+    state.recent_requests.push(now);
     let request_id = random_token(16)?;
     let expires_at = now.saturating_add(REQUEST_TTL_MS);
     let platform = supported_platform(payload["clientPlatform"].as_str());
-    state.requests.push(StoredPairRequest { request_id: request_id.clone(), identity: statement.identity.clone(), display_name, nonce, scopes, created_at: now, expires_at, status: "pending".into(), client: None, platform });
+    state.requests.push(StoredPairRequest { request_id: request_id.clone(), identity: statement.identity.clone(), display_name, nonce: String::new(), commitment, scopes, created_at: now, expires_at, status: "pending".into(), client: None, platform });
     save_state(directory, &state)?;
     Ok(PairRequestTicket { request_id, expires_at })
 }
@@ -384,7 +429,7 @@ pub fn pending_requests(directory: &Path, node_fingerprint: &str, now: i64) -> R
     Ok(load_state(directory)?
         .requests
         .into_iter()
-        .filter(|request| request.status == "pending" && request.expires_at > now)
+        .filter(|request| request.is_answerable(now))
         .map(|request| PendingPairRequest {
             code: pair_code(node_fingerprint, &request.identity.fingerprint, &request.nonce, &request.request_id),
             request_id: request.request_id,
@@ -403,7 +448,7 @@ pub fn decide(directory: &Path, request_id: &str, approve: bool, now: i64) -> Re
     let index = state
         .requests
         .iter()
-        .position(|request| request.request_id == request_id && request.status == "pending" && request.expires_at > now)
+        .position(|request| request.request_id == request_id && request.is_answerable(now))
         .ok_or("that pairing request is not waiting any more")?;
     let request = state.requests[index].clone();
     if !approve {
@@ -461,17 +506,32 @@ pub fn decide(directory: &Path, request_id: &str, approve: bool, now: i64) -> Re
     Ok(Some(client))
 }
 
-/// Lets the device that asked learn the answer. Only that device can read it.
+/// Lets the device that asked reveal its nonce and learn the answer. Only that device can.
 pub fn request_status(directory: &Path, statement: &SignedDeviceStatement, now: i64) -> Result<PairRequestOutcome, String> {
     let payload = checked_statement(statement, STATUS_KIND, now)?;
     let request_id = payload["requestId"].as_str().unwrap_or_default();
     let _lock = PairingLock::acquire(directory)?;
-    let state = load_state(directory)?;
-    let request = state
+    let mut state = load_state(directory)?;
+    let index = state
         .requests
         .iter()
-        .find(|request| request.request_id == request_id && request.identity.fingerprint == statement.identity.fingerprint)
+        .position(|request| request.request_id == request_id && request.identity.fingerprint == statement.identity.fingerprint)
         .ok_or("unknown pairing request")?;
+    if let Some(nonce) = payload["nonce"].as_str().filter(|_| state.requests[index].nonce.is_empty()) {
+        let request = &mut state.requests[index];
+        let decoded = URL_SAFE_NO_PAD.decode(nonce).unwrap_or_default();
+        let honest = (16..=64).contains(&decoded.len())
+            && nonce_commitment(&request.identity.fingerprint, nonce) == request.commitment
+            && request.created_at + REVEAL_TTL_MS > now;
+        if !honest {
+            state.requests.remove(index);
+            save_state(directory, &state)?;
+            return Err("the pairing request was not confirmed; ask again".into());
+        }
+        request.nonce = nonce.to_string();
+        save_state(directory, &state)?;
+    }
+    let request = &state.requests[index];
     if request.expires_at <= now && request.status == "pending" {
         return Ok(PairRequestOutcome { status: "expired".into(), client: None });
     }
@@ -835,6 +895,11 @@ mod tests {
         let (statement, nonce) = pair_request_statement(&device, "node-home", "Phone", &[NodeScope::Observe]).unwrap();
         let ticket = submit_request(&directory, "node-home", &statement, &[NodeScope::Observe], now_millis()).unwrap();
         assert!(clients(&directory).unwrap().is_empty(), "a request grants nothing");
+        assert!(pending_requests(&directory, &node_fp, now_millis()).unwrap().is_empty(), "there is no code to compare yet");
+        assert!(decide(&directory, &ticket.request_id, true, now_millis()).is_err());
+        assert!(!statement.payload.to_string().contains(&nonce), "the nonce is not told before the request has its id");
+        let reveal = pair_reveal_statement(&device, &ticket.request_id, &nonce).unwrap();
+        assert_eq!(request_status(&directory, &reveal, now_millis()).unwrap().status, "pending");
         let pending = pending_requests(&directory, &node_fp, now_millis()).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].code, pair_code(&node_fp, &device.public().fingerprint, &nonce, &ticket.request_id));
@@ -846,6 +911,48 @@ mod tests {
         let outcome = request_status(&directory, &poll, now_millis()).unwrap();
         assert_eq!((outcome.status.as_str(), outcome.client), ("approved", Some(client)));
         assert!(decide(&directory, &ticket.request_id, true, now_millis()).is_err(), "an answered request cannot be answered again");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    /// The device asks and reveals, as `node_client::request_pairing` does.
+    fn ask(directory: &Path, device: &NodeIdentity) -> Result<PairRequestTicket, String> {
+        let (statement, nonce) = pair_request_statement(device, "node-home", "Phone", &[NodeScope::Observe])?;
+        let ticket = submit_request(directory, "node-home", &statement, &[NodeScope::Observe], now_millis())?;
+        request_status(directory, &pair_reveal_statement(device, &ticket.request_id, &nonce)?, now_millis())?;
+        Ok(ticket)
+    }
+
+    #[test]
+    fn the_code_cannot_be_searched_for() {
+        let directory = test_directory("search");
+        let (node, device) = identities(&directory);
+        let node_fp = node.public().fingerprint.clone();
+        // A nonce other than the one committed to drops the request.
+        let (statement, nonce) = pair_request_statement(&device, "node-home", "Phone", &[NodeScope::Observe]).unwrap();
+        let ticket = submit_request(&directory, "node-home", &statement, &[NodeScope::Observe], now_millis()).unwrap();
+        let other_nonce = random_token(18).unwrap();
+        assert!(request_status(&directory, &pair_reveal_statement(&device, &ticket.request_id, &other_nonce).unwrap(), now_millis()).is_err());
+        assert!(request_status(&directory, &pair_reveal_statement(&device, &ticket.request_id, &nonce).unwrap(), now_millis()).is_err());
+        assert!(pending_requests(&directory, &node_fp, now_millis()).unwrap().is_empty());
+        // Revealing twice does not change the code.
+        let ticket = submit_request(&directory, "node-home", &statement, &[NodeScope::Observe], now_millis()).unwrap();
+        request_status(&directory, &pair_reveal_statement(&device, &ticket.request_id, &nonce).unwrap(), now_millis()).unwrap();
+        let code = pending_requests(&directory, &node_fp, now_millis()).unwrap()[0].code.clone();
+        request_status(&directory, &pair_reveal_statement(&device, &ticket.request_id, &other_nonce).unwrap(), now_millis()).unwrap();
+        assert_eq!(pending_requests(&directory, &node_fp, now_millis()).unwrap()[0].code, code);
+        // Asking again and again without revealing, to look for a good id, runs out of tries.
+        let accepted = 2 + (0..50)
+            .filter(|_| submit_request(&directory, "node-home", &statement, &[NodeScope::Observe], now_millis()).is_ok())
+            .count();
+        assert_eq!(accepted, MAX_RECENT_REQUESTS);
+        let later = now_millis() + REQUEST_TTL_MS + 1;
+        let mut fresh = load_state(&directory).unwrap();
+        fresh.recent_requests.retain(|at| (later - at).abs() < REQUEST_TTL_MS);
+        assert!(fresh.recent_requests.is_empty(), "and may ask again later");
+        // A device with an older Lume sends its nonce at once, which is what made the search possible.
+        let old = device.sign(serde_json::json!({ "kind": REQUEST_KIND, "nodeId": "node-home", "displayName": "Old", "nonce": nonce, "scopes": [NodeScope::Observe], "at": now_millis() })).unwrap();
+        let _ = fs::remove_dir_all(directory.join(PAIRING_STATE_FILE));
+        assert!(submit_request(&directory, "node-home", &old, &[NodeScope::Observe], now_millis()).unwrap_err().contains("older Lume"));
         let _ = fs::remove_dir_all(directory);
     }
 
@@ -865,8 +972,7 @@ mod tests {
     fn refused_requests_cannot_be_repeated_at_once_and_expire() {
         let directory = test_directory("denied");
         let (_, device) = identities(&directory);
-        let (statement, _) = pair_request_statement(&device, "node-home", "Phone", &[NodeScope::Observe]).unwrap();
-        let ticket = submit_request(&directory, "node-home", &statement, &[NodeScope::Observe], now_millis()).unwrap();
+        let ticket = ask(&directory, &device).unwrap();
         assert!(decide(&directory, &ticket.request_id, false, now_millis()).unwrap().is_none());
         assert!(clients(&directory).unwrap().is_empty());
         let (again, _) = pair_request_statement(&device, "node-home", "Phone", &[NodeScope::Observe]).unwrap();
@@ -886,7 +992,7 @@ mod tests {
         let (greedy, _) = pair_request_statement(&device, "node-home", "Phone", &[NodeScope::Prompt]).unwrap();
         assert!(submit_request(&directory, "node-home", &greedy, &[NodeScope::Observe], now_millis()).is_err());
         let (statement, _) = pair_request_statement(&device, "node-home", "Phone", &[NodeScope::Observe]).unwrap();
-        let ticket = submit_request(&directory, "node-home", &statement, &[NodeScope::Observe], now_millis()).unwrap();
+        let ticket = ask(&directory, &device).unwrap();
         decide(&directory, &ticket.request_id, true, now_millis()).unwrap();
         let spy = pair_status_statement(&stranger, &ticket.request_id).unwrap();
         assert!(request_status(&directory, &spy, now_millis()).is_err(), "only the requester reads the answer");

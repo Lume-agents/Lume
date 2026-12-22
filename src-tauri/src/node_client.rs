@@ -729,9 +729,25 @@ pub fn request_pairing(directory: &Path, discovered: &DiscoveredNode) -> Result<
         Some(serde_json::to_value(&statement).map_err(|error| error.to_string())?),
         &server.certificate_sha256,
     )
-    .map_err(|error| error.replace(" (HTTP 403)", ""))?;
+    .map_err(|error| {
+        if error.contains("invalid client pairing nonce") {
+            // What a Node answers when it is older than the commitment.
+            return "The other computer has an older Lume. Update it, or pair with a link instead.".to_string();
+        }
+        error.replace(" (HTTP 403)", "")
+    })?;
     let request_id = response["requestId"].as_str().ok_or("the Node did not accept the request")?.to_string();
     let expires_at = response["expiresAt"].as_i64().ok_or("the Node did not accept the request")?;
+    // Only now, with the id settled, does the Node learn the nonce: the code cannot be chosen by anyone.
+    let reveal = node_pairing::pair_reveal_statement(&identity, &request_id, &nonce)?;
+    tls_json_request(
+        discovered,
+        "POST",
+        "/v1/pair-status",
+        Some(serde_json::to_value(&reveal).map_err(|error| error.to_string())?),
+        &server.certificate_sha256,
+    )
+    .map_err(|error| error.replace(" (HTTP 403)", ""))?;
     // Derived here from what this device saw, never taken from the Node's answer.
     let code = node_pairing::pair_code(&server.identity.fingerprint, &identity.public().fingerprint, &nonce, &request_id);
     Ok(PairingRequestHandle { request_id, code, expires_at })

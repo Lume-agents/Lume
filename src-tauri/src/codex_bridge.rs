@@ -5,7 +5,7 @@ use std::{
     net::{TcpListener, TcpStream},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Condvar, Mutex, OnceLock,
     },
     thread,
@@ -15,12 +15,17 @@ use std::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
 use std::io::Write;
 use sysinfo::{get_current_pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 use tauri::AppHandle;
 use tungstenite::{
-    accept_hdr, client::connect_with_config, http::StatusCode, protocol::WebSocketConfig,
+    accept_hdr,
+    client::{connect_with_config, IntoClientRequest},
+    handshake::client::Request as ClientRequest,
+    http::{header::AUTHORIZATION, HeaderValue, StatusCode},
+    protocol::WebSocketConfig,
     stream::MaybeTlsStream, Message, WebSocket,
 };
 
@@ -48,6 +53,11 @@ const CODEX_PROMPT_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 static NEXT_PROXY_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROXY_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static SERVER_URL: OnceLock<String> = OnceLock::new();
+/// What a program must present to drive Lume's Codex server. Without it any other program or user of
+/// this computer could, since a local port is open to all of them.
+static SERVER_TOKEN: OnceLock<Option<String>> = OnceLock::new();
+/// The installed Codex is older than its `--ws-auth` option.
+static SERVER_AUTH_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_COMPACTIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 struct CompactionGuard(String);
@@ -1154,8 +1164,11 @@ fn ensure_server_process(process_slot: &Mutex<Option<ManagedChild>>) -> Result<(
             }
         }
     }
-    let mut process = ManagedChild::spawn(command_for_server()?)
-        .map_err(|error| format!("Could not start `codex app-server`: {error}"))?;
+    let spawn = || {
+        ManagedChild::spawn(command_for_server()?)
+            .map_err(|error| format!("Could not start `codex app-server`: {error}"))
+    };
+    let mut process = spawn()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if server_available() {
@@ -1163,7 +1176,12 @@ fn ensure_server_process(process_slot: &Mutex<Option<ManagedChild>>) -> Result<(
             return Ok(());
         }
         if let Some(status) = process.try_wait().map_err(|error| error.to_string())? {
-            return Err(early_exit_message(&status.to_string(), &server_log_tail(&server_log_path(), 600)));
+            let output = server_log_tail(&server_log_path(), 600);
+            if refuses_server_auth(&output) && !SERVER_AUTH_UNSUPPORTED.swap(true, Ordering::Relaxed) {
+                process = spawn()?;
+                continue;
+            }
+            return Err(early_exit_message(&status.to_string(), &output));
         }
         thread::sleep(Duration::from_millis(80));
     }
@@ -1370,10 +1388,28 @@ fn early_exit_message(status: &str, output: &str) -> String {
     }
 }
 
+/// An older Codex stops at once, naming the option it does not know.
+fn refuses_server_auth(output: &str) -> bool {
+    output.contains("unexpected argument") && output.contains("--ws-auth")
+}
+
+fn server_token() -> Option<&'static str> {
+    SERVER_TOKEN.get_or_init(|| random_secret(32).ok()).as_deref()
+}
+
+/// Only the token's digest goes on the command line, which other users can read.
+fn server_auth_arguments(token: &str) -> [String; 4] {
+    let digest = Sha256::digest(token.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    ["--ws-auth".into(), "capability-token".into(), "--ws-token-sha256".into(), digest]
+}
+
 fn command_for_server() -> Result<Command, String> {
     let mut command = crate::executables::codex_app_server_command()?;
+    command.args(["app-server", "--listen", server_url()]);
+    if let Some(token) = server_token().filter(|_| !SERVER_AUTH_UNSUPPORTED.load(Ordering::Relaxed)) {
+        command.args(server_auth_arguments(token));
+    }
     command
-        .args(["app-server", "--listen", server_url()])
         .env("LUME_MANAGED_SESSION", "1")
         .stdin(Stdio::null());
     match File::create(server_log_path()).and_then(|log| log.try_clone().map(|copy| (log, copy))) {
@@ -1424,9 +1460,18 @@ fn connect_server() -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_LOCAL_CODEX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_LOCAL_CODEX_FRAME_BYTES));
-    connect_with_config(server_url(), Some(config), 3)
+    connect_with_config(server_request(server_url(), server_token())?, Some(config), 3)
         .map(|(server, _)| server)
         .map_err(|error| error.to_string())
+}
+
+fn server_request(url: &str, token: Option<&str>) -> Result<ClientRequest, String> {
+    let mut request = url.into_client_request().map_err(|error| error.to_string())?;
+    if let Some(token) = token {
+        let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|error| error.to_string())?;
+        request.headers_mut().insert(AUTHORIZATION, value);
+    }
+    Ok(request)
 }
 
 fn server_url() -> &'static str {
@@ -5998,6 +6043,19 @@ mod tests {
             "",
             false,
         ));
+    }
+
+    #[test]
+    fn the_server_is_opened_with_a_token_only_lume_knows() {
+        let arguments = server_auth_arguments("secret");
+        assert_eq!(arguments[..3], ["--ws-auth", "capability-token", "--ws-token-sha256"]);
+        assert_eq!(arguments[3], "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b");
+        assert!(!arguments.concat().contains("secret"), "the command line is public");
+        let request = server_request("ws://127.0.0.1:1", Some("secret")).unwrap();
+        assert_eq!(request.headers()[AUTHORIZATION], "Bearer secret");
+        assert!(server_request("ws://127.0.0.1:1", None).unwrap().headers().get(AUTHORIZATION).is_none());
+        assert!(refuses_server_auth("error: unexpected argument '--ws-auth' found Usage: codex app-server"));
+        assert!(!refuses_server_auth("error: address in use"));
     }
 
     #[test]

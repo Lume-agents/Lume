@@ -4106,7 +4106,7 @@ mod tests {
         // A device approved by code while the Node runs gets Relay access without a restart, and loses it when revoked.
         let late_dir = std::env::temp_dir().join(format!("lume-relay-late-{unique}"));
         let late = NodeIdentity::load_or_create(&late_dir.join(CLIENT_IDENTITY_DIRECTORY)).unwrap();
-        let (statement, _) = node_pairing::pair_request_statement(
+        let (statement, nonce) = node_pairing::pair_request_statement(
             &late,
             &config.node_id,
             "Late phone",
@@ -4121,6 +4121,8 @@ mod tests {
             now_millis(),
         )
         .unwrap();
+        let reveal = node_pairing::pair_reveal_statement(&late, &ticket.request_id, &nonce).unwrap();
+        node_pairing::request_status(&node_dir, &reveal, now_millis()).unwrap();
         let approved = node_pairing::decide(&node_dir, &ticket.request_id, true, now_millis())
             .unwrap()
             .unwrap();

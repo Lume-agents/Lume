@@ -11,6 +11,7 @@ mod chat_mentions;
 mod claude_control;
 mod claude_permissions;
 mod claude_session;
+mod claude_survivors;
 mod cli_installer;
 pub mod cli_ui;
 mod codex_bridge;
@@ -39,6 +40,7 @@ mod macos_process_supervisor;
 mod mobile_gateway;
 mod mobile_relay;
 mod mobile_server;
+mod mobile_updates;
 mod node_audit;
 mod node_auth;
 pub mod node_bridge;
@@ -54,6 +56,7 @@ pub mod node_sessions;
 mod node_totp;
 mod node_totp_secret;
 mod note_files;
+mod note_previews;
 pub mod omp_rpc;
 mod omp_sessions;
 mod overlay;
@@ -694,18 +697,7 @@ async fn save_scheduled_task(
     task: ScheduledTask,
 ) -> Result<ScheduledTask, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let existing = if task.id.trim().is_empty() {
-            None
-        } else {
-            state.scheduled_task(&task.id)?
-        };
-        let normalized =
-            scheduler::normalize_task_for_save(task, existing.as_ref(), state::now_millis())?;
-        state.save_scheduled_task(&normalized)?;
-        let _ = app.emit("lume://scheduled-tasks-changed", &normalized);
-        Ok(normalized)
-    })
+    tauri::async_runtime::spawn_blocking(move || scheduler::save_task(&app, &state, task))
     .await
     .map_err(|error| error.to_string())?
 }
@@ -718,18 +710,7 @@ async fn toggle_scheduled_task(
     enabled: bool,
 ) -> Result<ScheduledTask, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let now = state::now_millis();
-        let task = state
-            .update_scheduled_task(&task_id, |task| {
-                task.enabled = enabled;
-                task.updated_at = now;
-                task.next_run_at = scheduler::compute_next_run_at(task, now);
-            })?
-            .ok_or_else(|| "Scheduled task not found".to_string())?;
-        let _ = app.emit("lume://scheduled-tasks-changed", &task);
-        Ok(task)
-    })
+    tauri::async_runtime::spawn_blocking(move || scheduler::toggle_task(&app, &state, &task_id, enabled))
     .await
     .map_err(|error| error.to_string())?
 }
@@ -741,11 +722,7 @@ async fn delete_scheduled_task(
     task_id: String,
 ) -> Result<(), String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        state.delete_scheduled_task(&task_id)?;
-        let _ = app.emit("lume://scheduled-tasks-changed", &task_id);
-        Ok(())
-    })
+    tauri::async_runtime::spawn_blocking(move || scheduler::delete_task(&app, &state, &task_id))
     .await
     .map_err(|error| error.to_string())?
 }
@@ -2448,6 +2425,7 @@ async fn list_notes(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn save_session_note(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: Option<String>,
     note_id: Option<String>,
@@ -2458,7 +2436,7 @@ fn save_session_note(
     links: Option<SessionNoteLinks>,
     expected_revision: Option<String>,
 ) -> Result<SessionNote, String> {
-    state.save_session_note(
+    let saved = state.save_session_note(
         session_id.as_deref(),
         note_id.as_deref(),
         &title,
@@ -2467,7 +2445,9 @@ fn save_session_note(
         pinned,
         links.unwrap_or_default(),
         expected_revision.as_deref(),
-    )
+    )?;
+    protocol::emit_notes_changed(&app);
+    Ok(saved)
 }
 
 /// Opens the folder of a project's note files (or of every note) in the system's file manager.
@@ -2589,8 +2569,10 @@ fn list_chat_handoffs(
 }
 
 #[tauri::command]
-fn delete_session_note(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.delete_session_note(&id)
+fn delete_session_note(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.delete_session_note(&id)?;
+    protocol::emit_notes_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -3560,16 +3542,10 @@ fn set_preferences_sync(
             return Err("Unknown font".into());
         }
     }
-    if !matches!(
-        preferences.dark_base.as_str(),
-        "theme" | "graphite" | "black" | "slate" | "custom"
-    ) {
+    if !domain::DARK_BASES.contains(&preferences.dark_base.as_str()) {
         return Err("Unknown dark base".into());
     }
-    if !matches!(
-        preferences.light_base.as_str(),
-        "theme" | "white" | "gray" | "beige" | "custom"
-    ) {
+    if !domain::LIGHT_BASES.contains(&preferences.light_base.as_str()) {
         return Err("Unknown light base".into());
     }
     if !matches!(
@@ -3630,6 +3606,8 @@ fn set_preferences_sync(
     preferences.backdrop.grain = preferences.backdrop.grain.min(100);
     preferences.backdrop.vignette = preferences.backdrop.vignette.min(100);
     preferences.backdrop.glow = preferences.backdrop.glow.min(100);
+    preferences.backdrop.live.normalize();
+    preferences.normalize_panels();
     preferences.accent_opacity = preferences.accent_opacity.clamp(20, 100);
     preferences.workspace_background_opacity =
         preferences.workspace_background_opacity.clamp(35, 100);
@@ -5053,6 +5031,7 @@ pub fn run() {
             let notes_app = app.handle().clone();
             if let Err(error) = state.watch_note_files(move || {
                 let _ = notes_app.emit("lume://notes-changed", ());
+                protocol::emit_notes_changed(&notes_app);
             }) {
                 eprintln!("Lume will not see note files edited outside it: {error}");
             }

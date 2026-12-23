@@ -665,6 +665,39 @@ pub fn claude_registered_pids(session_id: &str) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+/// Headless Claude processes (`claude --print`, the way Lume runs one) registered for this conversation that have
+/// not said they are idle.
+pub fn claude_busy_headless_pids(session_id: &str) -> Vec<u32> {
+    claude_sessions_directory()
+        .map(|directory| claude_busy_headless_pids_in(&directory, session_id))
+        .unwrap_or_default()
+}
+
+fn claude_busy_headless_pids_in(directory: &Path, session_id: &str) -> Vec<u32> {
+    claude_records_in(directory)
+        .filter(|record| record.get("sessionId").and_then(Value::as_str) == Some(session_id))
+        .filter(|record| record.get("entrypoint").and_then(Value::as_str) == Some(CLAUDE_HEADLESS_ENTRYPOINT))
+        .filter(|record| record.get("status").and_then(Value::as_str) != Some("idle"))
+        .filter_map(|record| record.get("pid").and_then(Value::as_u64))
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .collect()
+}
+
+/// What each live Claude process wrote about itself.
+fn claude_records_in(directory: &Path) -> impl Iterator<Item = Value> {
+    fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+}
+
 /// The conversation Claude's registry says a process holds.
 pub fn claude_registered_session(pid: u32) -> Option<String> {
     let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
@@ -685,18 +718,7 @@ fn claude_registered_session_in(directory: &Path, pid: u32) -> Option<String> {
 }
 
 fn claude_registered_pids_in(directory: &Path, session_id: &str) -> Vec<u32> {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
-        })
-        .filter_map(|path| fs::read_to_string(path).ok())
-        .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+    claude_records_in(directory)
         .filter(|record| record.get("sessionId").and_then(Value::as_str) == Some(session_id))
         .filter_map(|record| record.get("pid").and_then(Value::as_u64))
         .filter_map(|pid| u32::try_from(pid).ok())
@@ -4403,6 +4425,32 @@ mod tests {
             &record("interactive", "idle", false),
             never
         ));
+    }
+
+    #[test]
+    fn a_headless_claude_at_work_is_found_by_its_conversation() {
+        let root = env::temp_dir().join(format!("lume-busy-claude-{}-{}", std::process::id(), crate::state::now_millis()));
+        fs::create_dir_all(&root).unwrap();
+        let write = |pid: u32, session: &str, entrypoint: &str, status: Option<&str>| {
+            let mut record = json!({ "pid": pid, "sessionId": session, "kind": "interactive", "entrypoint": entrypoint });
+            if let Some(status) = status {
+                record["status"] = json!(status);
+            }
+            fs::write(root.join(format!("{pid}.json")), record.to_string()).unwrap();
+        };
+        write(11, "chat", "sdk-cli", Some("busy"));
+        // Waiting for the next message, on another conversation, or in a terminal: not work left behind here.
+        write(12, "chat", "sdk-cli", Some("idle"));
+        write(13, "other", "sdk-cli", Some("busy"));
+        write(14, "chat", "cli", Some("busy"));
+        // An older CLI does not say what it is doing.
+        write(15, "chat", "sdk-cli", None);
+        fs::write(root.join("16.key"), "{}").unwrap();
+        let mut found = claude_busy_headless_pids_in(&root, "chat");
+        found.sort_unstable();
+        assert_eq!(found, [11, 15]);
+        assert!(claude_busy_headless_pids_in(&root.join("absent"), "chat").is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

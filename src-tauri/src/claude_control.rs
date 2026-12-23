@@ -14,7 +14,10 @@ use std::{
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::domain::{AgentRateLimit, PermissionSettings, SessionModelOverride};
+use crate::{
+    codex_bridge::{CodexModelOption, CodexReasoningEffortOption, CodexThreadModelSettings},
+    domain::{AgentRateLimit, PermissionSettings, SessionModelOverride},
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIALIZE_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -50,6 +53,37 @@ pub struct ClaudeModelSettings {
     pub model: String,
     pub reasoning_effort: Option<String>,
     pub models: Vec<ClaudeModelOption>,
+}
+
+/// The shape every agent's settings have for the phone and for other computers.
+impl From<ClaudeModelSettings> for CodexThreadModelSettings {
+    fn from(settings: ClaudeModelSettings) -> Self {
+        Self {
+            model: settings.model,
+            reasoning_effort: settings.reasoning_effort,
+            service_tier: None,
+            models: settings
+                .models
+                .into_iter()
+                .map(|option| CodexModelOption {
+                    model: option.model,
+                    display_name: option.display_name,
+                    description: option.description,
+                    is_default: option.is_default,
+                    default_reasoning_effort: option.default_reasoning_effort,
+                    supported_reasoning_efforts: option
+                        .supported_reasoning_efforts
+                        .into_iter()
+                        .map(|effort| CodexReasoningEffortOption {
+                            value: effort.value,
+                            description: effort.description,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            session_modes: None,
+        }
+    }
 }
 
 /// Models the CLI offers, keyed by their versioned ID, plus every alias the
@@ -739,6 +773,38 @@ mod tests {
         assert!(!catalog.option("haiku").unwrap().supports_auto_mode);
         assert!(!efforts("claude-sonnet-4-6").contains(&"xhigh".to_string()));
         assert!(efforts("haiku").is_empty());
+    }
+
+    #[test]
+    fn settings_reach_the_phone_and_other_computers_in_the_shared_shape() {
+        let catalog = model_catalog(&initialize_response());
+        let chosen = SessionModelOverride {
+            model: Some("claude-sonnet-4-6".into()),
+            reasoning_effort: Some("max".into()),
+        };
+        let claude = effective_settings(
+            &catalog,
+            ClaudeModelSources {
+                session_override: Some(&chosen),
+                ..Default::default()
+            },
+        );
+        let shared = CodexThreadModelSettings::from(claude.clone());
+        let sent = serde_json::to_value(&shared).unwrap();
+        assert_eq!(sent["model"], "claude-sonnet-4-6");
+        assert_eq!(sent["reasoningEffort"], "max");
+        assert_eq!(
+            sent["models"].as_array().unwrap().len(),
+            claude.models.len()
+        );
+        let sonnet = &sent["models"][3];
+        assert_eq!(sonnet["displayName"], "Sonnet 4.6");
+        assert_eq!(sonnet["supportedReasoningEfforts"][3]["value"], "max");
+        // Another computer reads the answer back into the same type.
+        assert_eq!(
+            serde_json::from_value::<CodexThreadModelSettings>(sent).unwrap(),
+            shared
+        );
     }
 
     #[test]

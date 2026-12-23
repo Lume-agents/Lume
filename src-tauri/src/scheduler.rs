@@ -28,6 +28,8 @@ use crate::{
 };
 
 const TICK_INTERVAL: Duration = Duration::from_secs(15);
+/// The error a phone gets for a folder that is not on this computer. The code before the colon is what it reads.
+const FOLDER_MISSING: &str = "folder_missing: This folder does not exist on the computer";
 const MIN_INTERVAL_MINUTES: u32 = 5;
 const MAX_INTERVAL_MINUTES: u32 = 7 * 24 * 60;
 
@@ -201,7 +203,7 @@ impl SchedulerRuntime {
         if kept {
             let _ = state.record_scheduled_task_run(&run);
         }
-        let _ = app.emit("lume://scheduled-tasks-changed", &run);
+        automations_changed(app);
 
         if task.notify_desktop {
             let _ = app.emit(
@@ -387,6 +389,60 @@ fn agent_label(agent: &AgentKind) -> &'static str {
         AgentKind::ChatGpt => "ChatGPT",
         AgentKind::Unknown => "Agent",
     }
+}
+
+/// Tells the desktop windows and the phones that an automation or its runs changed.
+fn automations_changed(app: &AppHandle) {
+    let _ = app.emit("lume://scheduled-tasks-changed", ());
+    protocol::emit_automations_changed(app);
+}
+
+pub fn save_task(app: &AppHandle, state: &AppState, task: ScheduledTask) -> Result<ScheduledTask, String> {
+    let existing = if task.id.trim().is_empty() {
+        None
+    } else {
+        state.scheduled_task(&task.id)?
+    };
+    let normalized = normalize_task_for_save(task, existing.as_ref(), now_millis())?;
+    state.save_scheduled_task(&normalized)?;
+    automations_changed(app);
+    Ok(normalized)
+}
+
+pub fn toggle_task(app: &AppHandle, state: &AppState, task_id: &str, enabled: bool) -> Result<ScheduledTask, String> {
+    let now = now_millis();
+    let task = state
+        .update_scheduled_task(task_id, |task| {
+            task.enabled = enabled;
+            task.updated_at = now;
+            task.next_run_at = compute_next_run_at(task, now);
+        })?
+        .ok_or_else(|| "Scheduled task not found".to_string())?;
+    automations_changed(app);
+    Ok(task)
+}
+
+pub fn delete_task(app: &AppHandle, state: &AppState, task_id: &str) -> Result<(), String> {
+    state.delete_scheduled_task(task_id)?;
+    automations_changed(app);
+    Ok(())
+}
+
+/// The computer's offset from UTC now, in minutes (`east = positive`).
+pub fn local_offset_minutes() -> i32 {
+    Local::now().offset().local_minus_utc() / 60
+}
+
+/// An automation as a phone sends it: the folder is typed there and the clock may be of another timezone.
+pub fn task_from_phone(mut task: ScheduledTask) -> Result<ScheduledTask, String> {
+    if task.target_kind == ScheduledTaskTarget::NewSession {
+        let directory = task.working_directory.trim();
+        if !directory.is_empty() && !Path::new(directory).is_dir() {
+            return Err(FOLDER_MISSING.into());
+        }
+    }
+    task.timezone_offset_minutes = local_offset_minutes();
+    Ok(task)
 }
 
 pub fn normalize_task_for_save(
@@ -611,6 +667,21 @@ mod tests {
             let summer = (at("2027-03-28T01:00:00Z")..at("2027-10-31T01:00:00Z")).contains(&now);
             FixedOffset::east_opt(if summer { 3600 } else { 0 }).unwrap()
         }
+    }
+
+    #[test]
+    fn a_phone_picks_a_folder_of_this_computer_and_its_clock() {
+        let task = |directory: &str| ScheduledTask {
+            working_directory: directory.into(),
+            timezone_offset_minutes: 777,
+            ..ScheduledTask::default()
+        };
+        let here = std::env::temp_dir().to_string_lossy().into_owned();
+        assert_eq!(task_from_phone(task(&here)).unwrap().timezone_offset_minutes, local_offset_minutes());
+        assert!(task_from_phone(task("/no/such/folder")).unwrap_err().starts_with("folder_missing"));
+        // A chat that is open has its own folder.
+        let chat = ScheduledTask { target_kind: ScheduledTaskTarget::ExistingSession, ..task("/no/such/folder") };
+        assert!(task_from_phone(chat).is_ok());
     }
 
     #[test]

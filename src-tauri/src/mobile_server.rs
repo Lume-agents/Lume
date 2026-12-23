@@ -39,6 +39,7 @@ use crate::{
     domain::{MobileScope, PairedDevice},
     mobile_gateway::{local_desktop_name, relay_public_key_fingerprint, MobileGateway},
     mobile_relay::MobileRelayController,
+    mobile_updates::{drop_unseen_results, PhoneFeed},
     protocol::{
         self, HubSnapshot, HubStreamMessage, PROTOCOL_VERSION, STREAM_HEARTBEAT_INTERVAL_MS,
     },
@@ -57,13 +58,17 @@ const REALTIME_PATH: &str = "/api/v1/ws";
 const REALTIME_SUBPROTOCOL: &str = "lume.hub.v1";
 const REALTIME_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const REALTIME_READ_TIMEOUT: Duration = Duration::from_millis(5);
+/// The least time between two updates. A phone that gets whole snapshots needs longer to take each one in.
+const REALTIME_PATCH_INTERVAL: Duration = Duration::from_millis(150);
+const REALTIME_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(600);
 /// How often a quiet connection checks that its phone is still paired.
 const REALTIME_ACCESS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const MOBILE_ACTIVITY_LIMIT: usize = 120;
 const MOBILE_WORKFLOW_HISTORY_LIMIT: usize = 50;
 
 pub(crate) fn mobile_snapshot(state: &AppState) -> Result<HubSnapshot, String> {
-    let sessions = state.bounded_sessions(MOBILE_ACTIVITY_LIMIT)?;
+    let mut sessions = state.bounded_sessions(MOBILE_ACTIVITY_LIMIT)?;
+    sessions.iter_mut().for_each(drop_unseen_results);
     let groups = state.preferences()?.workflow_groups;
     let history = state.workflow_history(MOBILE_WORKFLOW_HISTORY_LIMIT)?;
     Ok(HubSnapshot::new(sessions).with_workflows(groups, history))
@@ -737,6 +742,9 @@ pub(crate) struct SecureStreamAuthPayload {
     pub(crate) timestamp: i64,
     pub(crate) request_nonce: String,
     pub(crate) stream_nonce: String,
+    /// The phone takes updates that carry only what changed. Phones before 1.1.0 do not say so.
+    #[serde(default)]
+    pub(crate) patches: bool,
 }
 
 #[derive(Serialize)]
@@ -848,7 +856,7 @@ fn handle_realtime_stream<S: MobileStream>(
     }
 
     let mut socket = WebSocket::from_raw_socket(stream, Role::Server, None);
-    let (device_id, key, stream_nonce) = match authenticate_realtime_stream(&mut socket, &state, &gateway) {
+    let (device_id, key, stream_nonce, patches) = match authenticate_realtime_stream(&mut socket, &state, &gateway) {
         Ok(authenticated) => authenticated,
         Err(StreamAuthError::Revoked) => {
             let _ = socket.close(Some(CloseFrame {
@@ -898,6 +906,11 @@ fn handle_realtime_stream<S: MobileStream>(
             return;
         }
     };
+    let mut feed = PhoneFeed::new(patches);
+    if feed.start(&snapshot, message_sequence + 1).is_err() {
+        let _ = socket.close(None);
+        return;
+    }
     if send_secure_stream_message(
         &mut socket,
         &key,
@@ -918,12 +931,19 @@ fn handle_realtime_stream<S: MobileStream>(
         .set_mobile_read_timeout(Some(REALTIME_READ_TIMEOUT));
     let mut last_heartbeat = Instant::now();
     let mut last_access_check = Instant::now();
+    let update_interval = if patches { REALTIME_PATCH_INTERVAL } else { REALTIME_SNAPSHOT_INTERVAL };
+    let mut last_update = Instant::now();
     while running.load(Ordering::Relaxed) {
         match read_realtime_control(&mut socket) {
             Ok(true) => {}
             Ok(false) | Err(_) => break,
         }
-        let events = protocol::events_since(event_sequence);
+        // What happens in the meantime goes in the next update, so a phone never works through old states.
+        let events = if last_update.elapsed() >= update_interval {
+            protocol::events_since(event_sequence)
+        } else {
+            Vec::new()
+        };
         // Checked before anything is sent, so nothing reaches a phone removed a moment ago.
         if !events.is_empty() || last_access_check.elapsed() >= REALTIME_ACCESS_CHECK_INTERVAL {
             // The phone forgets this computer when told it was removed, so a failed check is not that.
@@ -943,8 +963,14 @@ fn handle_realtime_stream<S: MobileStream>(
             last_access_check = Instant::now();
         }
         if !events.is_empty() {
-            let snapshot = match mobile_snapshot(&state) {
-                Ok(snapshot) => snapshot,
+            let latest = events
+                .last()
+                .map(|event| event.sequence)
+                .unwrap_or(event_sequence);
+            let update = mobile_snapshot(&state)
+                .and_then(|snapshot| feed.update(events, &snapshot, message_sequence + 1));
+            let update = match update {
+                Ok(update) => update,
                 Err(message) => {
                     if send_secure_stream_message(
                         &mut socket,
@@ -965,22 +991,22 @@ fn handle_realtime_stream<S: MobileStream>(
                     continue;
                 }
             };
-            let latest = events
-                .last()
-                .map(|event| event.sequence)
-                .unwrap_or(event_sequence);
-            if send_secure_stream_message(
-                &mut socket,
-                &key,
-                &stream_nonce,
-                &mut message_sequence,
-                &HubStreamMessage::Update { events, snapshot },
-            )
-            .is_err()
-            {
-                break;
+            if let Some((message, view)) = update {
+                if send_secure_stream_message(
+                    &mut socket,
+                    &key,
+                    &stream_nonce,
+                    &mut message_sequence,
+                    &message,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                feed.sent(view);
             }
             event_sequence = latest;
+            last_update = Instant::now();
         }
         if last_heartbeat.elapsed() >= Duration::from_millis(STREAM_HEARTBEAT_INTERVAL_MS) {
             if socket.send(Message::Ping(Vec::new().into())).is_err() {
@@ -1078,7 +1104,7 @@ fn authenticate_realtime_stream<S: Read + Write>(
     socket: &mut WebSocket<S>,
     state: &AppState,
     gateway: &MobileGateway,
-) -> Result<(String, [u8; 32], String), StreamAuthError> {
+) -> Result<(String, [u8; 32], String, bool), StreamAuthError> {
     let message = loop {
         match socket.read().map_err(|_| StreamAuthError::Transient("stream_read_failed"))? {
             Message::Text(value) => break value,
@@ -1121,7 +1147,7 @@ fn authenticate_realtime_stream<S: Read + Write>(
     {
         return Err(StreamAuthError::Transient("replayed_auth"));
     }
-    Ok((device.id, key, payload.stream_nonce))
+    Ok((device.id, key, payload.stream_nonce, payload.patches))
 }
 
 fn send_secure_stream_message<S: Read + Write>(
@@ -1388,7 +1414,14 @@ fn route_core(
             | protocol::HubCommand::RemoveMcpServer { .. }
             | protocol::HubCommand::PrepareChatMentions { .. }
             | protocol::HubCommand::SendChatHandoff { .. }
-            | protocol::HubCommand::PrepareAttachedNotes { .. } => MobileScope::Prompt,
+            | protocol::HubCommand::PrepareAttachedNotes { .. }
+            // An automation sends prompts by itself, and a note is written on the computer.
+            | protocol::HubCommand::SaveAutomation { .. }
+            | protocol::HubCommand::ToggleAutomation { .. }
+            | protocol::HubCommand::DeleteAutomation { .. }
+            | protocol::HubCommand::RunAutomation { .. }
+            | protocol::HubCommand::SaveNote { .. }
+            | protocol::HubCommand::DeleteNote { .. } => MobileScope::Prompt,
             // A server reached by address only adds tools, which the agent still asks to use. Any other is a
             // command this computer runs as soon as the server is checked, so adding it is approving it.
             protocol::HubCommand::AddMcpServer { transport, .. } => {
@@ -1404,7 +1437,10 @@ fn route_core(
             | protocol::HubCommand::GetDesktopAppearance {}
             | protocol::HubCommand::GetDesktopComposerSettings {}
             | protocol::HubCommand::ListMcpServers { .. }
-            | protocol::HubCommand::ListNotes { .. } => MobileScope::Monitor,
+            | protocol::HubCommand::ListNotes { .. }
+            | protocol::HubCommand::ListAutomations {}
+            | protocol::HubCommand::BrowseNotes { .. }
+            | protocol::HubCommand::GetNote { .. } => MobileScope::Monitor,
             protocol::HubCommand::ReportMobileVersion { .. } => MobileScope::Monitor,
         };
         if !device.scopes.contains(&required_scope) {
@@ -2583,6 +2619,45 @@ mod tests {
         let prompting = route(start("workflow-mobile-prompt"), &state, &gateway);
         assert!(prompting.starts_with("HTTP/1.1 503"));
         assert!(prompting.contains("desktop_unavailable"));
+    }
+
+    #[test]
+    fn a_phone_that_only_watches_reads_automations_and_notes_but_does_not_change_them() {
+        let (state, gateway, credentials) = paired(vec![MobileScope::Monitor]);
+        let send = |id: &str, mut command: serde_json::Value| {
+            command["requestId"] = id.into();
+            route(request("POST", "/api/v1/commands", Some(&credentials.token), command), &state, &gateway)
+        };
+        let task = serde_json::json!({ "name": "Resumo", "prompt": "Resuma o dia", "workingDirectory": "/app" });
+        let reads = [
+            serde_json::json!({ "type": "list_automations" }),
+            serde_json::json!({ "type": "browse_notes" }),
+            serde_json::json!({ "type": "get_note", "noteId": "project-note:1" }),
+        ];
+        let changes = [
+            serde_json::json!({ "type": "save_automation", "task": task }),
+            serde_json::json!({ "type": "toggle_automation", "taskId": "auto-1", "enabled": true }),
+            serde_json::json!({ "type": "run_automation", "taskId": "auto-1" }),
+            serde_json::json!({ "type": "delete_automation", "taskId": "auto-1" }),
+            serde_json::json!({ "type": "save_note", "title": "", "body": "texto", "kind": "note", "pinned": false, "tags": [] }),
+            serde_json::json!({ "type": "delete_note", "noteId": "project-note:1" }),
+        ];
+        // Past the scope the gateway asks for the desktop app, which is not open in this test.
+        for (index, command) in reads.iter().enumerate() {
+            let response = send(&format!("read-{index}"), command.clone());
+            assert!(response.contains("desktop_unavailable"), "{command}: {response}");
+        }
+        for (index, command) in changes.iter().enumerate() {
+            let response = send(&format!("watch-{index}"), command.clone());
+            assert!(response.starts_with("HTTP/1.1 403") && response.contains("scope_required"), "{command}: {response}");
+        }
+        state
+            .set_mobile_device_scopes(&credentials.device.id, &[MobileScope::Monitor, MobileScope::Prompt])
+            .unwrap();
+        for (index, command) in changes.iter().enumerate() {
+            let response = send(&format!("prompt-{index}"), command.clone());
+            assert!(response.contains("desktop_unavailable"), "{command}: {response}");
+        }
     }
 
     #[test]

@@ -1515,6 +1515,10 @@ fn start_queue_dispatcher(
         .name("lume-codex-queue".into())
         .spawn(move || loop {
             thread::sleep(Duration::from_secs(1));
+            // The list of conversations is only put together when something waits here, which is rare.
+            if queued_prompts.lock().map_or(true, |queues| queues.values().all(VecDeque::is_empty)) {
+                continue;
+            }
             let sessions = match state.sessions() {
                 Ok(sessions) => sessions,
                 Err(_) => continue,

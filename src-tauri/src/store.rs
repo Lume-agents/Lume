@@ -280,7 +280,40 @@ impl Store {
             )
             .map_err(|error| error.to_string())?;
 
-        Ok(Self { connection })
+        let store = Self { connection };
+        store.reclassify_peer_messages()?;
+        Ok(store)
+    }
+
+    /// What other Claude sessions sent was once kept among the person's prompts; it becomes what it is, so the
+    /// prompt index and the search stop listing it as something they wrote.
+    fn reclassify_peer_messages(&self) -> Result<(), String> {
+        let rows = self
+            .connection
+            .prepare(
+                "SELECT rowid, payload FROM conversation_activities
+                 WHERE payload LIKE '%<cross-session-message%' AND json_extract(payload, '$.kind') = 'prompt'",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|error| error.to_string())?;
+        for (row, payload) in rows {
+            let Ok(activity) = serde_json::from_str::<SessionActivity>(&payload) else {
+                continue;
+            };
+            let activity = crate::adapters::as_peer_message(activity);
+            if activity.kind == "prompt" {
+                continue;
+            }
+            let payload = serde_json::to_string(&activity).map_err(|error| error.to_string())?;
+            self.connection
+                .execute("UPDATE conversation_activities SET payload = ?1 WHERE rowid = ?2", params![payload, row])
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn load_sessions(&self) -> Result<Vec<AgentSession>, String> {
@@ -780,7 +813,7 @@ impl Store {
             // goes it becomes a prompt under another id, and a copy kept from before would come back as queued.
             || (activity.kind == "queued_prompt" && activity.status != "waiting")
             || (activity.kind == "message" && activity.status != "running")
-            || matches!(activity.kind.as_str(), "plan" | "plan_document" | "warning" | "compact" | "connection" | "model_change")
+            || matches!(activity.kind.as_str(), "plan" | "plan_document" | "warning" | "compact" | "connection" | "model_change" | crate::adapters::PEER_MESSAGE_KIND)
             || (activity.kind == "tool"
                 && ["create_goal", "get_goal", "update_goal", "todo_write"]
                     .iter()
@@ -2512,6 +2545,54 @@ mod tests {
         assert_eq!(saved.tags, ["release"]);
         assert_eq!(saved.prompt_activity_id.as_deref(), Some("prompt-7"));
         assert_eq!(store.session_notes("").unwrap().len(), 1, "a project note has no chat");
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn messages_from_other_sessions_kept_as_prompts_become_what_they_are() {
+        let path = std::env::temp_dir().join(format!("lume-peer-{}-{}.db", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let row = |id: &str, detail: &str| {
+            let activity = SessionActivity {
+                id: id.into(),
+                kind: "prompt".into(),
+                title: "Prompt enviado".into(),
+                detail: Some(detail.into()),
+                status: "completed".into(),
+                created_at: 7,
+                files: Vec::new(),
+                attachments: Vec::new(),
+                append_detail: false,
+            };
+            serde_json::to_string(&activity).unwrap()
+        };
+        {
+            let store = Store::open(&path).expect("database");
+            for (id, detail) in [
+                ("peer", "<cross-session-message from=\"uds:/x.sock\" from-name=\"src-f2\">\nParei aqui.\n</cross-session-message>"),
+                ("typed", "O que é <cross-session-message from=\"x\">oi</cross-session-message>?"),
+            ] {
+                store
+                    .connection
+                    .execute(
+                        "INSERT INTO conversation_activities(thread_key, activity_id, payload, created_at) VALUES ('claude_code:chat', ?1, ?2, 7)",
+                        params![id, row(id, detail)],
+                    )
+                    .unwrap();
+            }
+        }
+        let store = Store::open(&path).expect("reopened");
+        let kept = store
+            .connection
+            .prepare("SELECT payload FROM conversation_activities ORDER BY activity_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|payload| serde_json::from_str::<SessionActivity>(&payload.unwrap()).unwrap())
+            .map(|activity| (activity.id, activity.kind, activity.title, activity.detail.unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(kept[0], ("peer".to_string(), "peer_message".to_string(), "src-f2".to_string(), "Parei aqui.".to_string()));
+        assert_eq!(kept[1].1, "prompt", "a prompt that only mentions one is still the person's");
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

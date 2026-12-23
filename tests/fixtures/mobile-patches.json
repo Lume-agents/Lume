@@ -1,0 +1,68 @@
+{
+  "about": "Updates of the phone stream. The desktop computes `patch` (mobile_updates.rs); the phone applies it (snapshotPatch.ts, LumeSnapshotPatch.kt).",
+  "cases": [
+    {
+      "name": "a message grows, a step arrives and the oldest one leaves",
+      "base": {
+        "generatedAt": 1, "desktopVersion": "1", "workflowGroups": [],
+        "sessions": [
+          { "id": "a", "status": "running", "pendingPermission": { "id": "p" }, "activities": [{ "id": "1", "detail": "old" }, { "id": "2", "detail": "Hel" }, { "id": "3", "detail": "ls" }], "results": [{ "id": "r1", "response": "one" }] },
+          { "id": "b", "status": "completed", "activities": [{ "id": "9", "detail": "untouched" }], "results": [] }
+        ]
+      },
+      "next": {
+        "generatedAt": 2, "desktopVersion": "1", "workflowGroups": [],
+        "sessions": [
+          { "id": "a", "status": "completed", "activities": [{ "id": "2", "detail": "Hello" }, { "id": "3", "detail": "ls" }, { "id": "4", "detail": "done" }], "results": [{ "id": "r1", "response": "one" }] },
+          { "id": "b", "status": "completed", "activities": [{ "id": "9", "detail": "untouched" }], "results": [] }
+        ]
+      },
+      "patch": {
+        "base": 7,
+        "fields": { "generatedAt": 2 },
+        "sessionIds": ["a", "b"],
+        "sessions": [
+          {
+            "id": "a",
+            "fields": { "status": "completed" },
+            "removed": ["pendingPermission"],
+            "lists": { "activities": { "ids": ["2", "3", "4"], "items": [{ "id": "2", "detail": "Hello" }, { "id": "4", "detail": "done" }] } }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a step changes in place",
+      "base": { "generatedAt": 1, "sessions": [{ "id": "a", "activities": [{ "id": "1", "status": "running" }, { "id": "2", "status": "running" }], "results": [] }] },
+      "next": { "generatedAt": 1, "sessions": [{ "id": "a", "activities": [{ "id": "1", "status": "completed" }, { "id": "2", "status": "running" }], "results": [] }] },
+      "patch": {
+        "base": 7,
+        "fields": {},
+        "sessionIds": ["a"],
+        "sessions": [{ "id": "a", "fields": {}, "lists": { "activities": { "items": [{ "id": "1", "status": "completed" }] } } }]
+      }
+    },
+    {
+      "name": "a conversation opens in front, another closes",
+      "base": { "generatedAt": 1, "sessions": [{ "id": "a", "activities": [], "results": [] }, { "id": "b", "activities": [], "results": [] }] },
+      "next": { "generatedAt": 1, "sessions": [{ "id": "c", "status": "running", "activities": [{ "id": "1" }], "results": [] }, { "id": "b", "activities": [], "results": [] }] },
+      "patch": {
+        "base": 7,
+        "fields": {},
+        "sessionIds": ["c", "b"],
+        "sessions": [{ "id": "c", "fields": { "id": "c", "status": "running", "activities": [{ "id": "1" }], "results": [] } }]
+      }
+    },
+    {
+      "name": "a list that cannot go item by item goes whole",
+      "base": { "generatedAt": 1, "sessions": [{ "id": "a", "activities": [{ "id": "1" }, { "id": "2" }], "results": [] }] },
+      "next": { "generatedAt": 1, "sessions": [{ "id": "a", "activities": [{ "id": "1" }, { "id": "1", "detail": "same id" }], "results": [] }] },
+      "patch": {
+        "base": 7,
+        "fields": {},
+        "sessionIds": ["a"],
+        "sessions": [{ "id": "a", "fields": { "activities": [{ "id": "1" }, { "id": "1", "detail": "same id" }] } }]
+      }
+    }
+  ]
+}

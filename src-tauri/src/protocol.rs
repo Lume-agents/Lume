@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter};
 use crate::{
     domain::{
         AgentKind, AgentSession, InternalService, PermissionAction, PromptAttachmentInput,
-        PromptDelivery, QuestionAnswer, SessionActivity, SessionControlOrigin, SessionSource,
+        PromptDelivery, QuestionAnswer, ScheduledTask, SessionActivity, SessionControlOrigin, SessionSource,
         SessionStatus, WorkflowGroupDefinition, WorkflowHistoryRecord, WorkflowRole,
     },
     state::{now_millis, visible_subagent_ids},
@@ -43,7 +43,12 @@ pub const PROTOCOL_FEATURES: &[&str] = &[
     "workflows",
     "workflow_history",
     "scheduled_tasks",
+    // The phone's Automations and Notes screens.
+    "automations",
+    "notes",
 ];
+/// The longest note, in characters.
+pub const MAX_NOTE_CHARS: usize = 128 * 1024;
 pub const STREAM_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -437,27 +442,23 @@ pub(crate) fn archived_plan_from_activity(activity: &SessionActivity) -> Option<
 }
 
 pub(crate) fn looks_like_full_plan_document(content: &str) -> bool {
-    let normalized = content.to_ascii_lowercase();
-    let has_plan_title = normalized.lines().any(|line| {
+    // Every message of every conversation comes through here, so nothing is copied to be compared.
+    let starts = |line: &str, prefix: &str| {
+        line.as_bytes().get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
+    let (mut has_plan_title, mut section_count, mut phase_count) = (false, 0, 0);
+    for line in content.lines() {
+        if line.trim_start().starts_with("## ") {
+            section_count += 1;
+        }
         let line = line.trim().trim_start_matches('#').trim();
-        line.starts_with("planejamento")
-            || line.starts_with("plano ")
-            || line == "plano"
-            || line.starts_with("implementation plan")
-            || line.starts_with("workflow plan")
-    });
-    let section_count = content
-        .lines()
-        .filter(|line| line.trim_start().starts_with("## "))
-        .count();
-    let phase_count = normalized
-        .lines()
-        .filter(|line| {
-            let line = line.trim().trim_start_matches('#').trim();
-            line.starts_with("fase ") || line.starts_with("phase ")
-        })
-        .count();
-
+        has_plan_title = has_plan_title
+            || line.eq_ignore_ascii_case("plano")
+            || ["planejamento", "plano ", "implementation plan", "workflow plan"].iter().any(|prefix| starts(line, prefix));
+        if starts(line, "fase ") || starts(line, "phase ") {
+            phase_count += 1;
+        }
+    }
     has_plan_title && (section_count >= 2 || phase_count >= 2)
 }
 
@@ -1532,6 +1533,51 @@ pub enum HubCommand {
         note_ids: Vec<String>,
         budget: usize,
     },
+    /// The scheduled automations, their last runs and the agents one can start.
+    ListAutomations {},
+    SaveAutomation {
+        task: ScheduledTask,
+    },
+    ToggleAutomation {
+        task_id: String,
+        enabled: bool,
+    },
+    DeleteAutomation {
+        task_id: String,
+    },
+    RunAutomation {
+        task_id: String,
+    },
+    /// The phone's Notes screen: the start of each note, without its whole text.
+    BrowseNotes {
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        query: String,
+    },
+    GetNote {
+        note_id: String,
+    },
+    SaveNote {
+        #[serde(default)]
+        note_id: Option<String>,
+        title: String,
+        body: String,
+        kind: String,
+        pinned: bool,
+        /// Left out to keep the note's own.
+        #[serde(default)]
+        project: Option<String>,
+        tags: Vec<String>,
+        /// The note as the phone read it; a file changed since is not overwritten.
+        #[serde(default)]
+        expected_revision: Option<String>,
+    },
+    DeleteNote {
+        note_id: String,
+    },
 }
 
 fn default_handoff_include_context() -> bool {
@@ -1804,6 +1850,38 @@ impl HubCommandRequest {
                     validate_identifier("note_id", note_id, 256)?;
                 }
             }
+            HubCommand::ListAutomations {} => {}
+            // The scheduler checks the rest of an automation when it saves it.
+            HubCommand::SaveAutomation { task } => {
+                if task.id.len() > 256 || task.name.len() > 512 || task.working_directory.len() > 4096 {
+                    return Err(ProtocolError::new("automation_invalid", "A automação informada é inválida"));
+                }
+            }
+            HubCommand::ToggleAutomation { task_id, .. }
+            | HubCommand::DeleteAutomation { task_id }
+            | HubCommand::RunAutomation { task_id } => {
+                validate_identifier("task_id", task_id, 256)?;
+            }
+            HubCommand::BrowseNotes { query, .. } => {
+                if query.len() > 256 {
+                    return Err(ProtocolError::new("query_too_long", "A busca é longa demais"));
+                }
+            }
+            HubCommand::GetNote { note_id } | HubCommand::DeleteNote { note_id } => {
+                validate_identifier("note_id", note_id, 256)?;
+            }
+            HubCommand::SaveNote { note_id, body, tags, .. } => {
+                if let Some(note_id) = note_id {
+                    validate_identifier("note_id", note_id, 256)?;
+                }
+                // Cut short, a note would be saved without its end.
+                if body.chars().count() > MAX_NOTE_CHARS {
+                    return Err(ProtocolError::new("note_too_long", "A nota passa do limite de 128 mil caracteres"));
+                }
+                if tags.len() > 64 {
+                    return Err(ProtocolError::new("too_many_tags", "A nota tem tags demais"));
+                }
+            }
             HubCommand::PreviewWorkflowContext { group, connection_id, objective } => {
                 validate_identifier("workflow_id", &group.0.id, 256)?;
                 validate_identifier("connection_id", connection_id, 256)?;
@@ -1974,6 +2052,8 @@ impl HubCommandResponse {
 pub enum HubEvent {
     SessionsChanged,
     WorkflowsChanged,
+    AutomationsChanged,
+    NotesChanged,
     UsageReset {
         agent: AgentKind,
         window_id: String,
@@ -2019,6 +2099,11 @@ pub enum HubStreamMessage {
     Update {
         events: Vec<HubEventEnvelope>,
         snapshot: HubSnapshot,
+    },
+    /// What changed since an earlier message of the stream, for a phone that asked for patches.
+    Patch {
+        events: Vec<HubEventEnvelope>,
+        patch: crate::mobile_updates::SnapshotPatch,
     },
     Error {
         code: String,
@@ -2083,6 +2168,18 @@ pub fn emit_workflows_changed(app: &AppHandle) {
     let _ = app.emit("lume://hub-event", event);
 }
 
+/// An automation was saved, turned on or off, deleted or run: a phone showing them asks for them again.
+pub fn emit_automations_changed(app: &AppHandle) {
+    let event = record_hub_event(HubEvent::AutomationsChanged);
+    let _ = app.emit("lume://hub-event", event);
+}
+
+/// A note was saved or deleted, here or by editing its file.
+pub fn emit_notes_changed(app: &AppHandle) {
+    let event = record_hub_event(HubEvent::NotesChanged);
+    let _ = app.emit("lume://hub-event", event);
+}
+
 /// A fresh provider snapshot confirmed a new quota window. Mobile receives it over its existing
 /// authenticated stream, with no conversation or account information in the event.
 pub fn emit_usage_reset(app: &AppHandle, agent: AgentKind, window_id: String, window_label: String, remaining_percent: u8) {
@@ -2112,6 +2209,11 @@ pub fn emit_scheduled_task(
 #[cfg(test)]
 pub(crate) fn record_test_usage_reset() {
     record_hub_event(HubEvent::UsageReset { agent: AgentKind::Codex, window_id: "test-window".into(), window_label: "5h".into(), remaining_percent: 0 });
+}
+
+#[cfg(test)]
+pub(crate) fn record_test_sessions_changed() {
+    record_hub_event(HubEvent::SessionsChanged);
 }
 
 fn record_hub_event(event: HubEvent) -> HubEventEnvelope {
@@ -3224,4 +3326,18 @@ mod tests {
         .expect("parses");
         assert_eq!(empty_handoff.validate().unwrap_err().code, "handoff_instruction_invalid");
     }
+
+    #[test]
+    fn a_plan_document_has_a_title_and_parts() {
+        assert!(looks_like_full_plan_document("# PLANO de entrega\n\n## Um\n\n## Dois"));
+        assert!(looks_like_full_plan_document("  ## Implementation Plan\nPhase 1\n### phase 2"));
+        assert!(looks_like_full_plan_document("Plano\nFase 1\nFASE 2"));
+        // Words that only begin alike, a single part, or a title in the middle of a line are ordinary messages.
+        assert!(!looks_like_full_plan_document("Planos\n## Um\n## Dois"));
+        assert!(!looks_like_full_plan_document("Plano\n## Um"));
+        assert!(!looks_like_full_plan_document("O plano é este\n## Um\n## Dois"));
+        assert!(!looks_like_full_plan_document("plané\n## Um\n## Dois"));
+        assert!(!looks_like_full_plan_document(""));
+    }
+
 }

@@ -395,13 +395,14 @@ impl Drop for ClaudePrintRun {
     }
 }
 
-/// Whether a Claude process Lume started is working on a turn of this conversation. False means
-/// a chat that reads as running has nothing behind it: its turn ended without Lume hearing it.
+/// Whether a Claude process this Lume or an earlier one started is working on a turn of this conversation.
+/// False means a chat that reads as running has nothing behind it: its turn ended without Lume hearing it.
 pub fn claude_turn_alive(session_id: &str) -> bool {
     claude_print_runs()
         .lock()
         .is_ok_and(|runs| runs.contains_key(session_id))
         || crate::claude_session::get(session_id).is_some_and(|live| live.is_running())
+        || crate::claude_survivors::is_followed(session_id)
 }
 
 /// After a cancel, the queue waits for you instead of running on by itself.
@@ -488,6 +489,19 @@ pub fn reconcile_stalled_claude_turns(state: &AppState, app: &AppHandle) {
         let print_run = claude_print_runs()
             .lock()
             .is_ok_and(|runs| runs.contains_key(&session.id));
+        let reads_as_running = matches!(
+            session.status,
+            crate::domain::SessionStatus::Running | crate::domain::SessionStatus::PermissionRequired
+        );
+        // The Claude of a Lume that ended abruptly may still be working on it.
+        let first_look = crate::claude_survivors::first_look(&session.id);
+        if process.is_none()
+            && !print_run
+            && (reads_as_running || first_look)
+            && crate::claude_survivors::follow(app, state, &session.id, native_id)
+        {
+            continue;
+        }
         let stall = stalled_claude_turn(
             &session.status,
             now - session.updated_at,
@@ -536,6 +550,35 @@ pub fn end_stalled_claude_turn(app: &AppHandle, state: &AppState, session_id: &s
         return;
     }
     finish_claude_prompt(app, state, session_id, native_id, Err(STALLED_TURN_NOTICE.into()));
+}
+
+/// Shows a chat as working when the Claude behind it was started by an earlier Lume.
+pub fn report_claude_working(app: &AppHandle, state: &AppState, session_id: &str, native_id: &str) {
+    let _ = event_server::publish_event(state, app, claude_prompt_event(session_id, native_id));
+    crate::protocol::emit_sessions_changed(app);
+}
+
+/// How long the last steps of a process that ended take to arrive from its hooks.
+const LAST_STEPS_GRACE: Duration = Duration::from_millis(1_500);
+
+/// Ends the turn of a Claude an earlier Lume left working, now that its process is gone, and lets the next message go.
+pub fn finish_left_behind_claude(app: &AppHandle, state: &AppState, session_id: &str, native_id: &str) {
+    if let Some(interrupt) = take_claude_interrupt(session_id) {
+        follow_claude_interrupt(app, state, session_id, interrupt);
+        return;
+    }
+    thread::sleep(LAST_STEPS_GRACE);
+    let Ok(session) = state.connected_session(session_id) else {
+        return;
+    };
+    if matches!(
+        session.status,
+        crate::domain::SessionStatus::Running | crate::domain::SessionStatus::PermissionRequired
+    ) {
+        end_stalled_claude_turn(app, state, session_id, native_id);
+    } else {
+        let _ = run_next_queued_claude_prompt(app, state, session_id, false);
+    }
 }
 
 /// Whether the latest turn's last step is a reply from Claude, with no tool or other step after it.
@@ -702,7 +745,7 @@ fn is_oauth_collision(output: &std::process::Output) -> bool {
         .any(|bytes| String::from_utf8_lossy(bytes).to_lowercase().contains(OAUTH_COLLISION))
 }
 
-fn claude_interrupt_pending(session_id: &str) -> bool {
+pub(crate) fn claude_interrupt_pending(session_id: &str) -> bool {
     claude_interrupts().lock().map(|interrupts| interrupts.contains_key(session_id)).unwrap_or(false)
 }
 
@@ -739,6 +782,9 @@ pub fn launch_claude_prompt(
         .ok_or("A sessão Claude não informou o ID para retomada")?;
     if crate::integrations::claude_session_open_interactively(&native_id) {
         return Err("Esta conversa do Claude está aberta no terminal. Envie a mensagem por lá ou feche o terminal para continuar pelo Lume.".into());
+    }
+    if crate::claude_survivors::is_followed(&session_id) {
+        return Err("O Claude que já estava nesta conversa ainda está trabalhando. Espere ele terminar ou pare a tarefa.".into());
     }
     // A stop that raced the previous run's exit must not be taken for this run's.
     forget_claude_interrupt(&session_id);

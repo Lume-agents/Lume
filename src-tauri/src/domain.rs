@@ -840,7 +840,54 @@ pub struct SurfacePalette {
     pub sidebar: Option<String>,
 }
 
-/// What sits behind the Workspace chats: a plain color, a gradient, and optional effects.
+/// A picture drawn in dots over the backdrop, in the theme's colors, that moves a little.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LiveWallpaper {
+    /// "none" or one of [`LIVE_WALLPAPER_SCENES`].
+    pub scene: String,
+    /// How strong the picture is, in percent.
+    pub strength: u8,
+    /// "dots" or "pixels".
+    pub texture: String,
+    pub motion: bool,
+    /// The accent colors lights and flowers; without it everything takes the color of the text.
+    pub themed: bool,
+    /// The picture shows agents working or waiting for an answer.
+    pub reactive: bool,
+}
+
+pub const LIVE_WALLPAPER_SCENES: [&str; 10] = [
+    "studio", "skyline", "ridge", "coast", "camp", "orbit", "pond", "aurora", "valley", "contours",
+];
+
+impl Default for LiveWallpaper {
+    fn default() -> Self {
+        Self {
+            scene: "none".into(),
+            strength: 70,
+            texture: "dots".into(),
+            motion: true,
+            themed: true,
+            reactive: true,
+        }
+    }
+}
+
+impl LiveWallpaper {
+    /// A scene this version does not know (saved by a newer one) turns the wallpaper off; the rest is kept in range.
+    pub fn normalize(&mut self) {
+        if !LIVE_WALLPAPER_SCENES.contains(&self.scene.as_str()) {
+            self.scene = "none".into();
+        }
+        if self.texture != "pixels" {
+            self.texture = "dots".into();
+        }
+        self.strength = self.strength.clamp(20, 100);
+    }
+}
+
+/// What sits behind the Workspace chats: a plain color, a gradient, optional effects and a live wallpaper.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Backdrop {
@@ -852,6 +899,7 @@ pub struct Backdrop {
     pub grain: u8,
     pub vignette: u8,
     pub glow: u8,
+    pub live: LiveWallpaper,
 }
 
 impl Default for Backdrop {
@@ -864,7 +912,22 @@ impl Default for Backdrop {
             grain: 0,
             vignette: 0,
             glow: 0,
+            live: LiveWallpaper::default(),
         }
+    }
+}
+
+pub const DARK_BASES: [&str; 6] = ["theme", "backdrop", "graphite", "black", "slate", "custom"];
+pub const LIGHT_BASES: [&str; 6] = ["theme", "backdrop", "white", "gray", "beige", "custom"];
+pub const PANEL_STYLES: [&str; 3] = ["glass", "floating", "solid"];
+
+impl Preferences {
+    /// A panel style this version does not know (saved by a newer one) falls back to glass; the opacity is kept readable.
+    pub fn normalize_panels(&mut self) {
+        if !PANEL_STYLES.contains(&self.panel_style.as_str()) {
+            self.panel_style = "glass".into();
+        }
+        self.panel_opacity = self.panel_opacity.clamp(40, 100);
     }
 }
 
@@ -921,9 +984,9 @@ pub struct Preferences {
     pub appearance_theme: String,
     pub accent_color: Option<String>,
     pub accent_opacity: u8,
-    /// Neutral surface preset for dark mode ("theme" keeps the tinted theme surfaces).
+    /// Surfaces for dark mode: "theme" keeps the tinted theme ones, "backdrop" takes the colors of the background.
     pub dark_base: String,
-    /// Neutral surface preset for light mode ("theme" keeps the tinted theme surfaces).
+    /// Surfaces for light mode: "theme" keeps the tinted theme ones, "backdrop" takes the colors of the background.
     pub light_base: String,
     /// Interface font: "default", a bundled id, "system", or "custom:<id>".
     pub ui_font: String,
@@ -941,6 +1004,10 @@ pub struct Preferences {
     pub custom_dark_surfaces: SurfacePalette,
     pub custom_light_surfaces: SurfacePalette,
     pub backdrop: Backdrop,
+    /// How the panels around the chats are drawn: one of [`PANEL_STYLES`].
+    pub panel_style: String,
+    /// How opaque translucent panels are, in percent (40–100).
+    pub panel_opacity: u8,
     pub sound_enabled: bool,
     pub sound_volume: u8,
     pub popup_notifications_enabled: bool,
@@ -996,6 +1063,8 @@ impl Default for Preferences {
             custom_dark_surfaces: SurfacePalette::default(),
             custom_light_surfaces: SurfacePalette::default(),
             backdrop: Backdrop::default(),
+            panel_style: "glass".into(),
+            panel_opacity: 78,
             sound_enabled: true,
             sound_volume: 55,
             popup_notifications_enabled: true,
@@ -1095,6 +1164,58 @@ pub struct HookEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_wallpaper_is_off_until_chosen_and_stays_in_range() {
+        let saved: Preferences =
+            serde_json::from_str(r##"{"backdrop":{"style":"radial","from":"#04121c"}}"##)
+                .expect("a backdrop saved before live wallpapers");
+        assert_eq!(saved.backdrop.style, "radial");
+        assert_eq!(saved.backdrop.live, LiveWallpaper::default());
+        assert_eq!(saved.backdrop.live.scene, "none");
+
+        let mut newer: LiveWallpaper = serde_json::from_str(
+            r#"{"scene":"from-a-newer-version","strength":0,"texture":"hexagons","motion":false}"#,
+        )
+        .expect("a wallpaper this version does not know");
+        newer.normalize();
+        let expected = LiveWallpaper {
+            strength: 20,
+            motion: false,
+            ..LiveWallpaper::default()
+        };
+        assert_eq!(newer, expected);
+
+        for scene in LIVE_WALLPAPER_SCENES {
+            let mut known = LiveWallpaper {
+                scene: scene.into(),
+                texture: "pixels".into(),
+                ..LiveWallpaper::default()
+            };
+            let chosen = known.clone();
+            known.normalize();
+            assert_eq!(known, chosen);
+        }
+    }
+
+    #[test]
+    fn panels_let_the_background_through_unless_told_otherwise() {
+        let mut saved: Preferences = serde_json::from_str(r#"{"darkBase":"backdrop"}"#)
+            .expect("preferences saved before the panel styles");
+        assert_eq!((saved.panel_style.as_str(), saved.panel_opacity), ("glass", 78));
+        assert!(DARK_BASES.contains(&saved.dark_base.as_str()));
+        assert!(LIGHT_BASES.contains(&saved.light_base.as_str()));
+
+        saved.panel_style = "from-a-newer-version".into();
+        saved.panel_opacity = 3;
+        saved.normalize_panels();
+        assert_eq!((saved.panel_style.as_str(), saved.panel_opacity), ("glass", 40));
+        for style in PANEL_STYLES {
+            saved.panel_style = style.into();
+            saved.normalize_panels();
+            assert_eq!(saved.panel_style, style);
+        }
+    }
 
     #[test]
     fn notifications_only_fire_on_meaningful_task_transitions() {

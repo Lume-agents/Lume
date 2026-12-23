@@ -12,15 +12,17 @@ use crate::{
     domain::{
         AgentKind, AgentSession, PendingQuestion, PermissionAction, PermissionSettings,
         PromptAttachment, PromptAttachmentInput, PromptDelivery, QuestionAnswer,
-        SessionControlOrigin, SessionModelOverride, SessionSource, SessionStatus,
+        SessionControlOrigin, SessionModelOverride, SessionNoteLinks, SessionSource, SessionStatus,
     },
     integrations::{self, IntegrationKind},
     launcher::{self, LaunchRequest},
-    protocol,
+    note_previews, protocol, scheduler,
     state::AppState,
 };
 
 const MAX_PROMPT_ATTACHMENTS: usize = 4;
+/// Below the 20 seconds a phone waits for a command's answer.
+const RUN_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(12);
 const MAX_IMAGE_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
 const MAX_CHANGED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FILE_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
@@ -271,6 +273,18 @@ pub fn submit_prompt(
         protocol::emit_sessions_changed(app);
         return Ok(());
     }
+    // The Claude of a Lume that ended abruptly may still be working on this conversation. The message waits for it: a
+    // second one would write to the same conversation at the same time.
+    let session = match session.native_session_id.as_deref() {
+        Some(native_id)
+            if session.agent == AgentKind::ClaudeCode
+                && session.control_origin == SessionControlOrigin::Lume
+                && crate::claude_survivors::follow(app, state, &session.id, native_id) =>
+        {
+            state.connected_session(session_id)?
+        }
+        _ => session,
+    };
     // A Claude chat whose turn ended without Lume hearing it: that turn is closed with a notice and
     // this message starts the next one instead of queueing behind nothing.
     let session = match session.native_session_id.as_deref() {
@@ -865,6 +879,10 @@ pub fn session_model_settings(
         return crate::remote_sessions::model_settings(session_id);
     }
     let session = state.connected_session(session_id)?;
+    // The desktop asks for Claude's settings on their own; the phone and other computers ask here for any agent.
+    if session.agent == AgentKind::ClaudeCode {
+        return claude_session_model_settings(state, session_id).map(Into::into);
+    }
     if session.agent == AgentKind::Omp {
         if session.control_origin != SessionControlOrigin::Lume {
             return Err("Take control of this external CLI before changing its model".into());
@@ -1002,6 +1020,10 @@ pub fn set_session_model_settings(
         return crate::remote_sessions::set_model_settings(session_id, model, effort);
     }
     let session = state.connected_session(session_id)?;
+    if session.agent == AgentKind::ClaudeCode {
+        return set_claude_session_model_settings(app, state, session_id, Some(model), Some(effort))
+            .map(Into::into);
+    }
     if session.agent == AgentKind::Omp {
         if session.control_origin != SessionControlOrigin::Lume {
             return Err("Take control of this external CLI before changing its model".into());
@@ -2936,6 +2958,7 @@ pub fn execute_hub_command(
                 "lightBase": preferences.light_base,
                 "customDarkSurfaces": preferences.custom_dark_surfaces,
                 "customLightSurfaces": preferences.custom_light_surfaces,
+                "backdrop": preferences.backdrop,
                 "uiFont": preferences.ui_font,
                 "codeFont": preferences.code_font,
                 "darkMode": preferences.dark_mode,
@@ -3101,6 +3124,36 @@ pub fn execute_hub_command(
                     .map(Some)
                     .map_err(|error| error.to_string())
             }),
+        protocol::HubCommand::ListAutomations {} => list_automations(state).map(Some),
+        protocol::HubCommand::SaveAutomation { task } => scheduler::task_from_phone(task)
+            .and_then(|task| scheduler::save_task(app, state, task))
+            .and_then(to_data),
+        protocol::HubCommand::ToggleAutomation { task_id, enabled } => {
+            scheduler::toggle_task(app, state, &task_id, enabled).and_then(to_data)
+        }
+        protocol::HubCommand::DeleteAutomation { task_id } => {
+            scheduler::delete_task(app, state, &task_id).map(|_| None)
+        }
+        protocol::HubCommand::RunAutomation { task_id } => {
+            run_automation(app, state, bridge, browser, task_id).map(Some)
+        }
+        protocol::HubCommand::BrowseNotes { project, kind, query } => {
+            note_previews::browse(state, project.as_deref(), kind.as_deref(), query.trim()).and_then(to_data)
+        }
+        protocol::HubCommand::GetNote { note_id } => state.note(&note_id).and_then(to_data),
+        protocol::HubCommand::SaveNote { note_id, title, body, kind, pinned, project, tags, expected_revision } => {
+            let links = SessionNoteLinks { project, tags: Some(tags), ..SessionNoteLinks::default() };
+            state
+                .save_session_note(None, note_id.as_deref(), &title, &body, &kind, pinned, links, expected_revision.as_deref())
+                .and_then(|note| {
+                    notes_changed(app);
+                    to_data(note)
+                })
+        }
+        protocol::HubCommand::DeleteNote { note_id } => state.delete_session_note(&note_id).map(|_| {
+            notes_changed(app);
+            None
+        }),
         protocol::HubCommand::ReportMobileVersion { version } => {
             if protocol::is_version_newer(&version, env!("CARGO_PKG_VERSION")) {
                 crate::reveal_main_window(app);
@@ -3146,6 +3199,61 @@ fn session_mcp_context(state: &AppState, session_id: &str) -> Result<(String, Op
     let agent = mcp_agent_id(&session.agent)
         .ok_or_else(|| "Este agente não possui servidores MCP compatíveis".to_string())?;
     Ok((agent.to_string(), session.working_directory))
+}
+
+fn to_data(value: impl serde::Serialize) -> Result<Option<Value>, String> {
+    serde_json::to_value(value).map(Some).map_err(|error| error.to_string())
+}
+
+/// Tells the desktop's Notes tab and the phones that a phone changed a note.
+fn notes_changed(app: &AppHandle) {
+    let _ = app.emit("lume://notes-changed", ());
+    protocol::emit_notes_changed(app);
+}
+
+fn list_automations(state: &AppState) -> Result<Value, String> {
+    let agents = integrations::lume_executable()
+        .map(|executable| integrations::statuses(&executable.to_string_lossy()))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|status| status.installed && status.can_launch)
+        .map(|status| {
+            // The scheduler names Claude Code by its agent, not by its integration.
+            let kind = match status.kind {
+                IntegrationKind::Claude => serde_json::json!(AgentKind::ClaudeCode),
+                kind => serde_json::json!(kind),
+            };
+            serde_json::json!({ "kind": kind, "label": status.label })
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "tasks": state.list_scheduled_tasks()?,
+        "runs": state.list_scheduled_task_runs(None, 60)?,
+        "agents": agents,
+        "timezoneOffsetMinutes": scheduler::local_offset_minutes(),
+    }))
+}
+
+/// Runs an automation for a phone. Starting an agent can take longer than the phone waits for an answer, and a phone
+/// that gave up would run it twice, so past `RUN_ANSWER_LIMIT` it is told that the run goes on.
+fn run_automation(
+    app: &AppHandle,
+    state: &AppState,
+    bridge: &CodexBridge,
+    browser: &BrowserControl,
+    task_id: String,
+) -> Result<Value, String> {
+    let runtime = app.state::<scheduler::SchedulerRuntime>().inner().clone();
+    let (app, state, bridge, browser) = (app.clone(), state.clone(), bridge.clone(), browser.clone());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(runtime.execute_task(&app, &state, &bridge, &browser, &task_id, true));
+    });
+    match receiver.recv_timeout(RUN_ANSWER_LIMIT) {
+        Ok(result) => serde_json::to_value(result?).map_err(|error| error.to_string()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(serde_json::json!({ "status": "running" })),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("The automation stopped while starting".into()),
+    }
 }
 
 fn list_notes_for_session(

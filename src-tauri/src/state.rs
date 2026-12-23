@@ -1318,11 +1318,8 @@ impl AppState {
             .map_err(|_| "Não foi possível acessar o histórico das conversas".to_string())?;
         for session in sessions {
             let archived = store.recent_conversation_activities(session, activity_limit)?;
-            for activity in archived {
-                if !already_shown(&session.activities, &activity) {
-                    session.activities.push(activity);
-                }
-            }
+            let missing = missing_activities(&session.activities, &archived);
+            session.activities.extend(missing);
             session
                 .activities
                 .sort_by_key(|activity| activity.created_at);
@@ -1447,26 +1444,30 @@ impl AppState {
                 cache.insert(key.clone(), store.conversation_activities(session)?);
             }
             let archived = cache.entry(key).or_default();
+            // Found by id, not by looking through the list: a long conversation has thousands of entries.
+            let mut places = archived
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item.id.clone(), index))
+                .collect::<HashMap<_, _>>();
             for activity in session
                 .activities
                 .iter()
                 .filter(|activity| Store::is_archivable_conversation_activity(activity))
             {
-                if let Some(existing) = archived.iter_mut().find(|item| item.id == activity.id) {
+                if let Some(existing) = places.get(&activity.id).map(|index| &mut archived[*index]) {
                     let existing_length = existing.detail.as_deref().map(str::len).unwrap_or(0);
                     let incoming_length = activity.detail.as_deref().map(str::len).unwrap_or(0);
                     if incoming_length >= existing_length {
                         *existing = activity.clone();
                     }
                 } else {
+                    places.insert(activity.id.clone(), archived.len());
                     archived.push(activity.clone());
                 }
             }
-            for activity in archived.iter() {
-                if !already_shown(&session.activities, activity) {
-                    session.activities.push(activity.clone());
-                }
-            }
+            let missing = missing_activities(&session.activities, archived);
+            session.activities.extend(missing);
             session
                 .activities
                 .sort_by_key(|activity| activity.created_at);
@@ -2791,6 +2792,11 @@ impl AppState {
             .session_note(id)
     }
 
+    /// A note as it is now, whole.
+    pub fn note(&self, id: &str) -> Result<SessionNote, String> {
+        self.note_by_id(id)?.ok_or_else(|| "This note no longer exists".to_string())
+    }
+
     /// Saves a note of a chat (`session_id`) or, without one, of a project. Links left out keep their value;
     /// a new chat note takes its agent and project from the chat.
     #[allow(clippy::too_many_arguments)]
@@ -2878,7 +2884,7 @@ impl AppState {
             } else {
                 title.chars().take(120).collect()
             },
-            body: body.chars().take(128 * 1024).collect(),
+            body: body.chars().take(crate::protocol::MAX_NOTE_CHARS).collect(),
             kind: kind.into(),
             pinned,
             created_at: existing.as_ref().map(|note| note.created_at).unwrap_or(now),
@@ -4828,6 +4834,17 @@ fn remember_activity(session: &mut AgentSession, mut activity: SessionActivity) 
             return;
         }
     }
+    // Claude reports what another session sent through its hook and, when it was idle, in the transcript too.
+    if activity.kind == crate::adapters::PEER_MESSAGE_KIND
+        && session.activities.iter().any(|existing| {
+            existing.kind == activity.kind
+                && existing.id != activity.id
+                && existing.detail == activity.detail
+                && (existing.created_at - activity.created_at).abs() < 60_000
+        })
+    {
+        return;
+    }
     if activity.kind == "message" {
         let discovered = response_attachments(
             activity.detail.as_deref().unwrap_or_default(),
@@ -5548,16 +5565,31 @@ fn remove_superseded_streamed_messages(session: &mut AgentSession) {
     });
 }
 
-/// Whether an archived activity is already in the live conversation: the same id, or (for a prompt Lume wrote down
-/// before the agent's own copy replaced it) the same kind and text within a minute.
-fn already_shown(activities: &[SessionActivity], archived: &SessionActivity) -> bool {
-    activities.iter().any(|current| {
-        current.id == archived.id
-            || (archived.id.starts_with("local:")
-                && current.kind == archived.kind
-                && (current.created_at - archived.created_at).abs() < 60_000
-                && current.detail.as_deref().map(normalized_chat_text) == archived.detail.as_deref().map(normalized_chat_text))
-    })
+/// The archived activities that `shown` does not have yet. A prompt Lume wrote down itself ("local:") may be there
+/// under the id the agent gave it, so it is also compared by its text around the same time.
+fn missing_activities(shown: &[SessionActivity], archived: &[SessionActivity]) -> Vec<SessionActivity> {
+    let mut ids = shown.iter().map(|activity| activity.id.as_str()).collect::<HashSet<_>>();
+    let mut missing: Vec<&SessionActivity> = Vec::new();
+    for activity in archived {
+        if ids.contains(activity.id.as_str()) {
+            continue;
+        }
+        if activity.id.starts_with("local:") {
+            let mut text = None;
+            let same = |current: &SessionActivity| {
+                current.kind == activity.kind
+                    && (current.created_at - activity.created_at).abs() < 60_000
+                    && current.detail.as_deref().map(normalized_chat_text)
+                        == *text.get_or_insert_with(|| activity.detail.as_deref().map(normalized_chat_text))
+            };
+            if shown.iter().chain(missing.iter().copied()).any(same) {
+                continue;
+            }
+        }
+        ids.insert(&activity.id);
+        missing.push(activity);
+    }
+    missing.into_iter().cloned().collect()
 }
 
 fn normalized_chat_text(value: &str) -> String {
@@ -5583,19 +5615,18 @@ fn comparable_chat_response(value: &str) -> String {
 }
 
 fn same_chat_response(left: &str, right: &str) -> bool {
-    let left = comparable_chat_response(left);
-    let right = comparable_chat_response(right);
+    same_comparable_response(&comparable_chat_response(left), &comparable_chat_response(right))
+}
+
+/// Compares two texts that went through [`comparable_chat_response`].
+fn same_comparable_response(left: &str, right: &str) -> bool {
     if left.is_empty() || right.is_empty() {
         return false;
     }
     if left == right {
         return true;
     }
-    let (shorter, longer) = if left.len() <= right.len() {
-        (&left, &right)
-    } else {
-        (&right, &left)
-    };
+    let (shorter, longer) = if left.len() <= right.len() { (left, right) } else { (right, left) };
     shorter.len() >= 256 && longer.starts_with(shorter)
 }
 
@@ -5632,12 +5663,13 @@ fn is_synthetic_prompt_text_for_duration(text: Option<&str>) -> bool {
     if crate::codex_sessions::is_injected_prompt_text(raw) {
         return true;
     }
-    if raw == "Tool loaded." {
+    if raw == "Tool loaded." || crate::adapters::claude_peer_message(raw).is_some() {
         return true;
     }
     const PREFIXES: &[&str] = &[
         "<task-notification>",
         "<system-reminder>",
+        "<system-reminder ",
         "<command-",
         "<local-command-",
         "<bash-input>",
@@ -6285,24 +6317,26 @@ fn merge_archived_results(session: &mut AgentSession, archived: Vec<SessionResul
         return;
     }
     let working_directory = session.working_directory.clone();
+    // Each answer is prepared for the comparison once, not again for every other one.
+    let mut comparable = session
+        .results
+        .iter()
+        .map(|result| comparable_chat_response(&result.response))
+        .collect::<Vec<_>>();
     for result in archived {
-        let match_index = session.results.iter().position(|existing| {
+        let incoming = comparable_chat_response(&result.response);
+        let match_index = session.results.iter().zip(&comparable).position(|(existing, text)| {
             existing.id == result.id
-                || equivalent_result_in_same_turn(
-                    session,
-                    existing,
-                    &result.response,
-                    result.created_at,
-                )
+                || (same_comparable_response(text, &incoming)
+                    && !has_prompt_between(session, existing.created_at, result.created_at))
         });
         if let Some(index) = match_index {
-            merge_result_entry(
-                &mut session.results[index],
-                &result,
-                working_directory.as_deref(),
-            );
+            let existing = &mut session.results[index];
+            merge_result_entry(existing, &result, working_directory.as_deref());
+            comparable[index] = comparable_chat_response(&existing.response);
         } else {
             session.results.push(result);
+            comparable.push(incoming);
         }
     }
     session.results.sort_by_key(|result| result.created_at);
@@ -7420,6 +7454,91 @@ mod tests {
         }
         assert_eq!(session.prompt_token_usage.len(), PROMPT_TOKEN_USAGE_LIMIT);
         assert_eq!(session.prompt_token_usage.last().unwrap().turn_id, "turn-81");
+    }
+
+    fn said(id: &str, kind: &str, detail: &str, created_at: i64) -> SessionActivity {
+        SessionActivity {
+            id: id.into(),
+            kind: kind.into(),
+            title: "Message".into(),
+            detail: Some(detail.into()),
+            status: "completed".into(),
+            created_at,
+            files: Vec::new(),
+            attachments: Vec::new(),
+            append_detail: false,
+        }
+    }
+
+    #[test]
+    fn archived_activities_join_the_conversation_once() {
+        let shown = vec![
+            said("a", "prompt", "Fix the menu", 10_000),
+            said("b", "message", "Done", 12_000),
+        ];
+        let archived = vec![
+            said("a", "prompt", "Fix the menu", 10_000),
+            // Lume's own copy of the same prompt, with line endings of another system.
+            said("local:1", "prompt", "Fix the menu\r\n", 9_500),
+            // The same words much later are another prompt.
+            said("local:2", "prompt", "Fix the menu", 90_000),
+            // Another kind is never the same thing.
+            said("local:3", "message", "Fix the menu", 10_000),
+            said("c", "message", "Done", 12_000),
+            said("c", "message", "Done", 12_000),
+            // Two copies of Lume's own, neither of them shown yet.
+            said("local:4", "prompt", "And the footer", 200_000),
+            said("local:5", "prompt", "And the footer", 201_000),
+        ];
+        let missing = missing_activities(&shown, &archived);
+        let ids = missing.iter().map(|activity| activity.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["local:2", "local:3", "c", "local:4"]);
+    }
+
+    #[test]
+    fn a_long_conversation_is_put_together_quickly() {
+        // One by one against all the others, this many entries took most of a second each time the list was asked for.
+        let archived = (0..12_000)
+            .map(|index| said(&format!("activity-{index}"), "message", "An answer", index * 1_000))
+            .collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        assert_eq!(missing_activities(&archived[..6_000], &archived).len(), 6_000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn archived_results_merge_with_the_answers_they_repeat() {
+        let state = AppState::new(Path::new(":memory:")).expect("state");
+        state.ingest(started_event("claude:thread", 8123)).expect("session");
+        let mut session = state.sessions().expect("sessions").remove(0);
+        let result = |id: &str, response: &str, created_at: i64| SessionResult {
+            id: id.into(),
+            response: response.into(),
+            created_at,
+            files: Vec::new(),
+            tests: Vec::new(),
+            duration_ms: None,
+            file_changes: Vec::new(),
+        };
+        let long = "word ".repeat(80);
+        session.activities = vec![said("p1", "prompt", "One", 1_000), said("p2", "prompt", "Two", 50_000)];
+        session.results = vec![result("live-1", "Ready", 5_000), result("live-2", &long, 60_000)];
+        let mut same = result("stored-1", "Ready\n", 6_000);
+        same.duration_ms = Some(4_000);
+        merge_archived_results(&mut session, vec![
+            same,
+            // The same words after another prompt are another answer.
+            result("stored-2", "Ready", 55_000),
+            // A longer version of an answer that was cut short replaces it…
+            result("stored-3", &format!("{long}and the rest"), 61_000),
+            // …and is what the next ones are compared with.
+            result("stored-4", &format!("{long}and the rest"), 62_000),
+            result("live-1", "Ready", 5_000),
+        ]);
+        let found = session.results.iter().map(|item| (item.id.as_str(), item.created_at)).collect::<Vec<_>>();
+        assert_eq!(found, [("live-1", 5_000), ("stored-2", 55_000), ("live-2", 60_000)]);
+        assert_eq!(session.results[0].duration_ms, Some(4_000));
+        assert!(session.results[2].response.ends_with("and the rest"));
     }
 
     #[test]
@@ -11106,6 +11225,31 @@ mod tests {
         let _ = std::fs::remove_file(&database_path);
         let _ = std::fs::remove_file(database_path.with_extension("sqlite3-wal"));
         let _ = std::fs::remove_file(database_path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn a_message_from_another_session_shows_once_and_is_no_prompt() {
+        let state = AppState::new(Path::new(":memory:")).expect("state");
+        let peer = |id: &str, at: i64| SessionActivity {
+            id: id.into(),
+            kind: crate::adapters::PEER_MESSAGE_KIND.into(),
+            title: "src-f2".into(),
+            detail: Some("Parei aqui.".into()),
+            status: "completed".into(),
+            created_at: at,
+            files: Vec::new(),
+            attachments: Vec::new(),
+            append_detail: false,
+        };
+        let mut event = started_event("claude:peer", 4477);
+        // The hook reports it first; the transcript has it as well.
+        event.activities = vec![peer("claude:peer:peer:1", 1_000), peer("claude:peer:transcript:u1:0", 1_400), peer("claude:peer:peer:2", 90_000)];
+        state.ingest(event).expect("session");
+        let session = state.connected_session("claude:peer").expect("session");
+        assert_eq!(session.activities.iter().map(|activity| activity.id.as_str()).collect::<Vec<_>>(), ["claude:peer:peer:1", "claude:peer:peer:2"], "the same words much later are another message");
+        assert!(is_synthetic_prompt_text_for_duration(Some("<cross-session-message from=\"x\">\noi\n</cross-session-message>")));
+        assert!(is_synthetic_prompt_text_for_duration(Some("<system-reminder id=\"1\">\noi\n</system-reminder id=\"1\">")));
+        assert!(!is_synthetic_prompt_text_for_duration(Some("Corrija o login")));
     }
 
     #[test]

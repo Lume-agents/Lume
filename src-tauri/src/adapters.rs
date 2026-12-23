@@ -513,7 +513,12 @@ fn hook_activity(
     if matches!(hook_name, "UserPromptSubmit" | "BeforeAgent") {
         let prompt = ["prompt", "user_prompt", "message"]
             .into_iter()
-            .find_map(|key| string(raw, key))
+            .find_map(|key| string(raw, key));
+        if let Some(message) = prompt.as_deref().filter(|_| provider == "claude").and_then(claude_peer_message) {
+            let now = now_millis();
+            return Some(peer_message_activity(format!("{provider}:{session_id}:peer:{now}"), message, now));
+        }
+        let prompt = prompt
             // The hook also fires for Claude's own notices; they are not something the user said.
             .filter(|prompt| provider != "claude" || visible_claude_user_text(prompt))
             .map(|prompt| without_claude_image_notes(&unwrap_pasted_content(&prompt)).to_string());
@@ -3542,6 +3547,14 @@ fn push_claude_user_text(
         }
         None => text,
     };
+    if let Some(message) = claude_peer_message(text) {
+        activities.push(peer_message_activity(
+            format!("claude:{session_id}:transcript:{entry_id}:{block_index}"),
+            message,
+            created_at,
+        ));
+        return;
+    }
     let text = claude_queued_message(text).unwrap_or(text);
     let text = unwrap_pasted_content(text);
     let text = without_claude_image_notes(text.as_ref());
@@ -3589,6 +3602,70 @@ pub(crate) fn claude_queued_message(value: &str) -> Option<&str> {
         .split_once("This is how Claude Code surfaces")
         .map_or(rest, |(message, _)| message);
     Some(message.trim())
+}
+
+/// A message another Claude session sent to this one with `SendMessage`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PeerMessage {
+    /// The name the other session goes by, or None when it did not say.
+    pub sender: Option<String>,
+    pub text: String,
+}
+
+/// Claude Code hands over what another session sent in the user role, as
+/// `<cross-session-message from="…" from-name="…">…</cross-session-message>`, sometimes inside a notice that
+/// introduces it. The person did not write it, so it is never one of their prompts.
+pub(crate) fn claude_peer_message(value: &str) -> Option<PeerMessage> {
+    const OPEN: &str = "<cross-session-message";
+    const CLOSE: &str = "</cross-session-message>";
+    let value = value.trim_start();
+    let at = value.find(OPEN)?;
+    // Only a notice may come before the tag: a prompt that quotes such a message is still the person's.
+    let before = value[..at].trim();
+    let introduced = before.is_empty()
+        || before.starts_with("<system-reminder")
+        || before.starts_with("Another Claude session sent a message");
+    let rest = &value[at + OPEN.len()..];
+    if !introduced || !rest.starts_with(|c: char| c == '>' || c.is_whitespace()) {
+        return None;
+    }
+    let (attributes, body) = rest.split_once('>')?;
+    let body = body.rsplit_once(CLOSE).map_or(body, |(body, _)| body);
+    let sender = attributes
+        .split_once("from-name=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(name, _)| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(|name| name.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"));
+    Some(PeerMessage { sender, text: body.trim().to_string() })
+}
+
+/// How a message from another session shows in the chat: titled with who sent it.
+pub(crate) fn peer_message_activity(id: String, message: PeerMessage, created_at: i64) -> SessionActivity {
+    SessionActivity {
+        id,
+        kind: PEER_MESSAGE_KIND.into(),
+        title: message.sender.unwrap_or_default(),
+        detail: Some(truncate(&message.text, 32 * 1024)),
+        status: "completed".into(),
+        created_at,
+        files: Vec::new(),
+        attachments: Vec::new(),
+        append_detail: false,
+    }
+}
+
+pub(crate) const PEER_MESSAGE_KIND: &str = "peer_message";
+
+/// Earlier versions kept these messages among the person's prompts; read from the history, they become what they are.
+pub(crate) fn as_peer_message(activity: SessionActivity) -> SessionActivity {
+    if activity.kind != "prompt" {
+        return activity;
+    }
+    match activity.detail.as_deref().and_then(claude_peer_message) {
+        Some(message) => peer_message_activity(activity.id, message, activity.created_at),
+        None => activity,
+    }
 }
 
 /// Claude Code wraps text pasted into its CLI in `<pasted_content id="…">…</pasted_content>`. The text inside is what the
@@ -3650,6 +3727,7 @@ pub(crate) fn visible_claude_user_text(value: &str) -> bool {
         // The summary it writes when a conversation is compacted; it can also come back queued.
         && !value.starts_with("This session is being continued from a previous conversation")
         && !value.starts_with(CLAUDE_QUEUED_HEADER)
+        && claude_peer_message(value).is_none()
         && ![
             "<command-",
             "<local-command-",
@@ -3657,7 +3735,9 @@ pub(crate) fn visible_claude_user_text(value: &str) -> bool {
             "<bash-input>",
             "<bash-stdout>",
             "<bash-stderr>",
+            // Newer versions number their reminders: `<system-reminder id="…">`.
             "<system-reminder>",
+            "<system-reminder ",
             "<available-deferred-tools>",
             "<task-notification>",
         ]
@@ -4727,10 +4807,58 @@ mod tests {
     }
 
     #[test]
+    fn what_another_claude_session_sent_is_never_a_prompt_of_the_person() {
+        let message = "<cross-session-message from=\"uds:/run/user/1000/cc-socks/217471.sock\" from-name=\"src-f2\" from-mode=\"bypass\">\nAgreed: I have stopped, a > b.\n\nNothing is committed.\n</cross-session-message>";
+        let expected = PeerMessage { sender: Some("src-f2".into()), text: "Agreed: I have stopped, a > b.\n\nNothing is committed.".into() };
+        assert_eq!(claude_peer_message(message).as_ref(), Some(&expected));
+        // Claude Code can introduce it, inside a reminder or not.
+        for wrapped in [
+            format!("<system-reminder id=\"a9bf\">\nAnother Claude session sent a message while you were working:\n{message}\n\nThis came from another Claude session.\n</system-reminder id=\"a9bf\">"),
+            format!("Another Claude session sent a message:\n{message}\n\nThis came from another Claude session."),
+        ] {
+            assert_eq!(claude_peer_message(&wrapped).as_ref(), Some(&expected));
+            assert!(!visible_claude_user_text(&wrapped));
+        }
+        assert_eq!(
+            claude_peer_message("<cross-session-message from=\"uds:/x\">oi</cross-session-message>"),
+            Some(PeerMessage { sender: None, text: "oi".into() })
+        );
+        // Quoting one is still something the person wrote.
+        for typed in [format!("por que isso aparece como minha mensagem?\n{message}"), "<cross-session-messages> é uma tag?".to_string(), "Corrija o login".to_string()] {
+            assert_eq!(claude_peer_message(&typed), None, "{typed}");
+            assert!(visible_claude_user_text(&typed));
+        }
+
+        // The prompt hook, the way it reached the chat as if you had typed it.
+        let hook = json!({ "session_id": "s1", "prompt": message });
+        let activity = hook_activity("claude", "UserPromptSubmit", &hook, "s1", None).unwrap();
+        assert_eq!((activity.kind.as_str(), activity.title.as_str()), (PEER_MESSAGE_KIND, "src-f2"));
+        assert_eq!(activity.detail.as_deref(), Some(expected.text.as_str()));
+        // Another agent's prompt is whatever was typed there.
+        assert_eq!(hook_activity("codex", "UserPromptSubmit", &hook, "s1", None).unwrap().kind, "prompt");
+
+        // The transcript, when the session was idle: the message, and only the person's prompt counts as one.
+        let path = std::env::temp_dir().join(format!("lume-peer-{}-{}.jsonl", std::process::id(), now_millis()));
+        let lines = [
+            json!({ "type": "user", "uuid": "p1", "timestamp": "2026-12-22T17:00:00.000Z", "message": { "role": "user", "content": "Corrija o login" } }),
+            json!({ "type": "user", "uuid": "p2", "timestamp": "2026-12-22T17:01:00.000Z", "message": { "role": "user", "content": [{ "type": "text", "text": message }] } }),
+        ];
+        std::fs::write(&path, lines.iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+        let mut activities = Vec::new();
+        read_claude_transcript(path.to_str().unwrap(), "s", &mut activities);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            activities.iter().map(|activity| (activity.kind.as_str(), activity.title.as_str())).collect::<Vec<_>>(),
+            [("prompt", "You"), (PEER_MESSAGE_KIND, "src-f2")]
+        );
+    }
+
+    #[test]
     fn claude_own_notices_are_not_something_the_user_said() {
         for notice in [
             "<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>",
             "<system-reminder>\nContext\n</system-reminder>",
+            "<system-reminder id=\"a9bf\">\nContext\n</system-reminder id=\"a9bf\">",
             "<command-name>/compact</command-name>",
             "<local-command-stdout>ok</local-command-stdout>",
             "Tool loaded.",

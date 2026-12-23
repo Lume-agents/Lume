@@ -44,7 +44,28 @@ After authentication the server sends:
 
 1. `hello`, with protocol features and heartbeat interval;
 2. `snapshot`, with the current sessions;
-3. `update`, with event envelopes and a fresh authoritative snapshot.
+3. `patch`, with event envelopes and only what changed since the message `base`,
+   when the authentication payload has `"patches": true`; otherwise `update`,
+   with event envelopes and a fresh authoritative snapshot.
+
+A phone that does not have the message a patch builds on starts the stream over,
+which brings a whole snapshot. The Relay closes a connection that sends too much
+(2 MiB or 80 frames every 10 seconds), so the desktop keeps below that and joins
+what happens in the meantime into the next patch. The cases in
+`tests/fixtures/mobile-patches.json` are shared by the desktop, web and Android.
+
+## Automations and notes
+
+Both screens read from the computer through `/api/v1/commands`; the phone keeps no
+copy. A desktop that lists `automations` and `notes` in its features answers
+`list_automations`, `save_automation`, `toggle_automation`, `delete_automation`,
+`run_automation`, `browse_notes`, `get_note`, `save_note` and `delete_note`.
+Reading needs the Monitor scope and changing anything needs Prompt.
+
+`browse_notes` brings only the start of each note, to stay below the Relay's limit;
+`get_note` brings the text. `save_note` with an `expectedRevision` fails with
+`note_conflict` when the note changed on the computer meanwhile. The
+`automations_changed` and `notes_changed` events tell the phone to read again.
 
 ## Capacitor plugin
 
@@ -52,7 +73,8 @@ The Android bridge is exposed as `LumeNative`:
 
 - methods: `connect`, `disconnect`, `getStatus`, `getSnapshot`, `sendCommand`,
   secure REST `request`, credential management and monitoring preferences;
-- events: `connectionChanged`, `sessionSnapshot`, `sessionDelta`, `streamError`.
+- events: `connectionChanged`, `sessionSnapshot`, `sessionPatch`, `sessionDelta`
+  (whole snapshots, from older desktops), `streamError`.
 
 The web layer activates it only in the Android app. If it is absent, connecting
 or reconnecting, the existing 1.4-second event polling continues automatically.

@@ -16,6 +16,13 @@ use crate::relay_e2e::{fingerprint, Signer};
 
 const SIGNATURE_DOMAIN: &str = "LUME-RELAY-V1";
 const MAX_FRAME: usize = 256 * 1024;
+/// What the Relay takes from a connection in a window (`LIMITS` in its `protocol.js`), a little under it because the
+/// two clocks differ. Past it the Relay closes the connection.
+const WINDOW: Duration = Duration::from_secs(10);
+const WINDOW_FRAMES: f64 = 80.0 * 0.9;
+const WINDOW_BYTES: f64 = 2.0 * 1024.0 * 1024.0 * 0.9;
+/// The JSON around the ciphertext of a message: its type, id and recipient.
+const FRAME_OVERHEAD: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -56,6 +63,45 @@ pub struct RelayLink {
     /// Whether the room's Node is connected, when the Relay says so in `ready`; `None` from a Relay that does not.
     pub node_online: Option<bool>,
     last_activity: Instant,
+    allowance: Allowance,
+}
+
+/// What this connection may still send in the Relay's current window. It refills as time passes, as the Relay's does.
+struct Allowance {
+    frames: f64,
+    bytes: f64,
+    refilled: Instant,
+}
+
+impl Allowance {
+    fn new() -> Self {
+        Self { frames: WINDOW_FRAMES, bytes: WINDOW_BYTES, refilled: Instant::now() }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let windows = now.saturating_duration_since(self.refilled).as_secs_f64() / WINDOW.as_secs_f64();
+        self.frames = (self.frames + windows * WINDOW_FRAMES).min(WINDOW_FRAMES);
+        self.bytes = (self.bytes + windows * WINDOW_BYTES).min(WINDOW_BYTES);
+        self.refilled = now;
+    }
+
+    fn spend(&mut self, bytes: usize, now: Instant) {
+        self.refill(now);
+        self.frames -= 1.0;
+        self.bytes -= bytes as f64;
+    }
+
+    fn left(&mut self, now: Instant) -> f64 {
+        self.refill(now);
+        (self.frames / WINDOW_FRAMES).min(self.bytes / WINDOW_BYTES).max(0.0)
+    }
+
+    /// How long until one more frame of `bytes` fits.
+    fn wait(&mut self, bytes: usize, now: Instant) -> Duration {
+        self.refill(now);
+        let missing = ((1.0 - self.frames) / WINDOW_FRAMES).max((bytes as f64 - self.bytes) / WINDOW_BYTES);
+        WINDOW.mul_f64(missing.clamp(0.0, 1.0))
+    }
 }
 
 /// The value a Node registers (hashed) for a single-use pairing secret.
@@ -119,6 +165,7 @@ impl RelayLink {
                         role: granted,
                         node_online,
                         last_activity: Instant::now(),
+                        allowance: Allowance::new(),
                     });
                 }
                 Some("error") => return Err(format!("the Relay refused the connection: {}", frame["code"].as_str().unwrap_or("unknown"))),
@@ -147,6 +194,7 @@ impl RelayLink {
         if text.len() > MAX_FRAME {
             return Err("the message is too large for the Relay".into());
         }
+        self.allowance.spend(text.len(), Instant::now());
         self.socket.send(Message::text(text)).map_err(|error| error.to_string())
     }
 
@@ -157,6 +205,19 @@ impl RelayLink {
             frame["to"] = Value::String(to.into());
         }
         self.send_json(frame)
+    }
+
+    /// The share of what the Relay accepts in a window that is still free, from 0 to 1.
+    pub fn room_left(&mut self) -> f64 {
+        self.allowance.left(Instant::now())
+    }
+
+    /// Waits until the Relay accepts `ciphertext` more bytes: past its limit it closes the connection.
+    pub fn wait_for_room(&mut self, ciphertext: usize) {
+        let wait = self.allowance.wait(ciphertext.div_ceil(3) * 4 + FRAME_OVERHEAD, Instant::now());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
     }
 
     pub fn authorize(&mut self, public_key: &[u8; 32]) -> Result<(), String> {
@@ -227,6 +288,33 @@ impl RelayLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_allowance_never_passes_what_the_relay_accepts() {
+        // The Relay's own count, as in its `room.js`, over a minute of the largest frames sent as soon as allowed.
+        let (relay_frames, relay_bytes) = (80.0_f64, 2.0 * 1024.0 * 1024.0);
+        let (mut frames, mut bytes) = (relay_frames, relay_bytes);
+        let start = Instant::now();
+        let mut now = start;
+        let mut last = start;
+        let mut allowance = Allowance::new();
+        let mut sent = 0_usize;
+        for size in [180 * 1024, 300, 90 * 1024].into_iter().cycle() {
+            now += allowance.wait(size, now);
+            if now.duration_since(start) > Duration::from_secs(60) {
+                break;
+            }
+            allowance.spend(size, now);
+            let windows = now.duration_since(last).as_secs_f64() / 10.0;
+            last = now;
+            frames = (frames + windows * relay_frames).min(relay_frames) - 1.0;
+            bytes = (bytes + windows * relay_bytes).min(relay_bytes) - size as f64;
+            assert!(frames >= 0.0 && bytes >= 0.0, "the Relay would close the connection");
+            sent += size;
+        }
+        assert!(sent > 11 * 1024 * 1024, "and it uses most of it: {sent}");
+        assert!(allowance.left(now + WINDOW) > 0.99);
+    }
     use ring::{rand::SystemRandom, signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519}};
     use std::net::TcpListener;
 

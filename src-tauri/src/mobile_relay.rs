@@ -23,6 +23,7 @@ use crate::{
         mobile_snapshot, timestamp_is_recent, EncryptedEnvelope, SecurePairPayload,
         SecureRequestPayload, SecureStreamAuthPayload,
     },
+    mobile_updates::PhoneFeed,
     node_identity::NodeIdentity,
     node_service::DEFAULT_RELAY,
     protocol::{self, HubStreamMessage},
@@ -45,6 +46,8 @@ const RELAY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(65);
 const RELAY_HEALTHY_SESSION_RESET: Duration = Duration::from_secs(5);
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const RELAY_STREAM_COALESCE_INTERVAL: Duration = Duration::from_millis(300);
+/// The part of what the Relay accepts that updates leave free, for the answers to what the phone asks.
+const RELAY_RESERVE: f64 = 0.35;
 const RECEIVE_TIMEOUT_ACTIVE: Duration = Duration::from_millis(40);
 const RECEIVE_TIMEOUT_IDLE: Duration = Duration::from_millis(100);
 const RELAY_STATUS_EVENT: &str = "lume://mobile-relay-status";
@@ -358,7 +361,11 @@ enum RelayMobileWire {
         code: String,
         message: String,
     },
-    StreamClose,
+    StreamClose {
+        /// The stream that ends. Phones before 1.1.0 do not say which one.
+        #[serde(rename = "streamNonce", default, skip_serializing_if = "Option::is_none")]
+        stream_nonce: Option<String>,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -374,6 +381,7 @@ struct StreamSubscriber {
     message_sequence: u64,
     event_sequence: u64,
     last_push_at: Instant,
+    feed: PhoneFeed,
 }
 
 struct PendingTransfer {
@@ -558,6 +566,7 @@ fn send_wire(
 ) -> Result<(), SendWireError> {
     let frames = encode_wire_frames(message).map_err(SendWireError::Encode)?;
     for frame in frames {
+        link.wait_for_room(frame.len());
         let id = next_message_id();
         link.send(to, &id, &frame)
             .map_err(SendWireError::Transport)?;
@@ -1052,8 +1061,12 @@ fn handle_incoming_frame(
                 subscribers,
             )?;
         }
-        RelayMobileWire::StreamClose => {
-            subscribers.remove(from);
+        RelayMobileWire::StreamClose { stream_nonce } => {
+            // The phone's background connection may say goodbye after the app opened a new one with the same key: only
+            // the stream it names ends here. When the last connection goes, the Relay says that the phone is offline.
+            if stream_nonce.is_some_and(|nonce| subscribers.get(from).is_some_and(|sub| sub.stream_nonce == nonce)) {
+                subscribers.remove(from);
+            }
         }
         _ => {}
     }
@@ -1315,6 +1328,7 @@ fn handle_stream_auth(
         last_push_at: Instant::now()
             .checked_sub(RELAY_STREAM_COALESCE_INTERVAL)
             .unwrap_or_else(Instant::now),
+        feed: PhoneFeed::new(payload.patches),
     };
     match send_stream_message(link, from, &mut subscriber, &HubStreamMessage::hello()) {
         Ok(()) => {}
@@ -1339,6 +1353,13 @@ fn handle_stream_auth(
             return Ok(());
         }
     };
+    if let Err(error) = subscriber
+        .feed
+        .start(&snapshot, subscriber.message_sequence + 1)
+    {
+        eprintln!("Lume mobile relay initial snapshot error for {from}: {error}");
+        return Ok(());
+    }
     match send_stream_message(
         link,
         from,
@@ -1388,6 +1409,10 @@ fn poll_subscribers(
     state: &AppState,
     subscribers: &mut HashMap<String, StreamSubscriber>,
 ) -> Result<(), String> {
+    // The Relay closes a connection that sends too much. What waits here goes together in the next update.
+    if link.room_left() < RELAY_RESERVE {
+        return Ok(());
+    }
     let peers: Vec<String> = subscribers.keys().cloned().collect();
     let mut shared_snapshot = None;
 
@@ -1410,22 +1435,21 @@ fn poll_subscribers(
                     Err(error) => Err(error),
                 },
             };
-            match snapshot {
-                Ok(snapshot) => {
-                    let latest = events
-                        .last()
-                        .map(|event| event.sequence)
-                        .unwrap_or(sub.event_sequence);
-                    match send_stream_message(
-                        link,
-                        &peer,
-                        sub,
-                        &HubStreamMessage::Update {
-                            events,
-                            snapshot: snapshot.clone(),
-                        },
-                    ) {
+            let latest = events
+                .last()
+                .map(|event| event.sequence)
+                .unwrap_or(sub.event_sequence);
+            let update = snapshot
+                .and_then(|snapshot| sub.feed.update(events, snapshot, sub.message_sequence + 1));
+            match update {
+                Ok(None) => {
+                    sub.event_sequence = latest;
+                    sub.last_push_at = Instant::now();
+                }
+                Ok(Some((message, view))) => {
+                    match send_stream_message(link, &peer, sub, &message) {
                         Ok(()) => {
+                            sub.feed.sent(view);
                             sub.event_sequence = latest;
                             sub.last_push_at = Instant::now();
                         }
@@ -1877,6 +1901,20 @@ mod tests {
             _ => panic!("expected SecureResponse"),
         }
 
+        let step = |id: &str, kind: &str, title: &str| {
+            let event = serde_json::from_value(serde_json::json!({
+                "event": "activity",
+                "sessionId": "claude:relay-test",
+                "agent": "claude_code",
+                "project": "lume",
+                "activity": { "id": id, "kind": kind, "title": title, "status": "completed", "createdAt": crate::state::now_millis() },
+            }))
+            .expect("hook event");
+            state.ingest(event).expect("ingest");
+            protocol::record_test_sessions_changed();
+        };
+        step("read-1", "read", "AGENTS.md");
+
         // Realtime stream auth + hello + snapshot over Relay
         let stream_nonce = URL_SAFE_NO_PAD.encode([5_u8; 18]);
         let auth_env = encrypt_json(
@@ -1885,6 +1923,7 @@ mod tests {
                 "timestamp": crate::state::now_millis(),
                 "requestNonce": URL_SAFE_NO_PAD.encode([6_u8; 16]),
                 "streamNonce": stream_nonce,
+                "patches": true,
             }),
             b"lume-stream-auth-v1",
         )
@@ -1917,6 +1956,42 @@ mod tests {
                     assert_eq!(msg["type"], expected_type);
                 }
                 _ => panic!("expected StreamMessage"),
+            }
+        }
+
+        // A message between two tools reaches the phone at once, and on its own: not the whole snapshot again.
+        let mut base = 2;
+        for (id, kind, title) in [("say-1", "message", "Achei o arquivo."), ("run-1", "command", "ls"), ("run-2", "command", "pwd")] {
+            if id == "run-2" {
+                // The connection the phone had in the background says goodbye after the app opened this one.
+                for goodbye in [r#"{"kind":"stream_close"}"#, r#"{"kind":"stream_close","streamNonce":"the-one-before"}"#] {
+                    phone_link.send(None, &next_message_id(), goodbye.as_bytes()).expect("send goodbye");
+                }
+                thread::sleep(Duration::from_millis(400));
+            }
+            step(id, kind, title);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "{id} reaches the phone");
+                let RelayMobileWire::StreamMessage { sequence, nonce, ciphertext } =
+                    wait_for_wire(&mut phone_link, Duration::from_secs(3))
+                else {
+                    panic!("expected StreamMessage");
+                };
+                let msg: serde_json::Value = decrypt_json(
+                    &transport_key,
+                    &EncryptedEnvelope { nonce, ciphertext },
+                    format!("lume-stream-message-v1:{stream_nonce}:{sequence}").as_bytes(),
+                )
+                .expect("decrypt stream message");
+                assert_eq!(msg["type"], "patch");
+                assert_eq!(msg["patch"]["base"], base);
+                base = sequence;
+                let items = msg["patch"]["sessions"][0]["lists"]["activities"]["items"].as_array();
+                if let Some(items) = items {
+                    assert_eq!(items.iter().map(|item| &item["id"]).collect::<Vec<_>>(), [id]);
+                    break;
+                }
             }
         }
 

@@ -2076,6 +2076,45 @@ pub fn interrupt_resumed_prompt_process(
     }
 }
 
+/// Runs `action` on this process when it is a headless Claude working on this conversation.
+fn with_resumed_prompt_process<T>(
+    pid: u32,
+    native_session_id: &str,
+    expected_agent: &AgentKind,
+    action: impl FnOnce(&sysinfo::Process) -> T,
+) -> Option<T> {
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .without_tasks(),
+    );
+    let process = system.process(pid)?;
+    // An ended process stays listed until its parent collects it.
+    if matches!(process.status(), sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead) {
+        return None;
+    }
+    let command = process
+        .cmd()
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>();
+    resumed_prompt_command_matches(&command, native_session_id, expected_agent).then(|| action(process))
+}
+
+/// Whether this process is a headless prompt on this conversation, whoever started it.
+pub fn is_resumed_prompt_process(pid: u32, native_session_id: &str, expected_agent: &AgentKind) -> bool {
+    with_resumed_prompt_process(pid, native_session_id, expected_agent, |_| ()).is_some()
+}
+
+/// Ends such a process; one that is something else by now is left alone.
+pub fn end_resumed_prompt_process(pid: u32, native_session_id: &str, expected_agent: &AgentKind) {
+    with_resumed_prompt_process(pid, native_session_id, expected_agent, |process| process.kill());
+}
+
 fn resumed_prompt_command_matches(
     command: &[std::borrow::Cow<'_, str>],
     native_session_id: &str,
@@ -2793,6 +2832,31 @@ mod tests {
         assert!(is_claude_headless_resume(
             "\"c:\\users\\joão pedro\\.local\\bin\\claude.exe\" --print --resume session-id prompt"
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_headless_prompt_is_recognised_by_its_process_and_ended_only_when_it_is_that_one() {
+        use std::os::unix::process::CommandExt;
+        // A stand-in with the command line of a Claude that Lume runs; the shell only reads its input.
+        let start = |conversation: &str| {
+            std::process::Command::new("sh")
+                .arg0("/home/user/.local/bin/claude")
+                .args(["-c", "read line", "--print", "--resume", conversation])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("stand-in")
+        };
+        let mut child = start("left-behind");
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(is_resumed_prompt_process(pid, "left-behind", &AgentKind::ClaudeCode));
+        assert!(!is_resumed_prompt_process(pid, "another", &AgentKind::ClaudeCode));
+        end_resumed_prompt_process(pid, "another", &AgentKind::ClaudeCode);
+        assert!(child.try_wait().unwrap().is_none(), "a process on another conversation is left alone");
+        end_resumed_prompt_process(pid, "left-behind", &AgentKind::ClaudeCode);
+        child.wait().unwrap();
+        assert!(!is_resumed_prompt_process(pid, "left-behind", &AgentKind::ClaudeCode));
     }
 
     #[test]

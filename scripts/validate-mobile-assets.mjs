@@ -16,7 +16,7 @@ async function requireFile(path, context) {
 
 // mobile-pwa/ is the build of mobile/ (npm run build:mobile): the files the desktop gateway embeds and
 // GitHub Pages and Capacitor ship. The shared modules (markdown, response dedup) are bundled into app.js.
-for (const entry of ["index.html", "app.js", "styles.css", "sw.js", "manifest.webmanifest", "lume-mobile-icon.svg"]) {
+for (const entry of ["index.html", "app.js", "styles.css", "sw.js", "manifest.webmanifest", "lume-mobile-icon.svg", "apple-touch-icon.png"]) {
   const path = resolve(mobileRoot, entry);
   await requireFile(path, entry);
   let source = "";

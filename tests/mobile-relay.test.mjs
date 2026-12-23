@@ -244,3 +244,36 @@ test("the Relay stream takes what changed, and starts over once when a message i
     globalThis.WebSocket = original;
   }
 });
+
+test("a Relay connection that died while the page was frozen is noticed at once", async () => {
+  const key = await keyFromSecret("token");
+  let answers = true;
+  class FakeSocket {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { setTimeout(() => this.onmessage({ data: JSON.stringify({ t: "challenge", nonce: "nonce" }) }), 0); }
+    send(text) {
+      if (text === "ping") { if (answers) setTimeout(() => this.onmessage({ data: "pong" }), 0); return; }
+      if (JSON.parse(text).t === "hello") setTimeout(() => this.onmessage({ data: JSON.stringify({ t: "ready", nodeOnline: true }) }), 0);
+    }
+    close() { this.readyState = 3; }
+  }
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = FakeSocket;
+  const closed = [];
+  const client = new MobileRelayClient("https://relay.example.com", "room", crypto.randomBytes(32), "phone", key);
+  try {
+    await client.startStream({ onSnapshot: () => {}, onUpdate: () => {}, onStreamError: () => {}, onClose: (reason) => closed.push(reason) });
+    assert.equal(await client.checkAlive(60), true);
+    assert.equal(client.connected, true);
+    answers = false;
+    assert.equal(await client.checkAlive(60), false);
+    assert.equal(client.connected, false);
+    assert.deepEqual(closed, ["Relay did not answer"]);
+    assert.equal(await client.checkAlive(60), false);
+    assert.equal(closed.length, 1);
+  } finally {
+    client.close();
+    globalThis.WebSocket = original;
+  }
+});

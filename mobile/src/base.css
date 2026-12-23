@@ -82,6 +82,8 @@ button { -webkit-user-select: none; user-select: none; }
 .mobile-app.scenic :is(.tab-view h1, .tab-view h2, .notice, .section-caption, .brand, .appearance :is(h3, .ap-hint, .ap-name, .lw-scenes button), .appearance-screen .top) { text-shadow: 0 0 2px var(--mobile-halo), 0 0 5px var(--mobile-halo), 0 0 11px var(--mobile-halo); }
 .mobile-app.text-small { --mobile-text-scale: .92; }
 .mobile-app.text-large { --mobile-text-scale: 1.12; }
+/* Safari zooms the page into a field with smaller text, and does not zoom back. */
+.mobile-app.iphone :is(input, textarea, select) { font-size: max(16px, var(--chat-font-size)) !important; }
 .mobile-app ::selection { color: var(--workspace-strong); background: var(--workspace-accent-soft); }
 .mobile-app button:focus-visible, .mobile-app input:focus-visible, .mobile-app textarea:focus-visible { outline: 2px solid color-mix(in srgb, var(--workspace-accent) 70%, white); outline-offset: 2px; }
 

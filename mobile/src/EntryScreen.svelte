@@ -3,6 +3,7 @@
   import { cubicOut } from "svelte/easing";
   import LumeMascot from "$lib/LumeMascot.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
+  import HomeScreenGuide from "./HomeScreenGuide.svelte";
   import type { MobileClient } from "./client.svelte";
   import { extractGatewayHost, formatLastConnected, transportKind, type SavedComputer } from "./savedComputers";
 
@@ -28,10 +29,11 @@
   const platformTag = $derived(
     client.platform === "android" ? "Android"
       : client.platform === "ios" ? "iOS"
+      : client.onIphone && client.homeScreenApp ? "iPhone"
       : "Web",
   );
   const transportBadge = $derived(
-    client.hasRelay && client.apiBase
+    client.hasRelay && client.apiBase && !client.onIphone
       ? client.tr("Local Wi-Fi + Relay (5G)", "Wi-Fi local + Relay (5G)")
       : client.hasRelay
         ? client.tr("Encrypted Relay (5G / internet)", "Relay criptografado (5G / internet)")
@@ -197,6 +199,7 @@
           </p>
         </div>
 
+        {#if client.showHomeScreenGuide}<HomeScreenGuide {client} />{:else}
         <form class="card" onsubmit={(event) => { event.preventDefault(); void client.pair(); }}>
           <label>
             <span>{client.tr("Device name", "Nome do aparelho")}</span>
@@ -217,9 +220,10 @@
             {/if}
           {/if}
         </form>
+        {/if}
 
         <div class="pair-actions">
-          {#if client.canScan}
+          {#if client.canScan && !client.showHomeScreenGuide}
             <button class="secondary-btn" type="button" disabled={client.pairing} onclick={() => void client.scanPairingCode()}>
               {client.tr("Scan another QR", "Escanear outro QR")}
             </button>
@@ -248,12 +252,14 @@
           </p>
           {#if !hasSavedComputers}
             <div class="capabilities" aria-hidden="true">
-              <span>{client.tr("Local Wi-Fi", "Wi-Fi local")}</span>
-              <span>{client.tr("5G via Relay", "5G via Relay")}</span>
+              {#if !client.onIphone}<span>{client.tr("Local Wi-Fi", "Wi-Fi local")}</span>{/if}
+              <span>{client.onIphone ? client.tr("Wi-Fi or 5G via Relay", "Wi-Fi ou 5G via Relay") : client.tr("5G via Relay", "5G via Relay")}</span>
               <span>{client.tr("E2E encrypted", "Criptografia E2E")}</span>
             </div>
           {/if}
         </div>
+
+        {#if client.showHomeScreenGuide}<HomeScreenGuide {client} />{/if}
 
         {#if hasSavedComputers}
           <div class="saved-section" in:fade={{ duration: 180 }}>
@@ -360,7 +366,7 @@
           </div>
         {/if}
 
-        {#if client.canScan}
+        {#if client.canScan && !client.showHomeScreenGuide}
           <button class="scan-hero" class:secondary={hasSavedComputers} type="button" onclick={() => void client.scanPairingCode()}>
             <span class="scan-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M7 12h10" /></svg>
@@ -394,14 +400,14 @@
 
           {#if manualOpen}
             <div class="manual-body" transition:slide={{ duration: 180 }}>
-              <div class="manual-tabs" role="tablist">
+              {#if !client.onIphone}<div class="manual-tabs" role="tablist">
                 <button class:on={manualTab === "link"} type="button" role="tab" aria-selected={manualTab === "link"} onclick={() => (manualTab = "link")}>
                   {client.tr("Pairing link", "Link do QR")}
                 </button>
                 <button class:on={manualTab === "lan"} type="button" role="tab" aria-selected={manualTab === "lan"} onclick={() => (manualTab = "lan")}>
                   {client.tr("Local gateway", "Gateway local")}
                 </button>
-              </div>
+              </div>{/if}
 
               {#if manualTab === "link"}
                 <form class="manual-form" onsubmit={submitManualLink}>
@@ -417,7 +423,9 @@
                   <button class="primary" type="submit" disabled={client.pairing || !manualLink.trim()}>
                     {client.tr("Continue with link", "Continuar com o link")}
                   </button>
-                  <p class="manual-hint">{client.tr("Supports both local Wi-Fi and encrypted 5G Relay links.", "Funciona tanto com links de Wi-Fi local quanto de Relay no 5G.")}</p>
+                  <p class="manual-hint">{client.onIphone
+                    ? client.tr("The Relay must be on in Lume → Settings → Mobile access.", "O Relay precisa estar ligado em Lume → Ajustes → Acesso mobile.")
+                    : client.tr("Supports both local Wi-Fi and encrypted 5G Relay links.", "Funciona tanto com links de Wi-Fi local quanto de Relay no 5G.")}</p>
                 </form>
               {:else}
                 <form class="manual-form" onsubmit={submitManualLan}>

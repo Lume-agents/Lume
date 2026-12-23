@@ -10,6 +10,7 @@ import { emptyAgentListPrefs, normalizeAgentListPrefs, reorderSessionInList, sor
 import { decodeBytes, decryptPayload, encodeBytes, encryptPayload, keyFromSecret, randomBytes, type Envelope } from "./crypto";
 import { ed25519PublicKey, generateEd25519Seed } from "./ed25519";
 import { isNativeShell, nativePlatform, plugin, realtimePlugin, updaterPlugin, type MonitoringStatus, type RealtimeState } from "./native";
+import { isAppleMobile, isHomeScreenApp } from "./iphone";
 import { formatPairingFailure, isRelayConnectingError, isTransportNetworkError, pairingIntentUrl, parsePairingTarget, suggestedDeviceName, type PairingTarget } from "./pairing";
 import { isAllowedRelayUrl, MobileRelayClient, pairOverRelay, RelayHttpError } from "./relay";
 import { computeComputerId, defaultComputerName, isPermanentAuthError, shouldIgnoreLaunchPairingCode, upsertSavedComputer, type SavedComputer } from "./savedComputers";
@@ -41,6 +42,7 @@ const keys = {
   autoConnect: "lume-mobile-auto-connect-v1",
   consumedCodes: "lume-mobile-consumed-codes-v1",
   agentListPrefs: "lume-mobile-agent-prefs-v1",
+  homeScreenGuide: "lume-mobile-home-screen-guide-v1",
 };
 const UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
 
@@ -120,6 +122,12 @@ export class MobileClient {
   pairing = $state(false);
   pairMessage = $state("");
   installPromptDismissed = $state(false);
+  /** The web app on an iPhone or iPad. */
+  readonly onIphone = nativePlatform() === "web" && isAppleMobile(navigator);
+  readonly homeScreenApp = isHomeScreenApp();
+  private homeScreenGuideDismissed = $state(read(keys.homeScreenGuide) === "off");
+  /** The browser's camera is open to read a pairing code (QrScanner.svelte). */
+  scannerOpen = $state(false);
   connection = $state<{ state: "online" | "connecting" | "offline" | "idle"; label: string }>({ state: "idle", label: "Starting" });
   initialLoading = $state(false);
   banner = $state<Banner | null>(null);
@@ -192,6 +200,7 @@ export class MobileClient {
   private realtimeConnecting = false;
   private realtimeListeners = false;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
+  private polling = false;
   private bannerTimer: ReturnType<typeof setTimeout> | undefined;
   private autoPairTimer: ReturnType<typeof setTimeout> | undefined;
   private previousStatuses = new Map<string, string>();
@@ -358,7 +367,9 @@ export class MobileClient {
   get showInstallPrompt() {
     return Boolean(this.pairingCode) && /Android/i.test(navigator.userAgent) && !isNativeShell() && !this.installPromptDismissed;
   }
-  get canScan() { return isNativeShell() && nativePlatform() === "android"; }
+  get canScan() { return nativePlatform() === "android" || (this.onIphone && Boolean(navigator.mediaDevices?.getUserMedia)); }
+  /** Safari on an iPhone, where the app should go to the Home Screen before it is paired. */
+  get showHomeScreenGuide() { return this.onIphone && window.isSecureContext && !this.homeScreenApp && !this.homeScreenGuideDismissed; }
 
   /** The look in use: the computer's while the phone follows it, or the phone's own. */
   get look(): Preferences {
@@ -543,7 +554,7 @@ export class MobileClient {
   }
 
   private connectingLabel(reconnecting = false) {
-    const viaRelay = this.transport === "relay" || (this.hasRelay && (!this.apiBase.startsWith("http://") || this.isOnCellular()));
+    const viaRelay = this.transport === "relay" || (this.hasRelay && (!this.apiBase.startsWith("http://") || this.skipsLocalNetwork()));
     if (reconnecting) {
       return viaRelay
         ? this.tr("Reconnecting (Relay)…", "Reconectando (Relay)…")
@@ -690,7 +701,7 @@ export class MobileClient {
   }
 
   private async maybeReturnToLan() {
-    if (this.lanProbeInFlight || this.nativeCredentials || !this.paired || !this.webRelay?.connected) return;
+    if (this.onIphone || this.lanProbeInFlight || this.nativeCredentials || !this.paired || !this.webRelay?.connected) return;
     if (!this.apiBase.startsWith("http://")) return;
     this.lanProbeInFlight = true;
     try {
@@ -714,7 +725,9 @@ export class MobileClient {
       .finally(() => clearTimeout(timer));
   }
 
-  private isOnCellular() {
+  /** On mobile data the computer is out of reach, and Safari never lets the web app talk to an address on the Wi-Fi. */
+  private skipsLocalNetwork() {
+    if (this.onIphone) return true;
     const connection = (navigator as Navigator & { connection?: { type?: string } }).connection;
     return connection?.type === "cellular";
   }
@@ -807,7 +820,7 @@ export class MobileClient {
     if (path === "/api/v1/pair") {
       const pairBody = body as { code: string | null; deviceName: string };
       if (this.hasRelay) {
-        if (this.apiBase.startsWith("http://") && !this.isOnCellular()) {
+        if (this.apiBase.startsWith("http://") && !this.skipsLocalNetwork()) {
           try {
             return await this.securePair(pairBody, 2_000);
           } catch (error) {
@@ -828,7 +841,7 @@ export class MobileClient {
     if (this.webRelay?.connected) {
       return this.relayApi(path, method, body);
     }
-    if (this.hasRelay && (this.isOnCellular() || !this.apiBase.startsWith("http://"))) {
+    if (this.hasRelay && (this.skipsLocalNetwork() || !this.apiBase.startsWith("http://"))) {
       return this.relayApi(path, method, body);
     }
     if (this.apiBase.startsWith("http://")) {
@@ -1573,7 +1586,7 @@ export class MobileClient {
     };
 
     if (peer.relay?.connected) return viaRelay();
-    if (hasRelay && (this.isOnCellular() || !hasLan)) return viaRelay();
+    if (hasRelay && (this.skipsLocalNetwork() || !hasLan)) return viaRelay();
     if (hasLan) {
       try {
         return await viaLan(hasRelay ? 3_500 : undefined);
@@ -1910,7 +1923,7 @@ export class MobileClient {
   }
 
   private async poll() {
-    if (!this.paired) return;
+    if (!this.paired || this.polling) return;
     if (this.realtimeConnected) {
       this.pollTimer = setTimeout(() => void this.poll(), 10_000);
       return;
@@ -1920,6 +1933,7 @@ export class MobileClient {
       this.pollTimer = setTimeout(() => void this.poll(), 1_500);
       return;
     }
+    this.polling = true;
     try {
       const payload = await this.api(`/api/v1/events?since=${this.lastSequence}`);
       const events: HubEventEnvelope[] = payload.events || [];
@@ -1939,6 +1953,7 @@ export class MobileClient {
         this.showBanner((error as Error).message, "error", "connection");
       }
     } finally {
+      this.polling = false;
       this.pollTimer = setTimeout(() => void this.poll(), 1400);
     }
   }
@@ -2258,6 +2273,8 @@ export class MobileClient {
 
   private scheduleAutomaticPairing() {
     clearTimeout(this.autoPairTimer);
+    // The code works once: spent here, it would be missing in the Home Screen app.
+    if (this.showHomeScreenGuide) return;
     this.autoPairTimer = setTimeout(() => {
       if (!this.pairingCode || this.phase !== "pair" || document.hidden || this.pairing) return;
       void this.pair();
@@ -2267,6 +2284,12 @@ export class MobileClient {
   dismissInstallPrompt() {
     this.installPromptDismissed = true;
     if (this.pairingCode) sessionStorage.setItem(`lume-install-prompt-dismissed:${this.pairingCode}`, "1");
+  }
+
+  dismissHomeScreenGuide() {
+    this.homeScreenGuideDismissed = true;
+    write(keys.homeScreenGuide, "off");
+    if (this.pairingCode) this.scheduleAutomaticPairing();
   }
 
   private pairingFailure(error: unknown) {
@@ -2304,8 +2327,15 @@ export class MobileClient {
       this.apiBase = gateway;
       this.pairingCode = manual.code.trim();
     }
+    if (this.onIphone && !this.hasRelay) {
+      this.pairMessage = this.tr(
+        "On an iPhone, Lume connects through the Relay. On your computer, open Settings → Mobile access, turn on “Access outside local network (Relay)” and generate a new QR code.",
+        "No iPhone, o Lume se conecta pelo Relay. No computador, abra Ajustes → Acesso mobile, ligue “Acesso fora da rede local (Relay)” e gere um novo QR Code.",
+      );
+      return;
+    }
     this.pairing = true;
-    this.pairMessage = this.hasRelay && (!this.apiBase.startsWith("http://") || this.isOnCellular())
+    this.pairMessage = this.hasRelay && (!this.apiBase.startsWith("http://") || this.skipsLocalNetwork())
       ? this.tr("Connecting via Relay…", "Conectando via Relay…")
       : this.tr("Pairing…", "Pareando…");
     try {
@@ -2339,7 +2369,23 @@ export class MobileClient {
     }
   }
 
+  closeScanner() {
+    this.scannerOpen = false;
+  }
+
+  /** What the browser's camera read. False when it is no pairing code of Lume. */
+  finishScan(text: string): boolean {
+    if (!this.handlePairingUrl(text)) return false;
+    this.scannerOpen = false;
+    return true;
+  }
+
   async scanPairingCode() {
+    if (nativePlatform() === "web") {
+      this.pairMessage = "";
+      this.scannerOpen = true;
+      return;
+    }
     const scanner = plugin<any>("CapacitorBarcodeScanner");
     if (!scanner) {
       this.showBanner(this.tr("QR scanner is unavailable. Restart the app and try again.", "O leitor de QR não está disponível. Reabra o app e tente de novo."), "error");
@@ -2777,6 +2823,7 @@ export class MobileClient {
     if (document.hidden) return;
     if (this.pairingCode && !this.paired) this.scheduleAutomaticPairing();
     if (this.webRelay?.connected) void this.maybeReturnToLan();
+    if (nativePlatform() === "web") this.wakeConnections();
     if (nativePlatform() !== "android") return;
     const realtime = realtimePlugin();
     if (realtime?.getStatus) void realtime.getStatus().then((status) => this.applyMonitoringStatus(status)).catch(() => undefined);
@@ -2790,6 +2837,16 @@ export class MobileClient {
       this.requestedView = "settings";
       void this.checkUpdate(true);
     }).catch(() => undefined);
+  }
+
+  /** A browser freezes a page it hides. The connections may have died meanwhile without the page hearing about it. */
+  private wakeConnections() {
+    if (!this.paired || this.phase !== "app") return;
+    void this.webRelay?.checkAlive();
+    for (const peer of this.extraWebPeers.values()) void peer.relay?.checkAlive();
+    if (this.realtimeConnected) return;
+    clearTimeout(this.pollTimer);
+    void this.poll();
   }
 
   private registerServiceWorker() {

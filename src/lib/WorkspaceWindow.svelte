@@ -4350,7 +4350,7 @@
           </div>
           {#if mobileStatus?.networkReachable || mobileStatus?.relayEnabled}
             <div class="mobile-pairing-action"><button type="button" onclick={() => void createMobilePairing()}>{pairingOffer ? tr("New QR code", "Novo QR Code") : tr("Pair device", "Parear dispositivo")}</button></div>
-            {#if pairingQr && pairingOffer}<div class="pairing-qr"><QrCode src={pairingQr} alt={tr("Pairing QR code", "QR Code de pareamento")} label={pairingOffer.code} /><span><strong>{pairingOffer.code}</strong><small>{mobileStatus?.relayEnabled ? tr("Wi-Fi or mobile data (Relay)", "Wi-Fi ou dados móveis (Relay)") : tr("Same local network", "Mesma rede local")}</small></span></div>{/if}
+            {#if pairingQr && pairingOffer}<div class="pairing-qr"><QrCode src={pairingQr} alt={tr("Pairing QR code", "QR Code de pareamento")} label={pairingOffer.code} /><span><strong>{pairingOffer.code}</strong><small>{mobileStatus?.relayEnabled ? tr("Wi-Fi or mobile data (Relay)", "Wi-Fi ou dados móveis (Relay)") : tr("Same local network. An iPhone needs the Relay.", "Mesma rede local. O iPhone precisa do Relay.")}</small></span></div>{/if}
           {/if}
           {#each pairedDevices as device (device.id)}
             <div class="device-card">

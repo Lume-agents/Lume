@@ -415,6 +415,20 @@ export class MobileRelayClient {
     }, HEARTBEAT_INTERVAL_MS);
   }
 
+  /** Asks the Relay for an answer. Without one the connection is dropped, so whoever uses it opens another. */
+  async checkAlive(timeoutMs = 3_000): Promise<boolean> {
+    const socket = this.socket;
+    if (!socket || !this.connected) return false;
+    const askedAt = Date.now();
+    try { socket.send("ping"); } catch { /* No answer comes, as below. */ }
+    await new Promise((resolve) => setTimeout(resolve, timeoutMs));
+    if (this.closed || this.socket !== socket) return false;
+    if (this.lastActivityAt >= askedAt) return true;
+    try { socket.close(4000, "no-answer"); } catch { /* ignore */ }
+    this.handleDisconnect("Relay did not answer");
+    return false;
+  }
+
   private sendWire(wire: RelayMobileWire) {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
       throw new Error("Relay is not connected");

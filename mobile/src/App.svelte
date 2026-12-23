@@ -25,6 +25,8 @@
   import MobileNav from "./MobileNav.svelte";
   import Banner from "./Banner.svelte";
   import RotateHint from "./RotateHint.svelte";
+  import QrScanner from "./QrScanner.svelte";
+  import { followKeyboard, type VisibleArea } from "./iphone";
   import WorkflowBoard from "$lib/WorkflowBoard.svelte";
 
   const client = new MobileClient();
@@ -40,6 +42,8 @@
   let detail = $state.raw<Detail | null>(null);
   /** It has edits that were not saved. */
   let detailDirty = $state(false);
+  /** What an iPhone's keyboard leaves free, while it is open. */
+  let visible = $state.raw<VisibleArea | null>(null);
 
   const dark = $derived(client.dark);
   const look = $derived(appearanceAttributes(client.look));
@@ -150,7 +154,9 @@
       else if (tab !== "agents") tab = "agents";
       else void app.exitApp?.();
     });
+    const stopKeyboard = client.onIphone ? followKeyboard((area) => (visible = area)) : undefined;
     return () => {
+      stopKeyboard?.();
       scheme.removeEventListener("change", followScheme);
       window.removeEventListener("popstate", followHistory);
       void Promise.resolve(back).then((listener) => listener?.remove?.());
@@ -161,6 +167,8 @@
 <div
   class:dark
   class:scenic
+  class:iphone={client.onIphone}
+  class:typing={Boolean(visible)}
   class="mobile-app text-{client.appearance.textSize}"
   data-appearance={look.theme}
   style={look.baseCss}
@@ -168,6 +176,8 @@
   style:--lume-accent-strong={look.accentStrongCss}
   style:--mobile-paint={paint || undefined}
   style:--mobile-halo={halo}
+  style:--visible-top={visible ? `${visible.top}px` : undefined}
+  style:--visible-height={visible ? `${visible.height}px` : undefined}
   lang={client.language}
 >
   <Scenery {client} paused={Boolean(chatId || boardOpen || (detail && detail.kind !== "appearance"))} />
@@ -229,11 +239,14 @@
   {:else}
     <EntryScreen {client} />
   {/if}
+  {#if client.scannerOpen}<QrScanner {client} />{/if}
   <Banner {client} />
 </div>
 
 <style>
   .mobile-app { position: fixed; inset: 0; overflow: hidden; }
+  /* The transform keeps the sheets, which are fixed, inside this area too. */
+  .mobile-app.typing { --safe-bottom: 0px; top: var(--visible-top); bottom: auto; height: var(--visible-height); transform: translateZ(0); }
   .tabs { position: absolute; inset: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; transition: transform 320ms var(--ease-ios), filter 320ms var(--ease-ios); will-change: transform; }
   .tabs.behind { transform: translateX(-14%) scale(.985); filter: brightness(.78); pointer-events: none; }
   /* The appearance shows the scene itself around its options, so the tabs leave it alone. */

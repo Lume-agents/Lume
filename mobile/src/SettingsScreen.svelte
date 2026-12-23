@@ -212,7 +212,7 @@
           </button>
         {/if}
       </div>
-      {#if client.platform === "web"}
+      {#if client.platform === "web" && !client.onIphone}
         <a class="row link" href={apkUrl} rel="noopener">
           <span class="tile"><LumeIcon name="download" size={18} /></span>
           <span><strong>{client.tr("Download the app", "Baixar o app")}</strong><small>{client.tr("Lume Mobile for Android, with notifications and updates", "Lume Mobile para Android, com notificações e atualizações")}</small></span>

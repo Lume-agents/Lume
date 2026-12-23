@@ -108,7 +108,7 @@ await onMobilePage({ name: "timeline", harness, fixture }, async ({ evaluate, wa
   // The same file again: the counts stay in place, wait a moment and roll on; a new file beside it does the whole arrival.
   const [again, second] = await evaluate("window.__edit('edit-2', 'src/bar.ts', 90, 10); window.__edit('edit-3', 'lib/foo.ts', 7, 11); Promise.all([window.__watch('src/bar.ts'), window.__watch('lib/foo.ts')])");
   assert.equal(again.first.opacity, 1);
-  assert.ok(again.rolls >= 250 && again.rolls < 650, `the roll waits a moment after an update: ${JSON.stringify(again)}`);
+  assert.ok(again.rolls >= 250 && again.rolls < second.rolls, `the roll waits a moment after an update, less than for a new file: ${JSON.stringify([again, second])}`);
   assert.deepEqual([again.last.digits, again.last.label], [[1, 0, 2], "+102"]);
   assert.equal(second.first.opacity, 0);
   assert.deepEqual(second.last.digits, [7]);

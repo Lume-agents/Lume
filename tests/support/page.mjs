@@ -85,6 +85,8 @@ export async function onPage({ name, entry, fixture, ready, viewport, components
     await call("Runtime.enable");
     await call("Page.enable");
     await call("Emulation.setDeviceMetricsOverride", { deviceScaleFactor: 1, mobile: false, ...viewport });
+    // Some machines come with animations turned off, such as the Windows ones of the CI.
+    await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
     if (fixture) await call("Page.addScriptToEvaluateOnNewDocument", { source: "(" + fixture.toString() + ")()" });
     const evaluate = async (expression) => {
       const result = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
@@ -115,6 +117,10 @@ export async function onPage({ name, entry, fixture, ready, viewport, components
     server.close();
     if (passed && process.env.LUME_KEEP_SCREENSHOTS) console.log("Screenshots: " + output);
     else if (passed) rmSync(output, { recursive: true, force: true });
-    rmSync(args.find((value) => value.startsWith("--user-data-dir=")).slice(16), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // What Chromium started can still write here for a moment after it is gone. A leftover folder is no failed test.
+    const profile = args.find((value) => value.startsWith("--user-data-dir=")).slice(16);
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try { rmSync(profile, { recursive: true, force: true }); break; } catch { await new Promise((resolve) => setTimeout(resolve, 150)); }
+    }
   }
 }

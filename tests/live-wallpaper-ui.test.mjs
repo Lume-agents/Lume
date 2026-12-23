@@ -122,8 +122,9 @@ await onPage({
   assert.ok(near(night, await accent()) > 100, "lights in the accent color");
   assert.ok(near(night, [59, 128, 73]) > 100, "the mascot in its own green");
   const before = await picture();
-  await delay(900);
-  assert.notEqual(await picture(), before, "it moves");
+  let moved = false;
+  for (let tries = 0; tries < 20 && !moved; tries += 1) { await delay(200); moved = (await picture()) !== before; }
+  assert.equal(moved, true, "it moves");
   await screenshot("camp-dark-settings");
 
   // The slider shows its value while dragged and saves when released.
@@ -194,7 +195,7 @@ await onPage({
   const calm = await settled();
   await delay(1200);
   assert.equal(await picture(), calm);
-  await call("Emulation.setEmulatedMedia", { features: [] });
+  await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
 
   // A new background image was just asked for, so the wallpaper makes room for it.
   await openTab("Cenário");

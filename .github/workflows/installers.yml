@@ -21,119 +21,34 @@ jobs:
             args: --bundles deb,appimage,rpm
           - os: windows-2022
             args: --bundles nsis
-          - os: macos-15
-            args: --bundles dmg,app --target aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-      - uses: swatinem/rust-cache@v2
-        if: runner.os == 'macOS'
-        with:
-          workspaces: './src-tauri -> target'
-      - name: Dependências Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev libfuse2 pkg-config rpm squashfs-tools
-      - name: Runtime do AppImage
-        if: runner.os == 'Linux'
-        run: curl --fail --location --silent --show-error --output "$RUNNER_TEMP/runtime-x86_64" https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
-      - name: AppRun com permissões compatíveis com sandbox
-        if: runner.os == 'Linux'
-        run: |
-          tauri_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
-          mkdir -p "$tauri_cache_dir"
-          curl --fail --location --silent --show-error --output "$tauri_cache_dir/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
-          chmod 0755 "$tauri_cache_dir/AppRun-x86_64"
-          test "$(stat -c '%a' "$tauri_cache_dir/AppRun-x86_64")" = 755
-      - name: Configuração de assinatura macOS
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          LUME_INPUT_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          LUME_INPUT_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          LUME_INPUT_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          LUME_INPUT_APPLE_ID: ${{ secrets.APPLE_ID }}
-          LUME_INPUT_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          LUME_INPUT_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          names=(APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID)
-          configured=0
-          missing=()
-          for name in "${names[@]}"; do
-            input="LUME_INPUT_$name"
-            value="${!input}"
-            if [[ -z "$value" ]]; then
-              missing+=("$name")
-            else
-              configured=$((configured + 1))
-              if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
-                echo "::error::$name must contain a single line."
-                exit 1
-              fi
-            fi
-          done
-          if [[ "$configured" -eq 0 ]]; then
-            echo "::warning::Apple signing is not configured; macOS artifacts will not have Developer ID signing or notarization."
-            exit 0
-          fi
-          if [[ "${#missing[@]}" -gt 0 ]]; then
-            echo "::error::Incomplete Apple signing configuration. Missing secrets: ${missing[*]}"
-            exit 1
-          fi
-          # Tauri imports the certificate into a temporary keychain, signs and
-          # notarizes the app. Leave these variables unset for unsigned builds.
-          for name in "${names[@]}"; do
-            input="LUME_INPUT_$name"
-            printf '%s=%s\n' "$name" "${!input}" >> "$GITHUB_ENV"
-          done
-      - run: npm ci
-      - uses: tauri-apps/tauri-action@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-          LDAI_RUNTIME_FILE: ${{ runner.temp }}/runtime-x86_64
-        with:
-          tagName: ${{ env.LUME_RELEASE_TAG }}
-          releaseName: Lume v__VERSION__
-          generateReleaseNotes: true
-          releaseDraft: true
-          prerelease: ${{ github.ref_type != 'tag' || contains(github.ref_name, '-') }}
-          args: ${{ matrix.args }}
-          uploadUpdaterJson: true
-          updaterJsonPreferNsis: true
-          uploadWorkflowArtifacts: true
-          workflowArtifactNamePattern: lume-[platform]-[arch]-[bundle]
-      - name: Verificar permissão do launcher dentro do AppImage
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          appimage="$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
-          if [[ -z "$appimage" ]]; then
-            echo "::error::O build não gerou um AppImage."
-            exit 1
-          fi
-          offset="$("$appimage" --appimage-offset)"
-          listing="$RUNNER_TEMP/lume-appimage-files.txt"
-          unsquashfs -lln -o "$offset" "$appimage" > "$listing"
-          mode="$(awk '$NF == "squashfs-root/AppRun.wrapped" { print $1 }' "$listing")"
-          if [[ "$mode" != "-rwxr-xr-x" ]]; then
-            echo "::error::AppRun.wrapped precisa ser executável por todos; modo encontrado: ${mode:-ausente}."
-            exit 1
-          fi
-          echo "AppRun.wrapped validado com modo $mode."
+    uses: ./.github/workflows/build-installer.yml
+    with:
+      os: ${{ matrix.os }}
+      args: ${{ matrix.args }}
+    secrets: inherit
+
+  release-macos:
+    uses: ./.github/workflows/build-installer.yml
+    with:
+      os: macos-15
+      args: --bundles dmg,app --target aarch64-apple-darwin
+    secrets: inherit
+
+  # O GitHub cancela o job quando fica 15 minutos sem máquina Apple Silicon livre. As Intel têm outra fila e montam o
+  # mesmo instalador.
+  release-macos-intel:
+    needs: release-macos
+    if: ${{ !cancelled() && needs.release-macos.result != 'success' }}
+    uses: ./.github/workflows/build-installer.yml
+    with:
+      os: macos-15-intel
+      args: --bundles dmg,app --target aarch64-apple-darwin
+    secrets: inherit
 
   mobile-android:
     name: Android mobile
-    needs: release
+    needs: [release, release-macos, release-macos-intel]
+    if: ${{ !cancelled() && needs.release.result == 'success' && (needs.release-macos.result == 'success' || needs.release-macos-intel.result == 'success') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -203,7 +118,7 @@ jobs:
   publish-release:
     name: Publicar release validada
     needs: mobile-android
-    if: github.ref_type == 'tag'
+    if: ${{ !cancelled() && needs.mobile-android.result == 'success' && github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

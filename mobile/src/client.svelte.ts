@@ -1,11 +1,11 @@
 import type { HubCommand, HubCommandResponse, HubEventEnvelope, HubSession, HubSnapshot } from "$lib/hubProtocol";
-import type { ChatMentionMode, ComposerTriggers, ContextCompactionSettings, Preferences, PromptDelivery, SessionNote, SurfacePalette, WorkflowGroupDefinition, WorkflowRun } from "$lib/domain";
+import type { Backdrop, ChatMentionMode, ComposerTriggers, ContextCompactionSettings, Preferences, PromptDelivery, SessionNote, SurfacePalette, WorkflowGroupDefinition, WorkflowRun } from "$lib/domain";
 import type { WorkflowBoardBackend } from "$lib/workflowBoardBackend";
 import type { AgentSlashCommand } from "$lib/slashCommands";
 import type { CodexThreadModelSettings, McpActionResult, McpAddRequest, McpServer, PathMention, PreparedChatMentions } from "$lib/lume";
+import { normalizeBackdrop } from "$lib/appearance";
 import { defaultComposerTriggers, normalizeComposerTriggers } from "$lib/composerTriggers";
 import { defaultContextCompactionSettings, normalizeContextCompaction } from "$lib/contextCompaction";
-import { useMascot } from "$lib/mascotChoice.svelte";
 import { emptyAgentListPrefs, normalizeAgentListPrefs, reorderSessionInList, sortMobileSessions, togglePinnedSession, type AgentListPrefs } from "./agentOrder";
 import { decodeBytes, decryptPayload, encodeBytes, encryptPayload, keyFromSecret, randomBytes, type Envelope } from "./crypto";
 import { ed25519PublicKey, generateEd25519Seed } from "./ed25519";
@@ -15,6 +15,7 @@ import { isAllowedRelayUrl, MobileRelayClient, pairOverRelay, RelayHttpError } f
 import { computeComputerId, defaultComputerName, isPermanentAuthError, shouldIgnoreLaunchPairingCode, upsertSavedComputer, type SavedComputer } from "./savedComputers";
 import { MAX_MONITORED_COMPUTERS, mergeMultiComputerSessions, normalizeMonitoredIds, summarizeMultiConnection, type ComputerRuntimeState, type MobileSession, type SessionRouteTarget } from "./multiComputer";
 import type { PreparedImage } from "./images";
+import { applySnapshotPatch, type NativePatch } from "./snapshotPatch";
 import { usageResetNotice } from "./usageReset";
 
 // Everything the phone keeps between launches. The keys are the first mobile app's, so an update keeps
@@ -33,6 +34,7 @@ const keys = {
   updateCheck: "lume-mobile-update-check-v1",
   language: "lume-mobile-language-v1",
   appearance: "lume-mobile-appearance-v1",
+  desktopAppearance: "lume-mobile-desktop-appearance-v1",
   savedComputers: "lume-mobile-saved-computers-v1",
   activeComputer: "lume-mobile-active-computer-v1",
   monitoredComputers: "lume-mobile-monitored-computers-v1",
@@ -58,6 +60,10 @@ export type MobileAppearance = {
   accentOpacity: number;
   customDarkSurfaces?: SurfacePalette;
   customLightSurfaces?: SurfacePalette;
+  /** What is painted behind the screens; without it they are plain. */
+  backdrop?: Backdrop;
+  /** Without one, the computer's. */
+  mascot?: Preferences["mascot"];
   uiFont: string;
   codeFont: string;
   textSize: "small" | "default" | "large";
@@ -73,14 +79,18 @@ export type DesktopAppearance = {
   lightBase: string;
   customDarkSurfaces?: unknown;
   customLightSurfaces?: unknown;
+  backdrop?: unknown;
   uiFont: string;
   codeFont: string;
   darkMode?: boolean | null;
-  mascot?: string;
+  mascot?: Preferences["mascot"];
 };
 const defaultAppearance: MobileAppearance = { theme: "lume", mode: "system", darkBase: "theme", lightBase: "theme", accentColor: "", accentOpacity: 100, uiFont: "", codeFont: "", textSize: "default", followDesktop: false };
 function storedAppearance(): MobileAppearance {
   try { return { ...defaultAppearance, ...JSON.parse(read(keys.appearance) || "{}") }; } catch { return { ...defaultAppearance }; }
+}
+function storedDesktopAppearance(): DesktopAppearance | null {
+  try { const saved = JSON.parse(read(keys.desktopAppearance) || "null"); return saved && typeof saved === "object" ? saved : null; } catch { return null; }
 }
 export type Phase = "starting" | "pair" | "empty" | "loading" | "app" | "failed";
 export type Device = { id: string; name: string; scopes: string[]; desktopId?: string; desktopName?: string };
@@ -123,12 +133,13 @@ export class MobileClient {
   desktopName = $state<string | null>(null);
 
   // Per-computer runtime state for simultaneous multi-PC monitoring.
-  computerSnapshots = $state<Record<string, HubSnapshot>>({});
+  computerSnapshots = $state.raw<Record<string, HubSnapshot>>({});
   computerDevices = $state<Record<string, Device>>({});
   computerStatuses = $state<Record<string, { status: "online" | "connecting" | "offline"; transport: "lan" | "relay" | null; label: string }>>({});
 
-  // What the desktop reports (primary computer).
-  snapshot = $state<HubSnapshot | null>(null);
+  // What the desktop reports (primary computer). Snapshots are replaced, never edited, and what did not change is the
+  // same object in the next one, so they stay raw: only the chat that changed is drawn again.
+  snapshot = $state.raw<HubSnapshot | null>(null);
   device = $state<Device | null>(null);
   cached = $state(false);
 
@@ -137,7 +148,10 @@ export class MobileClient {
   biometric = $state(Boolean(read(keys.biometric)));
   notifications = $state(read(keys.notifications) === "on");
   appearance = $state<MobileAppearance>(storedAppearance());
-  desktopAppearance = $state<DesktopAppearance | null>(null);
+  /** The computer's look; the last one seen dresses the app while it connects. */
+  desktopAppearance = $state<DesktopAppearance | null>(storedDesktopAppearance());
+  /** The system's color mode, kept up to date by App.svelte. */
+  systemDark = $state(typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)").matches : true);
   private desktopAppearanceAt = 0;
   desktopComposerTriggers = $state<ComposerTriggers>({ ...defaultComposerTriggers });
   desktopContextCompaction = $state<ContextCompactionSettings>({ ...defaultContextCompactionSettings });
@@ -195,6 +209,9 @@ export class MobileClient {
   private seenUsageResets = new Set<string>();
   private manifestUrl: string | null = null;
   private manifestSha: string | null = null;
+  /** The snapshot of each computer as Android last handed it over, and its revision. */
+  private nativeSnapshots = new Map<string, { snapshot: HubSnapshot; revision: number }>();
+  private nativeResyncs = new Map<string, Promise<void>>();
   private runListeners = new Set<(run: WorkflowRun) => void>();
   private runVersions = new Map<string, number>();
   private extraWebPeers = new Map<string, {
@@ -227,7 +244,7 @@ export class MobileClient {
   tr = (english: string, portuguese: string) => (this.language === "pt-BR" ? portuguese : english);
   get multiComputer(): boolean { return this.monitoredComputerIds.length > 1; }
 
-  private get mergedSessions(): { sessions: MobileSession[]; routing: Map<string, SessionRouteTarget> } {
+  private mergedSessions = $derived.by((): { sessions: MobileSession[]; routing: Map<string, SessionRouteTarget> } => {
     const activeId = this.activeComputerId || "__primary__";
     const activeName = this.activeComputer?.name || this.desktopName || this.tr("Computer", "Computador");
     const ids = this.monitoredComputerIds.length > 0 ? this.monitoredComputerIds : [activeId];
@@ -244,7 +261,7 @@ export class MobileClient {
       };
     });
     return mergeMultiComputerSessions(groups);
-  }
+  });
 
   get sessions(): MobileSession[] { return this.mergedSessions.sessions; }
   get orderedSessions(): MobileSession[] { return sortMobileSessions(this.sessions, this.agentListPrefs); }
@@ -297,6 +314,19 @@ export class MobileClient {
       ?? (this.deviceId ? this.savedComputers.find((item) => item.deviceId === this.deviceId) ?? null : null);
   }
 
+  /** One computer for a screen about its things: the chosen one, or the main one when it is no longer watched. */
+  computerView(chosen: string | null): { id: string | null; status: ComputerRuntimeState["status"]; scopes: string[]; features: string[] | null } {
+    const id = chosen && this.monitoredComputerIds.includes(chosen) ? chosen : this.activeComputerId;
+    const state = this.computerStates.find((item) => item.id === id);
+    const snapshot = id && id !== this.activeComputerId ? this.computerSnapshots[id] : this.snapshot;
+    return {
+      id,
+      status: state?.status ?? (this.connection.state === "idle" ? "connecting" : this.connection.state),
+      scopes: state?.scopes ?? this.scopes,
+      features: snapshot?.features ?? null,
+    };
+  }
+
   isComputerMonitored(id: string): boolean {
     return this.monitoredComputerIds.includes(id);
   }
@@ -330,6 +360,14 @@ export class MobileClient {
   }
   get canScan() { return isNativeShell() && nativePlatform() === "android"; }
 
+  /** The look in use: the computer's while the phone follows it, or the phone's own. */
+  get look(): Preferences {
+    return ((this.appearance.followDesktop ? this.desktopAppearance : null) as unknown as Preferences | null) ?? this.appearancePreferences;
+  }
+  get dark(): boolean {
+    return this.look.darkMode ?? this.systemDark;
+  }
+
   /** The phone's look as the desktop's Preferences, so the shared appearance settings can edit it. */
   get appearancePreferences(): Preferences {
     const look = this.appearance;
@@ -343,6 +381,8 @@ export class MobileClient {
       lightBase: look.lightBase,
       customDarkSurfaces: look.customDarkSurfaces,
       customLightSurfaces: look.customLightSurfaces,
+      backdrop: normalizeBackdrop(look.backdrop),
+      mascot: look.mascot ?? this.desktopAppearance?.mascot,
       uiFont: look.uiFont || "default",
       codeFont: look.codeFont || "default",
     } as unknown as Preferences;
@@ -359,6 +399,8 @@ export class MobileClient {
     if ("lightBase" in patch) next.lightBase = patch.lightBase;
     if ("customDarkSurfaces" in patch) next.customDarkSurfaces = patch.customDarkSurfaces;
     if ("customLightSurfaces" in patch) next.customLightSurfaces = patch.customLightSurfaces;
+    if ("backdrop" in patch) next.backdrop = patch.backdrop;
+    if ("mascot" in patch) next.mascot = patch.mascot;
     if ("uiFont" in patch) next.uiFont = patch.uiFont ?? "";
     if ("codeFont" in patch) next.codeFont = patch.codeFont ?? "";
     this.setAppearance(next);
@@ -377,7 +419,7 @@ export class MobileClient {
     this.desktopAppearanceAt = Date.now();
     try {
       this.desktopAppearance = (await this.command({ type: "get_desktop_appearance" }, { refresh: false })).data as DesktopAppearance;
-      useMascot(this.desktopAppearance?.mascot);
+      write(keys.desktopAppearance, JSON.stringify(this.desktopAppearance));
     } catch {
       // Older desktops do not know the command; the phone keeps its own look.
     }
@@ -586,6 +628,7 @@ export class MobileClient {
         onUpdate: (snapshot, events) => {
           this.realtimeConnected = true;
           this.transport = "relay";
+          this.announceEvents(events, this.activeComputerId);
           this.notifyUsageResetEvents(events);
           for (const event of events) this.lastSequence = Math.max(this.lastSequence, Number(event.sequence || 0));
           this.applyRealtimeSnapshot(snapshot, undefined, false);
@@ -832,11 +875,19 @@ export class MobileClient {
       response = await this.api("/api/v1/commands", "POST", request);
     }
     if (!response.ok) throw new Error(response.error?.message || this.tr("The command failed", "O comando falhou"));
-    if (refresh) {
+    // A live stream brings the result by itself; asking for the whole snapshot would only delay it.
+    if (refresh && !this.isLive(isSecondary ? targetComputerId : null)) {
       if (isSecondary && targetComputerId) await this.refreshComputer(targetComputerId);
       else await this.refresh();
     }
     return response;
+  }
+
+  /** True while the computer's stream is open (the main one's without an id), so its changes arrive on their own. */
+  private isLive(secondaryId: string | null): boolean {
+    if (!secondaryId) return this.realtimeConnected;
+    if (realtimePlugin() && this.nativeCredentials) return this.computerStatuses[secondaryId]?.status === "online";
+    return Boolean(this.extraWebPeers.get(secondaryId)?.relay?.connected);
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -1096,6 +1147,7 @@ export class MobileClient {
     this.activeComputerId = null;
     this.monitoredComputerIds = [];
     this.computerSnapshots = {};
+    this.nativeSnapshots.clear();
     this.computerDevices = {};
     this.computerStatuses = {};
     this.relayUrl = "";
@@ -1333,6 +1385,7 @@ export class MobileClient {
     const nextSnapshots = { ...this.computerSnapshots };
     delete nextSnapshots[id];
     this.computerSnapshots = nextSnapshots;
+    this.nativeSnapshots.delete(id);
     const nextDevices = { ...this.computerDevices };
     delete nextDevices[id];
     this.computerDevices = nextDevices;
@@ -1430,6 +1483,7 @@ export class MobileClient {
         },
         onUpdate: (snapshot, events) => {
           if (peer.closed) return;
+          this.announceEvents(events, id);
           for (const event of events) peer.lastSequence = Math.max(peer.lastSequence, Number(event.sequence || 0));
           this.applySecondarySnapshot(id, snapshot, "relay");
         },
@@ -1542,6 +1596,7 @@ export class MobileClient {
       const payload = await this.webPeerApi(id, `/api/v1/events?since=${peer.lastSequence}`);
       const events: HubEventEnvelope[] = payload.events || [];
       if (events.length) {
+        this.announceEvents(events, id);
         peer.lastSequence = Math.max(peer.lastSequence, ...events.map((event) => event.sequence || 0));
         await this.refreshComputer(id);
       }
@@ -1870,6 +1925,7 @@ export class MobileClient {
       const events: HubEventEnvelope[] = payload.events || [];
       if (this.usageEventsSeeded) this.notifyUsageResetEvents(events);
       this.usageEventsSeeded = true;
+      this.announceEvents(events, this.activeComputerId);
       if (events.length) {
         this.lastSequence = Math.max(this.lastSequence, ...events.map((event) => event.sequence || 0));
         await this.refresh({ silentConnecting: true });
@@ -2005,6 +2061,42 @@ export class MobileClient {
     }
   }
 
+  /** An update that carries only what changed. When the page missed an earlier one, it takes the whole snapshot. */
+  private async applyNativePatch(update: NativePatch) {
+    const key = update.computerId ?? "";
+    this.announceEvents(update.events ?? [], update.computerId ?? this.activeComputerId);
+    this.notifyUsageResetEvents(update.events ?? []);
+    if (update.isPrimary !== false) {
+      for (const event of update.events ?? []) this.lastSequence = Math.max(this.lastSequence, Number(event.sequence || 0));
+    }
+    await this.nativeResyncs.get(key);
+    const current = this.nativeSnapshots.get(key);
+    if (current && current.revision >= update.revision) return;
+    const next = current?.revision === update.baseRevision ? applySnapshotPatch(current.snapshot, update.patch) : null;
+    if (next) {
+      this.nativeSnapshots.set(key, { snapshot: next, revision: update.revision });
+      this.applyRealtimeSnapshot(next, undefined, false, update.computerId, update.isPrimary !== false);
+      return;
+    }
+    let resync = this.nativeResyncs.get(key);
+    if (!resync) {
+      resync = this.resyncNative(update).finally(() => this.nativeResyncs.delete(key));
+      this.nativeResyncs.set(key, resync);
+    }
+    await resync;
+  }
+
+  private async resyncNative({ computerId, isPrimary }: NativePatch) {
+    try {
+      const { snapshot, revision = 0 } = (await realtimePlugin()?.getSnapshot?.({ computerId })) ?? { snapshot: null };
+      if (!snapshot) return;
+      this.nativeSnapshots.set(computerId ?? "", { snapshot, revision });
+      this.applyRealtimeSnapshot(snapshot, undefined, false, computerId, isPrimary !== false);
+    } catch {
+      // The next update asks again.
+    }
+  }
+
   private async initializeRealtime(savedId?: string) {
     const realtime = realtimePlugin();
     if (!realtime || !this.deviceId || (!this.apiBase && !this.hasRelay) || (!this.token && !this.nativeCredentials)) return false;
@@ -2016,10 +2108,16 @@ export class MobileClient {
           this.requestedComputerId = computerId || null;
         }
       });
-      await realtime.addListener("sessionSnapshot", ({ snapshot, sequence, cached, computerId, isPrimary }) =>
-        this.applyRealtimeSnapshot(snapshot, sequence, cached, computerId, isPrimary !== false));
+      await realtime.addListener("sessionSnapshot", ({ snapshot, sequence, cached, computerId, isPrimary, revision }) => {
+        if (snapshot && revision) this.nativeSnapshots.set(computerId ?? "", { snapshot, revision });
+        this.applyRealtimeSnapshot(snapshot, sequence, cached, computerId, isPrimary !== false);
+      });
+      await realtime.addListener("sessionPatch", (update: NativePatch) => void this.applyNativePatch(update));
       await realtime.addListener("sessionDelta", ({ snapshot, events = [], cached, computerId, isPrimary }) => {
-        if (!cached) this.notifyUsageResetEvents(events);
+        if (!cached) {
+          this.announceEvents(events, computerId ?? this.activeComputerId);
+          this.notifyUsageResetEvents(events);
+        }
         if (isPrimary !== false) {
           for (const event of events || []) this.lastSequence = Math.max(this.lastSequence, Number(event.sequence || 0));
         }
@@ -2267,6 +2365,18 @@ export class MobileClient {
   }
 
   // ---------------------------------------------------------------- notifications and verification
+
+  private eventListeners = new Set<(event: HubEventEnvelope, computerId: string | null) => void>();
+
+  /** Hears what a watched computer reports, as it arrives. Returns how to stop. */
+  onEvent(listener: (event: HubEventEnvelope, computerId: string | null) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
+  private announceEvents(events: HubEventEnvelope[], computerId: string | null) {
+    for (const event of events) for (const listener of this.eventListeners) listener(event, computerId);
+  }
 
   private notifyUsageResetEvents(events: HubEventEnvelope[]) {
     if (!this.notifications || (nativePlatform() === "android" && this.nativeCredentials && realtimePlugin())) return;

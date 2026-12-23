@@ -1,17 +1,16 @@
 <script lang="ts">
-  import AppearanceSettings from "$lib/AppearanceSettings.svelte";
-  import { codeFonts, uiFonts } from "$lib/fonts";
+  import LiveWallpaper from "$lib/LiveWallpaper.svelte";
+  import LiveWallpaperPicker from "$lib/LiveWallpaperPicker.svelte";
+  import LookHero from "$lib/LookHero.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
+  import SettingsIcon from "$lib/SettingsIcon.svelte";
   import type { MobileAppearance, MobileClient } from "./client.svelte";
 
-  let { client }: { client: MobileClient } = $props();
+  let { client, onOpenAppearance }: { client: MobileClient; onOpenAppearance: () => void } = $props();
 
   const apkUrl = "https://github.com/Lume-agents/Lume/releases/latest/download/Lume-Mobile.apk";
-  const pt = $derived(client.language === "pt-BR");
-  // The mode in effect now: the phone's own choice, or the system's when it follows it.
-  const dark = $derived(client.appearance.mode === "system"
-    ? (typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)").matches : true)
-    : client.appearance.mode === "dark");
+  const wallpapers = { Picture: LiveWallpaper, Scenes: LiveWallpaperPicker };
+  const following = $derived(client.appearance.followDesktop);
   const scopeNames = $derived([
     ["prompt", client.tr("Prompts", "Prompts")],
     ["approve", client.tr("Approvals", "Aprovações")],
@@ -54,35 +53,15 @@
 <section class="screen">
   <header class="top"><h1>{client.tr("Settings", "Ajustes")}</h1></header>
   <div class="scroll">
-    <h2>{client.tr("Appearance", "Aparência")}</h2>
-    <div class="group">
-      <button class="row toggle" type="button" onclick={() => set("followDesktop", !client.appearance.followDesktop)}>
-        <span><strong>{client.tr("Same as the computer", "Igual ao computador")}</strong><small>{client.tr("Use Lume's appearance on your desktop", "Usar a aparência do Lume no computador")}</small></span>
-        <i class:on={client.appearance.followDesktop} class="switch"></i>
-      </button>
-    </div>
-    {#if !client.appearance.followDesktop}
-    <div class="appearance-card">
-      <AppearanceSettings preferences={client.appearancePreferences} language={client.language} dark={dark} showBackdrop={false} onpatch={(patch) => client.patchAppearancePreferences(patch)}>
-        {#snippet typography()}
-          <label class="row">
-            <span class="label">{client.tr("Interface font", "Fonte da interface")}</span>
-            <select value={client.appearance.uiFont || "default"} onchange={(event) => set("uiFont", event.currentTarget.value)}>
-              {#each uiFonts as font (font.value)}<option value={font.value}>{pt ? font.labelPt : font.label}</option>{/each}
-            </select>
-          </label>
-          <label class="row">
-            <span class="label">{client.tr("Code font", "Fonte do código")}</span>
-            <select value={client.appearance.codeFont || "default"} onchange={(event) => set("codeFont", event.currentTarget.value)}>
-              {#each codeFonts as font (font.value)}<option value={font.value}>{pt ? font.labelPt : font.label}</option>{/each}
-            </select>
-          </label>
-        {/snippet}
-      </AppearanceSettings>
-    </div>
-    {/if}
+    <LookHero preferences={client.look} language={client.language} dark={client.dark} {wallpapers} phone onopen={onOpenAppearance} onmode={following ? undefined : (darkMode) => client.patchAppearancePreferences({ darkMode })} />
     <div class="group spaced">
+      <button class="row toggle" type="button" role="switch" aria-checked={following} onclick={() => set("followDesktop", !following)}>
+        <span class="tile"><SettingsIcon name="remote" size={20} /></span>
+        <span><strong>{client.tr("Same as the computer", "Igual ao computador")}</strong><small>{client.tr("Wear the look chosen in Lume on the desktop", "Usar o visual escolhido no Lume do computador")}</small></span>
+        <i class:on={following} class="switch"></i>
+      </button>
       <div class="row">
+        <span class="tile"><SettingsIcon name="type" size={20} /></span>
         <span class="label">{client.tr("Text size", "Tamanho do texto")}</span>
         <div class="segmented">
           {#each [["small", "A−"], ["default", "A"], ["large", "A+"]] as [value, label] (value)}
@@ -91,6 +70,7 @@
         </div>
       </div>
       <div class="row">
+        <span class="tile"><SettingsIcon name="language" size={20} /></span>
         <span class="label">{client.tr("Language", "Idioma")}</span>
         <div class="segmented">
           <button class:on={client.language === "en"} type="button" onclick={() => client.setLanguage("en")}>English</button>
@@ -102,16 +82,19 @@
     <h2>{client.tr("Notifications and security", "Notificações e segurança")}</h2>
     <div class="group">
       <button class="row toggle" type="button" onclick={() => void client.toggleNotifications()}>
+        <span class="tile"><SettingsIcon name="bell" size={20} /></span>
         <span><strong>{client.tr("Notifications", "Notificações")}</strong><small>{client.tr("Tasks, errors, approvals, questions and usage resets", "Tarefas, erros, aprovações, perguntas e limites renovados")}</small></span>
         <i class:on={client.notifications} class="switch"></i>
       </button>
       {#if client.nativeBackground}
         <button class="row toggle" type="button" onclick={() => void client.toggleBackground()}>
+          <span class="tile"><SettingsIcon name="pulse" size={20} /></span>
           <span><strong>{client.tr("Background monitoring", "Monitorar em segundo plano")}</strong><small>{client.tr("Keep watching with the app closed", "Continuar acompanhando com o app fechado")}</small></span>
           <i class:on={client.background} class="switch"></i>
         </button>
       {/if}
       <button class="row toggle" type="button" onclick={() => void client.toggleBiometric()}>
+        <span class="tile"><SettingsIcon name="shield" size={20} /></span>
         <span><strong>{client.tr("Device verification", "Verificação do aparelho")}</strong><small>{client.tr("Fingerprint or face before remote actions", "Digital ou rosto antes de ações remotas")}</small></span>
         <i class:on={client.biometric} class="switch"></i>
       </button>
@@ -141,6 +124,7 @@
               <button class="small" type="button" onclick={() => (editingComputer = false)}>{client.tr("Cancel", "Cancelar")}</button>
             </form>
           {:else}
+            <span class="tile"><SettingsIcon name="remote" size={20} /></span>
             <span>
               <strong>{activeComputerLabel}</strong>
               <small>{client.device?.name ? `${client.device.name} · ` : ""}{client.transport === "relay" ? client.tr("Connected via Relay (outside local network)", "Conectado via Relay (fora da rede local)") : client.apiBase || (client.hasRelay ? client.tr("Relay ready", "Relay pronto") : "")}</small>
@@ -154,6 +138,7 @@
           {/if}
         </div>
         <button class="row toggle" type="button" onclick={() => void client.setAutoConnect(!client.autoConnect)}>
+          <span class="tile"><SettingsIcon name="bolt" size={20} /></span>
           <span>
             <strong>{client.tr("Auto-connect on launch", "Entrar automaticamente")}</strong>
             <small>{client.tr("Open directly into the last computer without asking", "Conectar direto no último computador ao abrir o app")}</small>
@@ -167,7 +152,7 @@
               <span class:on={client.scopes.includes(scope)} class="scope"><LumeIcon name={client.scopes.includes(scope) ? "check" : "close"} size={12} />{label}</span>
             {/each}
           </div>
-          <small class="hint">{client.tr("Change these in Lume on your computer, under Mobile access.", "Mude isso no Lume do computador, em Acesso pelo celular.")}</small>
+          <small class="hint">{client.tr("Change these in Lume on your computer, under Mobile access.", "Mude isso no Lume do computador, em Acesso mobile.")}</small>
         </div>
       {/if}
       {#if client.savedComputers.length > 1}
@@ -217,6 +202,7 @@
     <h2>{client.tr("App", "App")}</h2>
     <div class="group">
       <div class="row">
+        <span class="tile"><SettingsIcon name="mobile" size={20} /></span>
         <span><strong>Lume Mobile</strong><small>{client.update.version || client.update.detail}</small>{#if client.update.version && client.update.detail}<small>{client.update.detail}</small>{/if}</span>
         {#if client.platform === "web"}
           <button class="small" type="button" onclick={() => void client.reloadWebApp()}>{client.tr("Reload", "Recarregar")}</button>
@@ -228,7 +214,7 @@
       </div>
       {#if client.platform === "web"}
         <a class="row link" href={apkUrl} rel="noopener">
-          <span class="lead"><LumeIcon name="download" size={18} /></span>
+          <span class="tile"><LumeIcon name="download" size={18} /></span>
           <span><strong>{client.tr("Download the app", "Baixar o app")}</strong><small>{client.tr("Lume Mobile for Android, with notifications and updates", "Lume Mobile para Android, com notificações e atualizações")}</small></span>
           <LumeIcon name="external" size={15} />
         </a>
@@ -242,9 +228,9 @@
   .top { padding: calc(var(--safe-top) + 14px) 18px 6px; }
   h1 { margin: 0; color: var(--workspace-strong); font-size: 24px; font-weight: 760; letter-spacing: -.02em; }
   .scroll { min-height: 0; padding: 4px 14px 28px; overflow-y: auto; }
-  h2 { margin: 20px 6px 8px; color: var(--workspace-faint); font-size: 12px; font-weight: 750; letter-spacing: .05em; text-transform: uppercase; }
-  .group.spaced { margin-top: 10px; }
-  .group { overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 18px; background: var(--workspace-raised); }
+  h2 { margin: 24px 6px 9px; color: var(--workspace-muted); font-size: 14px; font-weight: 700; letter-spacing: -.005em; }
+  .group.spaced { margin-top: 12px; }
+  .group { overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 18px; background: var(--mobile-card); }
   .row, .block { width: 100%; min-height: 56px; padding: 12px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 0; border-bottom: 1px solid var(--workspace-line); color: var(--workspace-strong); background: transparent; text-align: left; }
   button.row:active { transform: none; opacity: 1; background: var(--workspace-subtle); }
   .device-skel { display: grid; justify-content: stretch; gap: 8px; }
@@ -254,24 +240,15 @@
   .skel-scope { width: 84px; height: 28px; }
   .block { display: grid; justify-content: stretch; }
   .group > :last-child { border-bottom: 0; }
-  .row > span { min-width: 0; display: grid; gap: 2px; }
+  .row > span:not(.tile) { min-width: 0; flex: 1; display: grid; gap: 2px; }
+  .tile { width: 36px; height: 36px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 11px; color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .row strong { font-size: 15px; font-weight: 650; }
   .row small, .hint { overflow: hidden; color: var(--workspace-muted); font-size: 12.5px; text-overflow: ellipsis; }
   .label { color: var(--workspace-strong); font-size: 15px; font-weight: 650; }
   .row.link { color: inherit; text-decoration: none; }
-  .row.link .lead { width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 10px; color: var(--workspace-accent); background: var(--workspace-accent-soft); }
-  .appearance-card { margin: 0 0 14px; padding: 12px; border: 1px solid var(--workspace-line); border-radius: 16px; background: var(--workspace-pane); }
-  .themes { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
-  .themes button { padding: 6px 0; display: grid; justify-items: center; gap: 5px; border: 0; color: var(--workspace-muted); background: transparent; }
-  .swatch { position: relative; width: 44px; height: 44px; overflow: hidden; border: 2px solid transparent; border-radius: 14px; background: linear-gradient(135deg, var(--surface) 50%, var(--light) 50%); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .08); }
-  .swatch i { position: absolute; right: 6px; bottom: 6px; width: 14px; height: 14px; border-radius: 50%; background: var(--accent); }
-  .themes button.on .swatch { border-color: var(--workspace-accent); }
-  .themes button.on small { color: var(--workspace-accent); font-weight: 700; }
-  .themes small { font-size: 11.5px; }
   .segmented { display: inline-flex; gap: 2px; padding: 3px; border-radius: 12px; background: var(--workspace-subtle); }
   .segmented button { height: 38px; padding: 0 11px; border: 0; border-radius: 9px; color: var(--workspace-muted); background: transparent; font-size: 13px; font-weight: 680; }
   .segmented button.on { color: var(--workspace-strong); background: var(--workspace-raised); box-shadow: 0 1px 3px rgba(0, 0, 0, .18); }
-  select { max-width: 52%; height: 36px; padding: 0 10px; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-strong); background: var(--workspace-bg); font-size: 14px; }
   .switch { position: relative; width: 48px; height: 28px; flex: 0 0 auto; border-radius: 999px; background: color-mix(in srgb, var(--workspace-muted) 35%, transparent); transition: background 220ms var(--ease-ios); }
   .switch::after { position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .28); content: ""; transition: transform 240ms var(--ease-spring), width 160ms var(--ease-ios); }
   .switch.on { background: var(--workspace-accent); }
@@ -283,7 +260,7 @@
   .scope.on { color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .danger strong { color: #d76e66; }
   .small { height: 36px; padding: 0 14px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-strong); background: transparent; font-size: 13.5px; font-weight: 700; }
-  .small.primary { border-color: transparent; color: #fff; background: var(--workspace-accent); }
+  .small.primary { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .rename-inline { width: 100%; display: flex; align-items: center; gap: 7px; }
   .rename-inline input { min-width: 0; flex: 1; height: 36px; padding: 0 10px; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-strong); background: var(--workspace-bg); font-size: 14px; outline: 0; }
   .rename-inline input:focus { border-color: color-mix(in srgb, var(--workspace-accent) 65%, var(--workspace-line)); }

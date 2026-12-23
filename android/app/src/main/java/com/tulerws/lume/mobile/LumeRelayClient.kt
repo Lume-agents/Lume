@@ -24,6 +24,8 @@ internal interface LumeRelayListener {
     fun onAuthenticated()
     fun onSnapshot(snapshot: JSONObject, sequence: Long)
     fun onUpdate(snapshot: JSONObject, events: JSONArray?)
+    /** [snapshot] is the whole state, with [patch] already in it. */
+    fun onPatch(snapshot: JSONObject, patch: JSONObject, events: JSONArray?) {}
     fun onStreamError(code: String, message: String, unauthorized: Boolean, fromRelay: Boolean = false)
     fun onDisconnected(reason: String?)
     fun onNodePresence(online: Boolean) {}
@@ -225,6 +227,32 @@ internal class LumeChunkReassembler {
     }
 }
 
+/**
+ * Tells a connection that works from one that died without a word, as when the phone goes from Wi-Fi to the mobile network:
+ * the system may take a quarter of an hour to notice. The Relay answers every ping, so silence between two of them is the end.
+ */
+internal class LumeRelayWatch {
+    enum class Beat { ALIVE, DEAD, NO_SNAPSHOT }
+
+    private var heard = true
+    private var waitedForSnapshot = false
+
+    @Synchronized
+    fun heard() {
+        heard = true
+    }
+
+    /** Before each ping. [waiting]: the stream was asked for and its first snapshot has not come. */
+    @Synchronized
+    fun beat(waiting: Boolean): Beat {
+        if (!heard) return Beat.DEAD
+        heard = false
+        val stuck = waiting && waitedForSnapshot
+        waitedForSnapshot = waiting && !stuck
+        return if (stuck) Beat.NO_SNAPSHOT else Beat.ALIVE
+    }
+}
+
 internal class LumeRelayConnection(
     private val client: OkHttpClient,
     private val credentials: LumeStoredCredentials,
@@ -243,6 +271,7 @@ internal class LumeRelayConnection(
     private val publicKeyBytes: ByteArray by lazy { LumeEd25519.publicKey(seed) }
     private val publicKeyB64: String by lazy { LumeTransportCrypto.encode(publicKeyBytes) }
     private val reassembler = LumeChunkReassembler()
+    private val watch = LumeRelayWatch()
     private val pending = ConcurrentHashMap<String, PendingRequest>()
     private val msgCounter = AtomicLong(1)
     private val closed = AtomicBoolean(false)
@@ -259,6 +288,13 @@ internal class LumeRelayConnection(
 
     @Volatile
     private var receivedSequence = 0L
+
+    /** What this stream has brought so far and the message it is from: what the next patch builds on. */
+    @Volatile
+    private var streamSnapshot: JSONObject? = null
+
+    @Volatile
+    private var streamSnapshotSequence = 0L
 
     val isAuthenticated: Boolean
         get() = !closed.get() && authenticated.get() && webSocket != null
@@ -328,7 +364,9 @@ internal class LumeRelayConnection(
         val ws = webSocket
         webSocket = null
         if (ws != null) {
-            runCatching { sendWireOn(ws, JSONObject().put("kind", "stream_close")) }
+            streamNonce?.let { nonce ->
+                runCatching { sendWireOn(ws, JSONObject().put("kind", "stream_close").put("streamNonce", nonce)) }
+            }
             ws.close(1000, "Lume Mobile closed Relay")
         }
         failPending("Relay connection closed.")
@@ -337,6 +375,7 @@ internal class LumeRelayConnection(
 
     private fun socketListener(room: String) = object : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
+            watch.heard()
             if (closed.get() || text == "pong") return
             runCatching { handleRelayFrame(webSocket, room, text) }
         }
@@ -423,10 +462,12 @@ internal class LumeRelayConnection(
         val requestNonce = LumeRelayProtocol.randomB64(16)
         streamNonce = activeStreamNonce
         receivedSequence = 0L
+        streamSnapshot = null
         val payload = JSONObject()
             .put("timestamp", System.currentTimeMillis())
             .put("requestNonce", requestNonce)
             .put("streamNonce", activeStreamNonce)
+            .put("patches", true)
         val encrypted = LumeTransportCrypto.encrypt(
             transportKey,
             payload.toString(),
@@ -504,10 +545,24 @@ internal class LumeRelayConnection(
                         listener.onAuthenticated()
                     }
                     "snapshot" -> {
-                        listener.onSnapshot(
-                            message.getJSONObject("snapshot"),
-                            message.optLong("sequence", 0L),
-                        )
+                        val snapshot = message.getJSONObject("snapshot")
+                        streamSnapshot = snapshot
+                        streamSnapshotSequence = sequence
+                        listener.onSnapshot(snapshot, message.optLong("sequence", 0L))
+                    }
+                    "patch" -> {
+                        val patch = message.getJSONObject("patch")
+                        val next = streamSnapshot
+                            ?.takeIf { patch.optLong("base") == streamSnapshotSequence }
+                            ?.let { LumeSnapshotPatch.apply(it, patch) }
+                        if (next == null) {
+                            // A message was lost on the way: the stream starts over with a whole snapshot.
+                            webSocket?.let(::sendStreamAuth)
+                            return
+                        }
+                        streamSnapshot = next
+                        streamSnapshotSequence = sequence
+                        listener.onPatch(next, patch, message.optJSONArray("events"))
                     }
                     "update" -> {
                         listener.onUpdate(
@@ -529,9 +584,18 @@ internal class LumeRelayConnection(
 
     private fun startHeartbeat(ws: WebSocket) {
         heartbeatFuture?.cancel(false)
-        heartbeatFuture = scheduler.scheduleAtFixedRate(
+        heartbeatFuture = scheduler.scheduleWithFixedDelay(
             {
                 if (!closed.get()) {
+                    when (watch.beat(waiting = streamNonce != null && streamSnapshot == null)) {
+                        LumeRelayWatch.Beat.DEAD -> {
+                            ws.cancel()
+                            handleDisconnect("The Relay stopped answering.")
+                            return@scheduleWithFixedDelay
+                        }
+                        LumeRelayWatch.Beat.NO_SNAPSHOT -> runCatching { sendStreamAuth(ws) }
+                        LumeRelayWatch.Beat.ALIVE -> Unit
+                    }
                     runCatching { ws.send("ping") }
                 }
             },

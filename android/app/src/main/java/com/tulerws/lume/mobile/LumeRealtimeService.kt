@@ -36,6 +36,7 @@ internal class LumeRealtimeService : Service() {
 
     private lateinit var credentialStore: LumeCredentialStore
     private lateinit var snapshotCache: LumeSnapshotCache
+    private lateinit var snapshotSaver: LumeSnapshotSaver
     private lateinit var discovery: LumeDiscovery
     private lateinit var notifier: LumeAgentNotifier
 
@@ -52,6 +53,7 @@ internal class LumeRealtimeService : Service() {
         super.onCreate()
         credentialStore = LumeCredentialStore(applicationContext)
         snapshotCache = LumeSnapshotCache(applicationContext)
+        snapshotSaver = LumeSnapshotSaver(scope, snapshotCache)
         discovery = LumeDiscovery(applicationContext)
         notifier = LumeAgentNotifier(applicationContext)
         startForeground(
@@ -192,10 +194,7 @@ internal class LumeRealtimeService : Service() {
                         showComputerName = multi,
                     )
                     refreshLiveNotification()
-                    val serialized = snapshot.toString()
-                    scope.launch {
-                        runCatching { snapshotCache.save(peer.credentials.deviceId, serialized) }
-                    }
+                    snapshotSaver.offer(peer.credentials.deviceId, snapshot)
                 }
 
                 override fun onUpdate(peer: LumePeerConnection, snapshot: JSONObject, events: JSONArray?) {
@@ -208,10 +207,16 @@ internal class LumeRealtimeService : Service() {
                         showComputerName = multi,
                     )
                     refreshLiveNotification()
-                    val serialized = snapshot.toString()
-                    scope.launch {
-                        runCatching { snapshotCache.save(peer.credentials.deviceId, serialized) }
-                    }
+                    snapshotSaver.offer(peer.credentials.deviceId, snapshot)
+                }
+
+                override fun onPatch(
+                    peer: LumePeerConnection,
+                    patch: JSONObject,
+                    state: LumeSnapshotState,
+                    events: JSONArray?,
+                ) {
+                    state.snapshot?.let { onUpdate(peer, it, events) }
                 }
 
                 override fun onStreamError(

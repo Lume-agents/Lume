@@ -62,6 +62,24 @@ class LumeRelayProtocolTest {
     }
 
     @Test
+    fun aConnectionThatStopsAnsweringIsGivenUp() {
+        val watch = LumeRelayWatch()
+        assertEquals(LumeRelayWatch.Beat.ALIVE, watch.beat(waiting = false))
+        watch.heard()
+        assertEquals(LumeRelayWatch.Beat.ALIVE, watch.beat(waiting = false))
+        assertEquals(LumeRelayWatch.Beat.DEAD, watch.beat(waiting = false))
+    }
+
+    @Test
+    fun aStreamWithoutItsFirstSnapshotIsAskedForAgain() {
+        val watch = LumeRelayWatch()
+        val beats = listOf(true, true, true, true, false, true).map { waiting -> watch.heard(); watch.beat(waiting) }
+        val alive = LumeRelayWatch.Beat.ALIVE
+        val again = LumeRelayWatch.Beat.NO_SNAPSHOT
+        assertEquals(listOf(alive, again, alive, again, alive, alive), beats)
+    }
+
+    @Test
     fun chunkEncodingAndReassemblyHandlesLargeMessages() {
         val huge = """{"kind":"stream_error","code":"large","message":"${"a".repeat(LumeRelayProtocol.CHUNK_BYTES * 2 + 500)}"}"""
         val frames = LumeRelayProtocol.encodeRawFrames(huge.toByteArray(Charsets.UTF_8))

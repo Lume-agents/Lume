@@ -4,10 +4,12 @@
   import type { SessionActivity } from "$lib/domain";
   import type { HubSession } from "$lib/hubProtocol";
   import { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses } from "$lib/sessionConversation";
-  import { displayFileChangePath, normalizeFileChangePath, summarizeFileChanges } from "$lib/fileChanges";
+  import { groupFilesByFolder, normalizeFileChangePath, summarizeFileChanges } from "$lib/fileChanges";
+  import FileFolder from "$lib/FileFolder.svelte";
   import { activityDisplayTitle, activityThinkingState, formatAgentDuration, isGenericAnalysisPlaceholder, sessionThinkingLabel } from "$lib/activityPresentation";
   import { compactNoticeText, connectionNoticeText, interruptNoticeText, modelChangeNoticeText } from "$lib/interruptNotice";
   import ChatSeparatorNotice from "$lib/ChatSeparatorNotice.svelte";
+  import PeerMessageCard from "$lib/PeerMessageCard.svelte";
   import { renderWorkspaceMarkdownWithFileBadges } from "$lib/workspaceFileReferences.js";
   import { renderFileTypeIconHtml } from "$lib/fileTypeIcons";
   import { BoundedRenderCache } from "$lib/boundedRenderCache";
@@ -110,8 +112,9 @@
     return markdownCache.render(key, value, (source) => renderWorkspaceMarkdownWithFileBadges(source, renderFileTypeIconHtml, session?.workingDirectory));
   }
 
+  const clockFormat = $derived(new Intl.DateTimeFormat(client.language, { hour: "2-digit", minute: "2-digit" }));
   function time(value: number) {
-    return new Intl.DateTimeFormat(client.language, { hour: "2-digit", minute: "2-digit" }).format(new Date(value));
+    return clockFormat.format(value);
   }
 
   function trackScroll() {
@@ -166,6 +169,8 @@
           <BrandIcon name={session.agent} size={11} />{session.agentLabel} ·
           {#if client.connection.state === "connecting"}
             <span class="state-syncing"><i class="mini-spin" aria-hidden="true"></i>{client.connection.label}</span>
+          {:else if client.connection.state === "offline"}
+            <span class="state-offline">{client.connection.label}</span>
           {:else}
             <span class="state state-{session.status}">{session.pendingQuestion ? client.tr("Question waiting", "Pergunta esperando") : displayText(client.language, session.statusLabel)}</span>
           {/if}
@@ -260,18 +265,26 @@
                       </button>
                       {#if expandedFiles.includes(entry.id)}
                         <div class="changed-list" transition:slide={{ duration: 160, easing: cubicOut }}>
-                          {#each changed as file (file.path)}
-                            <span class="changed-file" title={file.path}>
-                              <FileTypeIcon path={file.path} />
-                              <span>{displayFileChangePath(normalizeFileChangePath(file.path, session.workingDirectory))}</span>
-                              {#if file.added || file.removed}<b class="added">+{file.added}</b><b class="removed">−{file.removed}</b>{/if}
-                            </span>
+                          {#each groupFilesByFolder(changed, (file) => normalizeFileChangePath(file.path, session.workingDirectory), session.workingDirectory ? [session.workingDirectory] : []) as group (group.key)}
+                            <FileFolder label={group.folder}>
+                              {#each group.files as { file, name } (file.path)}
+                                <span class="changed-file" title={file.path}>
+                                  <FileTypeIcon path={file.path} />
+                                  <span>{name}</span>
+                                  {#if file.added || file.removed}<b class="added">+{file.added}</b><b class="removed">−{file.removed}</b>{/if}
+                                </span>
+                              {/each}
+                            </FileFolder>
                           {/each}
                         </div>
                       {/if}
                     </div>
                   {/if}
                 </div>
+              {:else if activity.kind === "peer_message"}
+                <PeerMessageCard {activity} language={client.language}>
+                  {#snippet body(text)}<div class="markdown-content">{@html render(entry.id, text)}</div>{/snippet}
+                </PeerMessageCard>
               {:else if activity.kind === "interrupt"}
                 <ChatSeparatorNotice icon="stop" alert text={interruptNoticeText(activity.detail, (en: string, pt: string) => client.tr(en, pt))} />
               {:else if activity.kind === "model_change"}
@@ -296,7 +309,7 @@
           {/each}
           {#if running}
             <div class="typing">
-              <ThinkingOrb state={thinking} size={36} speed={0.92} label={client.tr(`${sessionName(session)} is working`, `${sessionName(session)} está trabalhando`)} />
+              <ThinkingOrb state={thinking} size={39} label={client.tr(`${sessionName(session)} is working`, `${sessionName(session)} está trabalhando`)} />
               <span class="typing-label">{session ? sessionThinkingLabel(session, thinkingActivity, client.language) : ""}</span>
               {#if promptStartedAt}<span class="elapsed">{formatAgentDuration(Math.max(0, clock - promptStartedAt))}</span>{/if}
             </div>
@@ -363,6 +376,7 @@
   .identity strong { overflow: hidden; color: var(--workspace-strong); font-size: 16px; font-weight: 740; text-overflow: ellipsis; white-space: nowrap; }
   .identity small { min-width: 0; display: flex; align-items: center; gap: 5px; overflow: hidden; color: var(--workspace-muted); font-size: 12.5px; white-space: nowrap; }
   .pc-tag { color: var(--workspace-accent); font-weight: 680; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
+  .state-offline { color: #d28a4b; font-weight: 640; }
   .state-syncing { display: inline-flex; align-items: center; gap: 5px; color: var(--workspace-accent); font-weight: 640; }
   .mini-spin { width: 10px; height: 10px; border: 1.8px solid color-mix(in srgb, currentColor 28%, transparent); border-top-color: currentColor; border-radius: 50%; animation: chat-spin 760ms linear infinite; }
   @keyframes chat-spin { to { transform: rotate(360deg); } }
@@ -419,7 +433,7 @@
   .changed-toggle span { flex: 1; text-align: left; }
   .changed-toggle > :global(svg:last-child) { transition: transform 220ms var(--ease-ios); }
   .changed-files.open .changed-toggle > :global(svg:last-child) { transform: rotate(180deg); }
-  .changed-list { padding: 0 8px 8px; display: grid; gap: 2px; }
+  .changed-list { padding: 0 8px 8px; display: grid; gap: 2px; font: 12.5px var(--lume-font-code, monospace); }
   .changed-file { min-height: 34px; padding: 0 6px; display: flex; align-items: center; gap: 8px; border-radius: 9px; color: var(--workspace-text); font: 12.5px var(--lume-font-code, monospace); }
   .changed-file span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .added, .removed { font: 700 12px var(--lume-font-code, monospace); font-variant-numeric: tabular-nums; }

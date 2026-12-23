@@ -54,12 +54,14 @@ class LumeNativePlugin : Plugin() {
 
     private lateinit var credentialStore: LumeCredentialStore
     private lateinit var snapshotCache: LumeSnapshotCache
+    private lateinit var snapshotSaver: LumeSnapshotSaver
     private lateinit var discovery: LumeDiscovery
     private lateinit var notifier: LumeAgentNotifier
 
     override fun load() {
         credentialStore = LumeCredentialStore(context.applicationContext)
         snapshotCache = LumeSnapshotCache(context.applicationContext)
+        snapshotSaver = LumeSnapshotSaver(storageScope, snapshotCache)
         discovery = LumeDiscovery(context.applicationContext)
         notifier = LumeAgentNotifier(context.applicationContext)
         LumeRealtimeService.stop(context)
@@ -291,6 +293,7 @@ class LumeNativePlugin : Plugin() {
                 removedPeer?.close("Computer removed")
                 val removedDeviceId = credentialStore.remove(id)
                 if (removedDeviceId != null) {
+                    snapshotSaver.forget(removedDeviceId)
                     runCatching { snapshotCache.remove(removedDeviceId) }
                     runCatching { notifier.clearComputer(id) }
                 }
@@ -433,6 +436,7 @@ class LumeNativePlugin : Plugin() {
         storageScope.launch {
             try {
                 credentialStore.clear()
+                snapshotSaver.forget()
                 snapshotCache.clear()
                 notifier.clear()
                 resolveOnMain(call, statusPayload())
@@ -448,7 +452,9 @@ class LumeNativePlugin : Plugin() {
         val peer = resolvePeer(computerId)
         val result = JSObject()
         result.put("computerId", peer?.id ?: JSONObject.NULL)
-        result.put("snapshot", peer?.latestSnapshot ?: JSONObject.NULL)
+        val state = peer?.snapshotState
+        result.put("snapshot", state?.snapshot ?: JSONObject.NULL)
+        result.put("revision", state?.revision ?: 0L)
         call.resolve(result)
     }
 
@@ -590,11 +596,12 @@ class LumeNativePlugin : Plugin() {
                         showComputerName = multi,
                     )
                     syncForegroundLiveNotification()
-                    persistSnapshot(peer.credentials.deviceId, snapshot)
+                    snapshotSaver.offer(peer.credentials.deviceId, snapshot)
                     emit(
                         "sessionSnapshot",
                         JSONObject()
                             .put("computerId", peer.id)
+                            .put("revision", peer.snapshotState.revision)
                             .put("isPrimary", peer.id == primaryComputerId)
                             .put("sequence", sequence)
                             .put("cached", false)
@@ -612,7 +619,7 @@ class LumeNativePlugin : Plugin() {
                         showComputerName = multi,
                     )
                     syncForegroundLiveNotification()
-                    persistSnapshot(peer.credentials.deviceId, snapshot)
+                    snapshotSaver.offer(peer.credentials.deviceId, snapshot)
                     emit(
                         "sessionDelta",
                         JSONObject()
@@ -621,6 +628,35 @@ class LumeNativePlugin : Plugin() {
                             .put("events", events ?: JSONArray())
                             .put("cached", false)
                             .put("snapshot", snapshot),
+                    )
+                }
+
+                override fun onPatch(
+                    peer: LumePeerConnection,
+                    patch: JSONObject,
+                    state: LumeSnapshotState,
+                    events: JSONArray?,
+                ) {
+                    val snapshot = state.snapshot ?: return
+                    notifier.observeEvents(events)
+                    notifier.observe(
+                        snapshot = snapshot,
+                        computerId = peer.id,
+                        computerName = peer.displayName(),
+                        showComputerName = peers.size > 1,
+                    )
+                    syncForegroundLiveNotification()
+                    snapshotSaver.offer(peer.credentials.deviceId, snapshot)
+                    // The page gets the changes, not every conversation again.
+                    emit(
+                        "sessionPatch",
+                        JSONObject()
+                            .put("computerId", peer.id)
+                            .put("isPrimary", peer.id == primaryComputerId)
+                            .put("baseRevision", state.revision - 1)
+                            .put("revision", state.revision)
+                            .put("events", events ?: JSONArray())
+                            .put("patch", patch),
                     )
                 }
 
@@ -650,6 +686,7 @@ class LumeNativePlugin : Plugin() {
                     }
                     storageScope.launch {
                         runCatching { credentialStore.markRevoked(peer.credentials.deviceId) }
+                        snapshotSaver.forget(peer.credentials.deviceId)
                         runCatching { snapshotCache.remove(peer.credentials.deviceId) }
                         runCatching { notifier.clearComputer(peer.id) }
                     }
@@ -852,15 +889,9 @@ class LumeNativePlugin : Plugin() {
                 .put("sequence", 0)
                 .put("cached", true)
                 .put("cachedAt", cached.updatedAt)
+                .put("revision", peer.snapshotState.revision)
                 .put("snapshot", snapshot),
         )
-    }
-
-    private fun persistSnapshot(deviceId: String, snapshot: JSONObject) {
-        val serialized = snapshot.toString()
-        storageScope.launch {
-            runCatching { snapshotCache.save(deviceId, serialized) }
-        }
     }
 
     private fun extractSessionTargetFromIntent(intent: Intent?): Pair<String, String?>? {

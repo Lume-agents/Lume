@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { fade, fly, slide } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import type { HubSession } from "$lib/hubProtocol";
@@ -92,6 +92,9 @@
   let pickedModel = $state("");
   let pickedEffort = $state("");
   let savingModel = $state(false);
+  let modelsFor = "";
+  // Only the latest question about the model counts: an older answer must not undo a newer choice.
+  let modelRead = 0;
 
   const id = $derived(session.id);
   const draft = $derived(client.drafts[id] ?? "");
@@ -220,6 +223,8 @@
   );
   const currentModel = $derived(models?.models.find((option) => option.model === models?.model));
   const pickedOption = $derived(models?.models.find((option) => option.model === pickedModel));
+  // As on the computer: Claude Code only changes models between tasks.
+  const modelLocked = $derived(session.agent === "claude_code" && ["running", "permission_required"].includes(session.status));
 
   const mobileAllowedActions = new Set(["model", "mcp", "intent-todo", "intent-goal", "intent-planning", "interrupt"]);
 
@@ -263,12 +268,35 @@
       .catch(() => { commandsFor = ""; });
   });
 
+  // What the model in use depends on. Not the session itself: that changes with every word the agent writes,
+  // and asking again each time hid the selector.
+  const modelMoment = $derived(
+    `${session.status}|${(session.activities ?? []).findLast((activity) => activity.kind === "model_change")?.id ?? ""}`,
+  );
   $effect(() => {
     const sessionId = id;
-    models = null;
+    void modelMoment;
+    if (!canPrompt || modelsFor !== sessionId) models = null;
+    modelsFor = canPrompt ? sessionId : "";
     if (!canPrompt) return;
-    void client.modelSettings(sessionId).then((value) => { if (sessionId === id) models = value; });
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const read = async (retries: number) => {
+      // The first answer can take longer than the phone waits, while the agent lists its models.
+      if (!(await readModels(sessionId)) && !models && retries > 0) retry = setTimeout(() => void read(retries - 1), 3_000);
+    };
+    untrack(() => void read(2));
+    return () => clearTimeout(retry);
   });
+
+  /** Asks the computer for the model in use. True when there is nothing else to ask. */
+  async function readModels(sessionId: string): Promise<boolean> {
+    const current = ++modelRead;
+    const value = await client.modelSettings(sessionId);
+    if (current !== modelRead || sessionId !== id) return true;
+    if (!value?.models?.length) return false;
+    models = value;
+    return true;
+  }
 
   function compactTokensLabel(value: number) {
     return value >= 1_000_000 ? `${(value / 1_000_000).toFixed(1)}M` : value >= 1_000 ? `${Math.round(value / 1_000)}k` : String(value);
@@ -362,7 +390,7 @@
     if (command.action === "model") {
       setDraft("");
       slashMenuDismissed = false;
-      openModels();
+      void openModels();
       return;
     }
     if (command.action === "mcp") {
@@ -515,18 +543,31 @@
     updateCompaction({ codexAutoCompactPercent: next });
   }
 
-  function openModels() {
-    if (!models) return;
-    pickedModel = models.model;
-    pickedEffort = models.reasoningEffort ?? currentModel?.defaultReasoningEffort ?? "";
+  function pickCurrentModel() {
+    pickedModel = models?.model ?? "";
+    pickedEffort = models?.reasoningEffort ?? currentModel?.defaultReasoningEffort ?? "";
+  }
+
+  async function openModels() {
+    if (!models) {
+      client.showBanner(client.tr("This agent's models are not available right now.", "Os modelos deste agente não estão disponíveis agora."), "error");
+      return;
+    }
+    pickCurrentModel();
     modelSheet = true;
+    // The choice may have changed on the computer. It is shown unless one was already made here.
+    const [model, effort] = [pickedModel, pickedEffort];
+    await readModels(id);
+    if (modelSheet && !savingModel && pickedModel === model && pickedEffort === effort) pickCurrentModel();
   }
 
   async function applyModel() {
     savingModel = true;
-    const next = await client.setModelSettings(id, pickedModel, pickedEffort);
+    const sessionId = id;
+    const next = await client.setModelSettings(sessionId, pickedModel, pickedEffort);
     savingModel = false;
-    if (next) {
+    if (next && sessionId === id) {
+      modelRead += 1;
       models = next;
       modelSheet = false;
     }
@@ -606,7 +647,7 @@
       switch (matched.action) {
         case "model":
           setDraft("");
-          openModels();
+          void openModels();
           return true;
         case "mcp":
           setDraft("");
@@ -863,7 +904,7 @@
     {#if (running && deliveries.includes("steer") && deliveries.includes("queue")) || models || contextUsage || promptIntent}
       <div class="tools">
         {#if models}
-          <button class="model-chip" type="button" onclick={openModels}>
+          <button class="model-chip" type="button" onclick={() => void openModels()}>
             <span>{currentModel?.displayName ?? models.model}</span>
             {#if models.reasoningEffort}<small>{effortLabel(models.reasoningEffort)}</small>{/if}
             <LumeIcon name="chevron-down" size={12} />
@@ -1102,9 +1143,12 @@
           </div>
         </div>
       {/if}
+      {#if modelLocked}
+        <p class="sheet-note">{client.tr("Wait for Claude to finish before changing the model or the effort.", "Espere o Claude terminar para mudar o modelo ou o esforço.")}</p>
+      {/if}
       <div class="dialog-actions">
         <button type="button" onclick={() => (modelSheet = false)}>{client.tr("Cancel", "Cancelar")}</button>
-        <button class="primary" type="button" disabled={savingModel} onclick={() => void applyModel()}>{savingModel ? client.tr("Saving…", "Salvando…") : client.tr("Apply", "Aplicar")}</button>
+        <button class="primary" type="button" disabled={savingModel || modelLocked} onclick={() => void applyModel()}>{savingModel ? client.tr("Saving…", "Salvando…") : client.tr("Apply", "Aplicar")}</button>
       </div>
     </div>
   </div>
@@ -1135,7 +1179,7 @@
   .permission code { max-height: 120px; padding: 8px 10px; overflow: auto; border-radius: 10px; color: var(--workspace-strong); background: var(--workspace-code); font: 12.5px/1.45 var(--lume-font-code, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
   .actions { display: flex; flex-wrap: wrap; gap: 6px; }
   .actions button { min-height: 42px; padding: 6px 12px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; flex: 1 1 30%; border: 1px solid var(--workspace-line); border-radius: 12px; color: var(--workspace-strong); background: var(--workspace-raised); font-size: 13.5px; font-weight: 700; }
-  .actions button.allow { border-color: transparent; color: #fff; background: var(--workspace-accent); }
+  .actions button.allow { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .actions button.deny { color: #d76e66; }
   .note { margin: 0; color: var(--workspace-muted); font-size: 12.5px; }
   .question { max-height: 46vh; padding: 12px; display: grid; gap: 12px; overflow-y: auto; border: 1px solid color-mix(in srgb, var(--workspace-accent) 35%, var(--workspace-line)); border-radius: 16px; background: var(--workspace-raised); }
@@ -1148,11 +1192,11 @@
   .options b { width: 24px; height: 24px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 8px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font-size: 12.5px; }
   .options span { display: grid; gap: 2px; }
   .options small { color: var(--workspace-muted); font-size: 12.5px; }
-  .answer { height: 42px; border: 0; border-radius: 12px; color: #fff; background: var(--workspace-accent); font-weight: 720; }
+  .answer { height: 42px; border: 0; border-radius: 12px; color: var(--workspace-on-accent); background: var(--workspace-accent); font-weight: 720; }
 
   .heavy-context { padding: 9px 10px 9px 12px; display: flex; align-items: center; gap: 8px; border: 1px solid color-mix(in srgb, #d6a24d 40%, var(--workspace-line)); border-radius: 14px; background: color-mix(in srgb, #d6a24d 10%, var(--workspace-raised)); }
   .heavy-copy { flex: 1; color: var(--workspace-strong); font-size: 12.5px; line-height: 1.35; }
-  .heavy-compact { height: 32px; padding: 0 11px; flex: 0 0 auto; border: 0; border-radius: 9px; color: #fff; background: var(--workspace-accent); font-size: 12px; font-weight: 720; }
+  .heavy-compact { height: 32px; padding: 0 11px; flex: 0 0 auto; border: 0; border-radius: 9px; color: var(--workspace-on-accent); background: var(--workspace-accent); font-size: 12px; font-weight: 720; }
   .heavy-compact:disabled { opacity: .5; }
   .heavy-dismiss { width: 28px; height: 28px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 8px; color: var(--workspace-muted); background: transparent; }
 
@@ -1199,7 +1243,7 @@
   .attach :global(svg) { transition: transform 200ms var(--ease-ios); }
   .attach.open { color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .attach.open :global(svg) { transform: rotate(45deg); }
-  .send { color: #fff; background: var(--workspace-accent); box-shadow: 0 3px 10px color-mix(in srgb, var(--workspace-accent) 30%, transparent); }
+  .send { color: var(--workspace-on-accent); background: var(--workspace-accent); box-shadow: 0 3px 10px color-mix(in srgb, var(--workspace-accent) 30%, transparent); }
   .send:disabled { opacity: .38; box-shadow: none; }
   .file-input { display: none; }
 
@@ -1232,6 +1276,7 @@
   .model-list span { display: grid; gap: 2px; }
   .model-list b { color: var(--workspace-strong); font-size: 14.5px; }
   .model-list small { color: var(--workspace-muted); font-size: 10.5px; line-height: 1.35; font-weight: 500; letter-spacing: 0; text-transform: none; }
+  .sheet-note { margin: 0; color: var(--workspace-muted); font-size: 12.5px; line-height: 1.4; }
   .sheet-label { margin-top: 6px; color: var(--workspace-muted); font-size: 12.5px; font-weight: 700; }
   .effort-field { display: grid; gap: 4px; padding: 0 4px; }
   .effort-value { color: var(--workspace-strong); font-size: 13px; font-weight: 700; text-transform: capitalize; }
@@ -1254,7 +1299,8 @@
   .dialog p { margin: 0 0 6px; color: var(--workspace-muted); font-size: 14px; line-height: 1.5; }
   .dialog-actions { display: flex; gap: 8px; }
   .dialog-actions button { height: 46px; flex: 1; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-strong); background: transparent; font-weight: 700; }
-  .dialog-actions .primary { border-color: transparent; color: #fff; background: var(--workspace-accent); }
+  .dialog-actions button:disabled { opacity: .45; }
+  .dialog-actions .primary { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent); }
   @keyframes spin { to { transform: rotate(360deg); } }
   /* The remove button keeps its small look; its touch area reaches 44px. */
   .attached-image button::after { content: ""; position: absolute; inset: -11px; }

@@ -1,4 +1,5 @@
 // The Capacitor bridges the Android and iOS shells add to the page. In a browser none of them exist.
+import type { HubSnapshot } from "$lib/hubProtocol";
 
 type Listener = { remove: () => Promise<void> };
 
@@ -83,6 +84,8 @@ export interface LumeNativePlugin {
   sendCommand(options: { command: unknown; computerId?: string | null }): Promise<any>;
   clearCredentials(): Promise<void>;
   getStatus(): Promise<MonitoringStatus>;
+  /** The snapshot Android has now, and its revision (what a "sessionPatch" event builds on). */
+  getSnapshot?(options: { computerId?: string | null }): Promise<{ snapshot: HubSnapshot | null; revision?: number }>;
   setMonitoringPreferences?(options: { notificationsEnabled: boolean; backgroundEnabled: boolean; biometricEnabled?: boolean }): Promise<MonitoringStatus>;
   consumePendingSession?(): Promise<{ sessionId?: string | null; computerId?: string | null }>;
   addListener(event: string, callback: (payload: any) => void): Promise<Listener>;

@@ -10,6 +10,10 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 @Entity(tableName = "lume_snapshot_cache")
 internal data class LumeCachedSnapshot(
@@ -47,6 +51,36 @@ internal data class LumeRestoredSnapshot(
     val json: String,
     val updatedAt: Long,
 )
+
+/**
+ * Saves the latest snapshot of each computer every few seconds at most: a save encrypts and writes every conversation,
+ * and an agent at work changes them several times a second.
+ */
+internal class LumeSnapshotSaver(
+    private val scope: CoroutineScope,
+    private val cache: LumeSnapshotCache,
+) {
+    private val waiting = HashMap<String, JSONObject>()
+
+    fun offer(deviceId: String, snapshot: JSONObject) {
+        val scheduled = synchronized(waiting) { waiting.put(deviceId, snapshot) != null }
+        if (scheduled) return
+        scope.launch {
+            delay(SAVE_INTERVAL_MS)
+            val latest = synchronized(waiting) { waiting.remove(deviceId) } ?: return@launch
+            runCatching { cache.save(deviceId, latest.toString()) }
+        }
+    }
+
+    /** Drops what is waiting for a computer that was removed, or for all of them. */
+    fun forget(deviceId: String? = null) {
+        synchronized(waiting) { if (deviceId == null) waiting.clear() else waiting.remove(deviceId) }
+    }
+
+    private companion object {
+        const val SAVE_INTERVAL_MS = 3_000L
+    }
+}
 
 internal class LumeSnapshotCache(context: Context) {
     private val database = Room.databaseBuilder(

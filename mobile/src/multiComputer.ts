@@ -12,6 +12,9 @@ export type SessionRouteTarget = {
   rawSessionId: string;
 };
 
+/** The merged form of each session, reused while the session is the same object, so an unchanged chat stays the same. */
+const merged = new WeakMap<HubSession, MobileSession>();
+
 export type ComputerRuntimeState = {
   id: string;
   name: string;
@@ -75,13 +78,18 @@ export function mergeMultiComputerSessions(inputs: ComputerSessionsInput[]): {
       const collides = (idCounts.get(session.id) ?? 0) > 1;
       const mobileId = collides ? `${group.computerId}::${session.id}` : session.id;
       routing.set(mobileId, { computerId: group.computerId, rawSessionId: session.id });
-      sessions.push({
-        ...session,
-        id: mobileId,
-        computerId: group.computerId,
-        computerName: group.computerName,
-        rawSessionId: session.id,
-      });
+      let mobile = merged.get(session);
+      if (mobile?.id !== mobileId || mobile.computerId !== group.computerId || mobile.computerName !== group.computerName) {
+        mobile = {
+          ...session,
+          id: mobileId,
+          computerId: group.computerId,
+          computerName: group.computerName,
+          rawSessionId: session.id,
+        };
+        merged.set(session, mobile);
+      }
+      sessions.push(mobile);
     }
   }
 

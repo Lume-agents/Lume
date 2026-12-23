@@ -44,6 +44,9 @@ internal interface LumePeerListener {
 
     fun onUpdate(peer: LumePeerConnection, snapshot: JSONObject, events: JSONArray?)
 
+    /** [patch] took the peer's snapshot from the revision before to [state]. */
+    fun onPatch(peer: LumePeerConnection, patch: JSONObject, state: LumeSnapshotState, events: JSONArray?)
+
     fun onStreamError(
         peer: LumePeerConnection,
         code: String,
@@ -86,9 +89,13 @@ internal class LumePeerConnection(
     var activeTransport: String = if (initialCredentials.hasRelay && !initialCredentials.hasGateway) "relay" else "lan"
         private set
 
+    /** Revisions start at the clock, so those of a new connection are never behind an earlier one's. */
     @Volatile
-    var latestSnapshot: JSONObject? = null
+    var snapshotState = LumeSnapshotState(null, System.currentTimeMillis())
         private set
+
+    val latestSnapshot: JSONObject?
+        get() = snapshotState.snapshot
 
     @Volatile
     var reconnectAttempt: Int = 0
@@ -100,6 +107,8 @@ internal class LumePeerConnection(
     private var generation = 0L
     private var streamNonce: String? = null
     private var receivedSequence = 0L
+    private var streamSnapshot: JSONObject? = null
+    private var streamSnapshotSequence = 0L
     private var discoveryInProgress = false
     private var lastDiscoveryAt = 0L
     private var relaySyncDoneForGeneration = -1L
@@ -118,9 +127,11 @@ internal class LumePeerConnection(
     }
 
     fun seedSnapshot(snapshot: JSONObject) {
-        if (latestSnapshot == null) {
-            latestSnapshot = snapshot
-        }
+        if (latestSnapshot == null) advance(snapshot)
+    }
+
+    private fun advance(snapshot: JSONObject?): LumeSnapshotState = synchronized(lock) {
+        LumeSnapshotState(snapshot, snapshotState.revision + 1).also { snapshotState = it }
     }
 
     fun updateCredentials(next: LumeStoredCredentials) {
@@ -371,14 +382,19 @@ internal class LumePeerConnection(
 
                 override fun onSnapshot(snapshot: JSONObject, sequence: Long) {
                     if (!isCurrent(withSeed, activeGeneration)) return
-                    latestSnapshot = snapshot
+                    advance(snapshot)
                     listener.onSnapshot(this@LumePeerConnection, snapshot, sequence)
                 }
 
                 override fun onUpdate(snapshot: JSONObject, events: JSONArray?) {
                     if (!isCurrent(withSeed, activeGeneration)) return
-                    latestSnapshot = snapshot
+                    advance(snapshot)
                     listener.onUpdate(this@LumePeerConnection, snapshot, events)
+                }
+
+                override fun onPatch(snapshot: JSONObject, patch: JSONObject, events: JSONArray?) {
+                    if (!isCurrent(withSeed, activeGeneration)) return
+                    listener.onPatch(this@LumePeerConnection, patch, advance(snapshot), events)
                 }
 
                 override fun onStreamError(
@@ -408,7 +424,7 @@ internal class LumePeerConnection(
                 override fun onNodePresence(online: Boolean) {
                     if (!isCurrent(withSeed, activeGeneration)) return
                     if (!online) {
-                        latestSnapshot = null
+                        advance(null)
                     }
                     listener.onNodePresence(this@LumePeerConnection, online)
                 }
@@ -446,11 +462,13 @@ internal class LumePeerConnection(
             synchronized(lock) {
                 streamNonce = activeStreamNonce
                 receivedSequence = 0
+                streamSnapshot = null
             }
             val payload = JSONObject()
                 .put("timestamp", System.currentTimeMillis())
                 .put("requestNonce", requestNonce)
                 .put("streamNonce", activeStreamNonce)
+                .put("patches", true)
             val encrypted = LumeTransportCrypto.encrypt(
                 cachedTransportKey,
                 payload.toString(),
@@ -543,14 +561,31 @@ internal class LumePeerConnection(
 
             "snapshot" -> {
                 val snapshot = message.getJSONObject("snapshot")
-                latestSnapshot = snapshot
+                streamSnapshot = snapshot
+                streamSnapshotSequence = sequence
+                advance(snapshot)
                 listener.onSnapshot(this, snapshot, message.optLong("sequence"))
             }
 
             "update" -> {
                 val snapshot = message.getJSONObject("snapshot")
-                latestSnapshot = snapshot
+                advance(snapshot)
                 listener.onUpdate(this, snapshot, message.optJSONArray("events"))
+            }
+
+            "patch" -> {
+                val patch = message.getJSONObject("patch")
+                val next = streamSnapshot
+                    ?.takeIf { patch.optLong("base") == streamSnapshotSequence }
+                    ?.let { LumeSnapshotPatch.apply(it, patch) }
+                if (next == null) {
+                    // Something is missing here: connecting again brings a whole snapshot.
+                    synchronized(lock) { socket }?.close(4000, "resync")
+                    return
+                }
+                streamSnapshot = next
+                streamSnapshotSequence = sequence
+                listener.onPatch(this, patch, advance(next), message.optJSONArray("events"))
             }
 
             "error" -> {

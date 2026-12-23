@@ -14,8 +14,8 @@ import {
   parsePairingTarget,
   pairingIntentUrl,
 } from "../mobile/src/pairing.ts";
-import { ChunkReassembler, encodeWireFrames, isAllowedRelayUrl, relayWebsocketUrl } from "../mobile/src/relay.ts";
-import { relayPairingSecret } from "../mobile/src/crypto.ts";
+import { ChunkReassembler, encodeWireFrames, isAllowedRelayUrl, MobileRelayClient, relayWebsocketUrl } from "../mobile/src/relay.ts";
+import { decodeBytes, decryptPayload, encodeBytes, encryptPayload, keyFromSecret, relayPairingSecret } from "../mobile/src/crypto.ts";
 
 test("Ed25519 matches RFC 8032 test vectors and Node.js crypto verify", async () => {
   const seed = Buffer.from("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "hex");
@@ -169,4 +169,78 @@ test("isTransportNetworkError and formatPairingFailure distinguish Relay vs LAN 
   assert.equal(isRelayConnectingError(Object.assign(new Error("Still connecting via Relay…"), { code: "RELAY_CONNECTING" })), true);
   assert.equal(isRelayConnectingError(new Error("Relay is not connected yet.")), true);
   assert.equal(isRelayConnectingError(new Error("Unauthorized")), false);
+});
+
+test("the Relay stream takes what changed, and starts over once when a message is lost", async () => {
+  const key = await keyFromSecret("token");
+  const auths = [], goodbyes = [];
+  let relay;
+  // The Relay and the computer behind it.
+  class FakeSocket {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() {
+      relay = this;
+      setTimeout(() => this.deliver({ t: "challenge", nonce: "n" }));
+    }
+    deliver(frame) { this.onmessage({ data: JSON.stringify(frame) }); }
+    async send(text) {
+      const frame = JSON.parse(text);
+      if (frame.t === "hello") return this.deliver({ t: "ready", nodeOnline: true });
+      const wire = JSON.parse(new TextDecoder().decode(decodeBytes(frame.c)));
+      if (wire.kind === "stream_auth") auths.push(await decryptPayload(key, wire, "lume-stream-auth-v1"));
+      if (wire.kind === "stream_close") goodbyes.push(wire.streamNonce);
+    }
+    close() { this.readyState = 3; }
+  }
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = FakeSocket;
+  const until = async (ready) => {
+    for (let attempt = 0; attempt < 200; attempt += 1) { if (ready()) return; await new Promise((resolve) => setTimeout(resolve, 5)); }
+    assert.fail("timed out: " + ready);
+  };
+  const say = async (stream, sequence, message) => {
+    const envelope = await encryptPayload(key, message, `lume-stream-message-v1:${stream}:${sequence}`);
+    for (const frame of encodeWireFrames({ kind: "stream_message", sequence, ...envelope })) relay.deliver({ t: "msg", c: encodeBytes(frame) });
+  };
+  const patch = (base, ...ids) => ({
+    type: "patch", events: [],
+    patch: { base, fields: {}, sessionIds: ["one"], sessions: [{ id: "one", fields: {}, lists: { activities: { ids, items: [{ id: ids.at(-1) }] } } }] },
+  });
+  const snapshot = (...ids) => ({ type: "snapshot", sequence: 1, snapshot: { sessions: [{ id: "one", activities: ids.map((id) => ({ id })) }] } });
+
+  const seen = [];
+  const note = (value) => seen.push(value.sessions[0].activities.map((activity) => activity.id).join(" "));
+  const errors = [];
+  const client = new MobileRelayClient("https://relay.example.com", "room", crypto.randomBytes(32), "phone", key);
+  try {
+    await client.startStream({ onSnapshot: note, onUpdate: note, onStreamError: (code) => errors.push(code), onClose: () => {} });
+    await until(() => auths.length === 1);
+    assert.equal(auths[0].patches, true);
+    const first = auths[0].streamNonce;
+    await say(first, 1, { type: "hello" });
+    await say(first, 2, snapshot("a"));
+    await say(first, 3, patch(2, "a", "b"));
+    await until(() => seen.length === 2);
+
+    // The fourth message never arrives, and more were already on their way when the phone noticed.
+    await say(first, 5, patch(4, "a", "b", "c", "d"));
+    await say(first, 6, patch(5, "a", "b", "c", "d", "e"));
+    await say(first, 7, patch(6, "a", "b", "c", "d", "e", "f"));
+    await until(() => auths.length === 2);
+    const second = auths[1].streamNonce;
+    await say(second, 1, { type: "hello" });
+    await say(second, 2, snapshot("a", "b", "c", "d", "e", "f"));
+    await say(second, 3, patch(2, "a", "b", "c", "d", "e", "f", "g"));
+    await until(() => seen.length === 4);
+    assert.deepEqual(seen, ["a", "a b", "a b c d e f", "a b c d e f g"]);
+    assert.equal(auths.length, 2);
+    assert.deepEqual(errors, []);
+    // The goodbye names its stream, so the computer never ends one that was opened after it.
+    client.close();
+    assert.deepEqual(goodbyes, [second]);
+  } finally {
+    client.close();
+    globalThis.WebSocket = original;
+  }
 });

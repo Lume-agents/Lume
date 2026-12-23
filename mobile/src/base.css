@@ -24,6 +24,7 @@ button { -webkit-user-select: none; user-select: none; }
   --workspace-muted: var(--lume-ink-muted-light);
   --workspace-faint: var(--lume-ink-faint-light);
   --workspace-accent: var(--lume-accent-strong);
+  --workspace-on-accent: var(--lume-on-accent-light);
   --workspace-accent-soft: var(--lume-accent-soft-light);
   --workspace-subtle: var(--lume-subtle-light);
   --workspace-message: var(--lume-message-light);
@@ -31,6 +32,9 @@ button { -webkit-user-select: none; user-select: none; }
   --workspace-user-line: var(--lume-user-line-light);
   --workspace-code: var(--lume-code-light);
   --workspace-scroll-thumb: var(--lume-scroll-light);
+  /* Cards and quiet controls: solid on a plain screen, clearer over a scene. */
+  --mobile-card: var(--workspace-raised);
+  --mobile-quiet: transparent;
   --file-monochrome-filter: grayscale(1) brightness(0) contrast(.82);
   --file-monochrome-opacity: .78;
   --mobile-text-scale: 1;
@@ -45,7 +49,7 @@ button { -webkit-user-select: none; user-select: none; }
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   color: var(--workspace-text);
-  background: var(--workspace-bg);
+  background: var(--mobile-paint, none) var(--workspace-bg);
   font-family: var(--lume-font-ui, "Lume Inter", ui-sans-serif, system-ui, sans-serif);
   accent-color: var(--workspace-accent);
   -webkit-font-smoothing: antialiased;
@@ -63,6 +67,7 @@ button { -webkit-user-select: none; user-select: none; }
   --workspace-muted: var(--lume-ink-muted-dark);
   --workspace-faint: var(--lume-ink-faint-dark);
   --workspace-accent: var(--lume-accent);
+  --workspace-on-accent: var(--lume-on-accent-dark);
   --workspace-accent-soft: var(--lume-accent-soft-dark);
   --workspace-subtle: var(--lume-subtle-dark);
   --workspace-message: var(--lume-message-dark);
@@ -73,6 +78,8 @@ button { -webkit-user-select: none; user-select: none; }
   --file-monochrome-filter: grayscale(1) brightness(0) invert(.94) contrast(.9);
   --file-monochrome-opacity: .88;
 }
+.mobile-app.scenic { --mobile-card: color-mix(in srgb, var(--workspace-raised) 80%, transparent); --mobile-quiet: color-mix(in srgb, var(--workspace-raised) 62%, transparent); }
+.mobile-app.scenic :is(.tab-view h1, .tab-view h2, .notice, .section-caption, .brand, .appearance :is(h3, .ap-hint, .ap-name, .lw-scenes button), .appearance-screen .top) { text-shadow: 0 0 2px var(--mobile-halo), 0 0 5px var(--mobile-halo), 0 0 11px var(--mobile-halo); }
 .mobile-app.text-small { --mobile-text-scale: .92; }
 .mobile-app.text-large { --mobile-text-scale: 1.12; }
 .mobile-app ::selection { color: var(--workspace-strong); background: var(--workspace-accent-soft); }

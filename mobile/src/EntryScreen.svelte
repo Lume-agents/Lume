@@ -244,7 +244,7 @@
           <p>
             {hasSavedComputers
               ? client.tr("Tap a saved computer to connect without a QR code, or pair a new one.", "Toque em um computador salvo para entrar sem QR Code, ou pareie outro.")
-              : client.tr("Open Lume → Settings → Mobile access on your computer, then scan the QR code.", "No computador, abra Lume → Ajustes → Acesso pelo celular e escaneie o QR Code.")}
+              : client.tr("Open Lume → Settings → Mobile access on your computer, then scan the QR code.", "No computador, abra Lume → Ajustes → Acesso mobile e escaneie o QR Code.")}
           </p>
           {#if !hasSavedComputers}
             <div class="capabilities" aria-hidden="true">
@@ -643,7 +643,7 @@
     flex: 0 0 auto;
     border: 0;
     border-radius: 11px;
-    color: #fff;
+    color: var(--workspace-on-accent);
     background: var(--workspace-accent);
     font-size: 13px;
     font-weight: 740;
@@ -930,7 +930,7 @@
   .drawer-actions .drawer-btn { flex: 1; }
   .drawer-btn.accent {
     border-color: transparent;
-    color: #fff;
+    color: var(--workspace-on-accent);
     background: var(--workspace-accent);
   }
   .drawer-btn.danger {
@@ -957,7 +957,7 @@
     gap: 14px;
     border: 0;
     border-radius: 20px;
-    color: #fff;
+    color: var(--workspace-on-accent);
     background: var(--workspace-accent);
     box-shadow: 0 10px 26px color-mix(in srgb, var(--workspace-accent) 28%, transparent);
     text-align: left;
@@ -1033,7 +1033,7 @@
     gap: 9px;
     border: 0;
     border-radius: 13px;
-    color: #fff;
+    color: var(--workspace-on-accent);
     background: var(--workspace-accent);
     font-size: 15px;
     font-weight: 720;
@@ -1226,7 +1226,7 @@
   }
   .small-btn.accent {
     border-color: transparent;
-    color: #fff;
+    color: var(--workspace-on-accent);
     background: var(--workspace-accent);
   }
   .small-btn:disabled { opacity: .6; }

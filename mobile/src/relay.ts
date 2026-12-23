@@ -6,6 +6,8 @@ import type { HubEventEnvelope, HubSnapshot } from "$lib/hubProtocol";
 import { decodeBytes, decryptPayload, encodeBytes, encryptPayload, keyFromSecret, randomBytes, relayPairingSecret, type Envelope } from "./crypto.ts";
 // @ts-expect-error Node executes this module directly in tests; Vite resolves the same source in the app.
 import { ed25519PublicKey, ed25519Sign } from "./ed25519.ts";
+// @ts-expect-error Node executes this module directly in tests; Vite resolves the same source in the app.
+import { applySnapshotPatch, type SnapshotPatch } from "./snapshotPatch.ts";
 
 const SIGNATURE_DOMAIN = "LUME-RELAY-V1";
 const RELAY_CHUNK_BYTES = 96 * 1024;
@@ -53,7 +55,7 @@ type RelayMobileWire =
   | { kind: "stream_auth"; deviceId: string; nonce: string; ciphertext: string }
   | { kind: "stream_message"; sequence: number; nonce: string; ciphertext: string }
   | { kind: "stream_error"; code: string; message: string }
-  | { kind: "stream_close" };
+  | { kind: "stream_close"; streamNonce: string };
 
 export class RelayHttpError extends Error {
   status: number;
@@ -333,6 +335,9 @@ export class MobileRelayClient {
   private pending = new Map<string, PendingRequest>();
   private streamNonce: string | null = null;
   private streamSequence = 0;
+  /** The snapshot this stream has brought so far, and the message it is from: what the next patch builds on. */
+  private streamSnapshot: HubSnapshot | null = null;
+  private streamSnapshotSequence = 0;
   private streamHandlers: RelayStreamHandlers | null = null;
   private frameQueue: Promise<void> = Promise.resolve();
   private publicKeyCache: Uint8Array | undefined;
@@ -485,12 +490,14 @@ export class MobileRelayClient {
     const nextNonce = encodeBytes(randomBytes(18));
     this.streamNonce = nextNonce;
     this.streamSequence = 0;
+    this.streamSnapshot = null;
     const envelope = await encryptPayload(
       this.transportKey,
       {
         timestamp: Date.now(),
         requestNonce: encodeBytes(randomBytes(16)),
         streamNonce: nextNonce,
+        patches: true,
       },
       "lume-stream-auth-v1",
     );
@@ -519,7 +526,7 @@ export class MobileRelayClient {
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = undefined;
     if (this.socket?.readyState === WebSocket.OPEN && this.streamNonce) {
-      try { this.sendWire({ kind: "stream_close" }); } catch { /* ignore */ }
+      try { this.sendWire({ kind: "stream_close", streamNonce: this.streamNonce }); } catch { /* ignore */ }
     }
     const socket = this.socket;
     this.socket = null;
@@ -603,7 +610,13 @@ export class MobileRelayClient {
 
     if (wire.kind === "stream_message" && this.streamNonce && this.streamHandlers) {
       const expected = this.streamSequence + 1;
-      if (wire.sequence !== expected) return;
+      if (wire.sequence < expected) return;
+      if (wire.sequence > expected) {
+        // A message was lost on the way: the stream starts over with a whole snapshot. Before its first message, these
+        // are what the computer had already sent on the one before.
+        if (this.streamSequence > 0) await this.sendStreamAuth();
+        return;
+      }
       const expectedNonce = this.streamNonce;
       const handlers = this.streamHandlers;
       try {
@@ -615,7 +628,21 @@ export class MobileRelayClient {
         if (this.closed || this.streamNonce !== expectedNonce) return;
         this.streamSequence = expected;
         if (msg.type === "snapshot" && msg.snapshot) {
-          handlers.onSnapshot(msg.snapshot as HubSnapshot, msg.sequence);
+          this.streamSnapshot = msg.snapshot as HubSnapshot;
+          this.streamSnapshotSequence = expected;
+          handlers.onSnapshot(this.streamSnapshot, msg.sequence);
+        } else if (msg.type === "patch" && msg.patch) {
+          const patch = msg.patch as SnapshotPatch;
+          const next = this.streamSnapshot && patch.base === this.streamSnapshotSequence
+            ? applySnapshotPatch(this.streamSnapshot, patch)
+            : null;
+          if (!next) {
+            await this.sendStreamAuth();
+            return;
+          }
+          this.streamSnapshot = next;
+          this.streamSnapshotSequence = expected;
+          handlers.onUpdate(next, msg.events || []);
         } else if (msg.type === "update" && msg.snapshot) {
           handlers.onUpdate(msg.snapshot as HubSnapshot, msg.events || []);
         } else if (msg.type === "error") {

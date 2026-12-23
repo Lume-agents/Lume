@@ -2,7 +2,7 @@
   import WorkspaceHeaderIcon from "$lib/WorkspaceHeaderIcon.svelte";
   import type { MobileClient } from "./client.svelte";
 
-  type Tab = "agents" | "workflows" | "settings";
+  type Tab = "agents" | "workflows" | "automations" | "notes" | "settings";
   let { client, tab, onSelect }: { client: MobileClient; tab: Tab; onSelect: (tab: Tab) => void } = $props();
 
   const attention = $derived(client.sessions.filter((session) => session.status === "permission_required" || session.pendingQuestion).length);
@@ -11,6 +11,8 @@
   const items = $derived([
     { id: "agents" as const, icon: "project" as const, label: client.tr("Agents", "Agentes"), badge: attention },
     { id: "workflows" as const, icon: "workflow" as const, label: client.tr("Workflows", "Workflows"), badge: running },
+    { id: "automations" as const, icon: "automations" as const, label: client.tr("Automations", "Automações"), badge: 0 },
+    { id: "notes" as const, icon: "notes" as const, label: client.tr("Notes", "Notas"), badge: 0 },
     { id: "settings" as const, icon: "settings" as const, label: client.tr("Settings", "Ajustes"), badge: client.update.available ? 1 : 0 },
   ]);
 </script>
@@ -19,17 +21,17 @@
   {#each items as item (item.id)}
     <button class:active={tab === item.id} type="button" aria-current={tab === item.id ? "page" : undefined} onclick={() => onSelect(item.id)}>
       <span class="icon"><WorkspaceHeaderIcon name={item.icon} size={22} />{#if item.badge}<i class="badge">{item.badge > 9 ? "9+" : item.badge}</i>{/if}</span>
-      <span>{item.label}</span>
+      <span class="label">{item.label}</span>
     </button>
   {/each}
 </nav>
 
 <style>
   .mobile-nav {
-    padding: 6px 10px calc(var(--safe-bottom) + 6px);
+    padding: 6px 6px calc(var(--safe-bottom) + 6px);
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 4px;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
     border-top: 1px solid color-mix(in srgb, var(--workspace-line) 82%, transparent);
     background: color-mix(in srgb, var(--workspace-sidebar) 84%, transparent);
     backdrop-filter: blur(22px) saturate(160%);
@@ -37,8 +39,9 @@
   }
   button {
     min-height: 54px;
-    padding: 6px 4px;
+    padding: 6px 0;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     justify-items: center;
     align-content: center;
     gap: 3px;
@@ -46,8 +49,15 @@
     border-radius: 15px;
     color: var(--workspace-muted);
     background: transparent;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 650;
+  }
+  .label {
+    max-width: 100%;
+    overflow: hidden;
+    letter-spacing: -.01em;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   button.active {
     color: var(--workspace-accent);

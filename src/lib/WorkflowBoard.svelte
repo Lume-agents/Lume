@@ -7,7 +7,7 @@
   import type { Language } from "$lib/i18n";
   import { displayText, localize } from "$lib/i18n";
   import { desktopWorkflowBackend, type WorkflowBoardBackend } from "$lib/workflowBoardBackend";
-  import { BOARD_CARD_WIDTH, BOARD_CARD_HEIGHT, analyzeChain, checkConnection, connectionRefusalMessage, problemMessage, newGroup, newStep, preserveRoleOverrides, defaultRole, defaultContextSelection, addStep, updateStep, removeStep, addConnection, updateConnection, removeConnection, insertStep, edgeGeometry, cardRect, cardAt, placeCard, toBoardPoint, zoomAround, fitView, normalizeLayout, stepVisualState, connectionWaitsForApproval, type BoardPoint, type BoardLayout, type BoardView } from "$lib/workflowBoard";
+  import { BOARD_CARD_WIDTH, BOARD_CARD_HEIGHT, analyzeChain, checkConnection, connectionRefusalMessage, problemMessage, newGroup, newStep, preserveRoleOverrides, defaultRole, sharedContext, withContextPolicy, withContextOption, addStep, updateStep, removeStep, addConnection, updateConnection, removeConnection, insertStep, edgeGeometry, cardRect, cardAt, placeCard, toBoardPoint, zoomAround, fitView, normalizeLayout, stepVisualState, connectionWaitsForApproval, type BoardPoint, type BoardLayout, type BoardView } from "$lib/workflowBoard";
   import { WorkflowBoardSaveQueue } from "$lib/workflowBoardPersistence";
   import { touchpadPinchEvent, type TouchpadPinch } from "$lib/pinchZoom";
   import { arrangeSlots, basicSlotsFor, clearSlot, missingSlot, placeInSlot, slotRole, type BasicMisfit, type SlotIds, type ThirdRole } from "$lib/workflowSlots";
@@ -26,7 +26,7 @@
   import WorkspaceHeaderIcon from "$lib/WorkspaceHeaderIcon.svelte";
   import SystemBannerStack, { type SystemBannerItem } from "$lib/SystemBannerStack.svelte";
 
-  let { sessions, preferences, language, active, keyboardEnabled = true, backend = desktopWorkflowBackend, onSaveGroup, onDeleteGroup, onOpenChat, onClose, onFinishSidebarDrag, draggingSessionId = null, onSidebarDragOverBoard, touch = false, focusRequest = null }: {
+  let { sessions, preferences, language, active, keyboardEnabled = true, backend = desktopWorkflowBackend, onSaveGroup, onDeleteGroup, onOpenChat, onClose, onFinishSidebarDrag, draggingSessionId = null, onSidebarDragOverBoard, focusRequest = null }: {
     sessions: HubSession[];
     preferences: Preferences;
     language: Language;
@@ -43,7 +43,6 @@
     draggingSessionId?: string | null;
     onSidebarDragOverBoard?: (over: boolean) => void;
     /** A phone: taps open a card, a held card only drags, and the toolbar is trimmed. */
-    touch?: boolean;
     /** Shows a group once it exists (a chat strip or the sidebar menu asked for it), naming it when given a name. */
     focusRequest?: { groupId: string; name?: string; nonce: number } | null;
   } = $props();
@@ -56,7 +55,6 @@
   let cardMoved = $state(false);
   let cardTapOnBadge = $state(false);
   let orbitWasOpen = false;
-  let runCollapsed = $state(false);
   function orbitSpot(position: number) {
     const index = roles.length - 1 - position;
     const angle = ((10 + index * (160 / Math.max(1, roles.length - 1))) * Math.PI) / 180;
@@ -687,17 +685,8 @@
     const names: Array<[keyof WorkflowContextSelection, string, string]> = [["response", "Response", "Resposta"], ["files", "Files", "Arquivos"], ["checks", "Checks", "Testes"], ["plan", "Plan", "Plano"], ["activity", "Activity", "Atividade"], ["diffs", "Diffs", "Mudanças"]];
     return names.filter(([key]) => selection[key]).map(([, en, pt]) => tr(en, pt));
   }
-  function effectiveContextSelection(item: WorkflowConnectionDefinition): WorkflowContextSelection {
-    if (item.contextPolicy === "minimal") return { response: true, files: false, checks: false, plan: false, activity: false, diffs: false };
-    if (item.contextPolicy === "detailed") return { response: true, files: true, checks: true, plan: true, activity: true, diffs: true };
-    if (item.contextPolicy === "custom") return item.contextSelection;
-    return defaultContextSelection();
-  }
   function changePolicy(policy: WorkflowContextPolicy) {
-    const current = selectedConnection;
-    if (!current) return;
-    const selected = policy === "custom" ? effectiveContextSelection(current) : effectiveContextSelection({ ...current, contextPolicy: policy });
-    editConnection({ contextPolicy: policy, contextSelection: selected, includeResponse: selected.response, includeFiles: selected.files, includeTests: selected.checks });
+    if (selectedConnection) editConnection(withContextPolicy(selectedConnection, policy));
   }
   function removeStepCard(id: string) {
     if (!group || locked) return;
@@ -708,13 +697,7 @@
     choose(null);
   }
   function toggleContextOption(key: keyof WorkflowContextSelection) {
-    const current = selectedConnection;
-    if (!current) return;
-    const before = effectiveContextSelection(current);
-    const next = { ...before, [key]: !before[key] };
-    if (key === "diffs" && next.diffs) next.files = true;
-    if (key === "files" && !next.files) next.diffs = false;
-    editConnection({ contextPolicy: "custom", contextSelection: next, includeResponse: next.response, includeFiles: next.files, includeTests: next.checks });
+    if (selectedConnection) editConnection(withContextOption(selectedConnection, key));
   }
   /** Swapping the ends is only offered when the chain stays valid. */
   function reverseConnection() {
@@ -844,7 +827,7 @@
     cardTapOnBadge = event.target instanceof Element && Boolean(event.target.closest(".card-role-fab"));
     orbitWasOpen = orbitFor === id;
     // A finger that holds a card only drags it; the card opens on a tap, once the finger lifts.
-    if (touch || cardTapOnBadge) { orbitFor = null; if (selection) selection = null; }
+    if (cardTapOnBadge) { orbitFor = null; if (selection) selection = null; }
     else choose({ kind: "step", id });
     capture(event);
     gesture = { kind: "card", pointerId: event.pointerId, start: { x: event.clientX, y: event.clientY }, origin: { ...layout.positions[id] }, stepId: id };
@@ -902,7 +885,7 @@
     flushPatch();
     // Connecting can end the gesture itself, so the checks below use the snapshot taken above.
     if (current.kind === "connection" && connectionTarget) connectTo(connectionTarget);
-    if ((touch || cardTapOnBadge) && current.kind === "card" && current.stepId && !cardMoved) {
+    if (cardTapOnBadge && current.kind === "card" && current.stepId && !cardMoved) {
       const id = current.stepId;
       cancelGesture();
       if (cardTapOnBadge) { choose(null); if (orbitWasOpen) return; orbitDown = layout.positions[id].y * view.zoom + view.y < 190; orbitFor = id; }
@@ -1180,7 +1163,7 @@
   {@const targetStep = group?.steps.find((step) => step.id === connection.toStepId)}
   {@const sourceSession = sessionFor(sourceStep)}
   {@const targetSession = sessionFor(targetStep)}
-  {@const shares = effectiveContextSelection(connection)}
+  {@const shares = sharedContext(connection)}
   <div class="bridge" class:run-locked={locked}>
     <header class="route-heading">
       <button type="button" aria-label={tr("Back", "Voltar")} title={tr("Back", "Voltar")} onclick={() => openEdgeMenu(connection.id)}><svg viewBox="0 0 20 20"><path d="m12 5-5 5 5 5" /></svg></button>
@@ -1341,7 +1324,7 @@
       </article>
 {/snippet}
 
-<section class="workflow-board" class:touch class:entered hidden={!shown} inert={!active} aria-label={tr("Workflow board", "Board de workflow")} data-testid="workflow-board" ondragover={dragOver} ondragleave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) endDragOver(); }} ondrop={drop}>
+<section class="workflow-board" class:entered hidden={!shown} inert={!active} aria-label={tr("Workflow board", "Board de workflow")} data-testid="workflow-board" ondragover={dragOver} ondragleave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) endDragOver(); }} ondrop={drop}>
   {#if basicActive && group}
     <div class="board-basic" class:with-panel={Boolean(pickerOpen || selectedStep)} class:sorting={Boolean(slotDrag?.moved)} bind:this={basicNode} tabindex="-1" role="list" aria-label={tr("Basic workflow: orchestrator, implementer and an optional reviewer or tester", "Workflow básico: orquestrador, implementador e um revisor ou testador opcional")}>
       <div class="slot-track">
@@ -1471,7 +1454,7 @@
       {#each edges as { connection, geometry } (connection.id)}
         {@const waiting = connectionWaitsForApproval(run, connection.id)}
         {@const traveling = stepVisualState(run, connection.toStepId) === "running"}
-        {@const cargo = cargoLabels(effectiveContextSelection(connection))}
+        {@const cargo = cargoLabels(sharedContext(connection))}
         <div class="edge-controls" class:cargo-shown={waiting || traveling || edgeMenu?.id === connection.id || (selection?.kind === "connection" && selection.id === connection.id)} style:left={geometry.mid.x + "px"} style:top={geometry.mid.y + "px"}>
           <button class="edge-hub" data-tour="board-link" class:waiting class:open={edgeMenu?.id === connection.id} type="button" aria-haspopup="menu" aria-expanded={edgeMenu?.id === connection.id} title={tr("Connection options", "Opções da conexão")} aria-label={tr("Connection options", "Opções da conexão")} onpointerdown={(event) => event.stopPropagation()} onclick={() => toggleEdgeMenu(connection.id)}>
             {#if connection.requiresApproval}<LumeIcon name="shield" size={13} />
@@ -1528,27 +1511,24 @@
       <button class:on={boardMode === "board" && !basicActive} type="button" data-board-layout="canvas" aria-pressed={boardMode === "board" && !basicActive} title={tr("Free canvas with arrows", "Canvas livre com setas")} onclick={() => { setBoardMode("board"); if (group) setLayoutMode("canvas"); }}>Canvas</button>
       <button class:on={boardMode === "timeline"} type="button" aria-pressed={boardMode === "timeline"} onclick={() => setBoardMode("timeline")}>{tr("Timeline", "Linha do tempo")}</button>
     </span>
-    {#if touch}<button class="add-agent-icon" type="button" disabled={locked || adding} title={tr("Add an agent", "Adicionar um agente")} aria-label={tr("Add an agent", "Adicionar um agente")} onclick={() => openPicker()}><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M8 6h8a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3ZM3 12v3M21 12v3M9.5 12v1.5M14.5 12v1.5M9.5 17h5" /></svg></button>{/if}
-    {#if !touch}<button class="add-agent" type="button" disabled={locked || adding} onclick={() => openPicker()}><LumeIcon name="plus" size={14} />{tr("Agent", "Agente")}</button>{/if}
+    <button class="add-agent" type="button" disabled={locked || adding} onclick={() => openPicker()}><LumeIcon name="plus" size={14} />{tr("Agent", "Agente")}</button>
     <span class="save-state" aria-live="polite">{saving ? tr("Saving…", "Salvando…") : saveFailed ? tr("Not saved", "Não salvo") : ""}</span>
     {#if saveFailed}<button type="button" title={tr("Retry saving", "Tentar salvar novamente")} aria-label={tr("Retry saving", "Tentar salvar novamente")} onclick={() => void retrySave()}><LumeIcon name="refresh" size={15} /></button>{/if}
     <span class="toolbar-divider"></span>
     {#if simulatorAvailable}<button class="sim-toggle" class:active={Boolean(demo)} type="button" title={tr("Simulate card and pipe states", "Simular estados dos cards e canos")} aria-label={tr("Simulate", "Simular")} aria-pressed={Boolean(demo)} onclick={toggleDemo}><LumeIcon name="bolt" size={14} /></button>{/if}
     <button class:confirm={confirmingDelete} class="delete-workflow" type="button" disabled={!group || locked || deleting} title={confirmingDelete ? tr("Click again to delete this workflow", "Clique de novo para excluir este workflow") : tr("Delete workflow", "Excluir workflow")} aria-label={confirmingDelete ? tr("Confirm deleting this workflow", "Confirmar exclusão deste workflow") : tr("Delete workflow", "Excluir workflow")} onclick={requestDeleteGroup}><LumeIcon name="trash" size={15} />{#if confirmingDelete}<span>{tr("Delete?", "Excluir?")}</span>{/if}</button>
-    {#if !touch}
-      <span class="shortcuts">
-        <button class="shortcuts-toggle" class:on={shortcutsOpen} type="button" title={tr("Keyboard shortcuts", "Atalhos de teclado")} aria-label={tr("Keyboard shortcuts", "Atalhos de teclado")} aria-expanded={shortcutsOpen} onclick={() => (shortcutsOpen = !shortcutsOpen)}>?</button>
-        {#if shortcutsOpen}
-          <span class="shortcut-legend" role="note" transition:fade={{ duration: duration(110) }}>
-            <span><kbd>Esc</kbd>{tr("Back to chats", "Voltar aos chats")}</span>
-            <span><kbd>Space</kbd>{tr("Pause or resume", "Pausar ou retomar")}</span>
-            <span><kbd>←</kbd><kbd>→</kbd>{tr("Switch agent", "Trocar de agente")}</span>
-            <span><kbd>Tab</kbd>{tr("Board / Timeline", "Board / Linha do tempo")}</span>
-            <span><kbd>Del</kbd>{tr("Remove selected", "Remover selecionado")}</span>
-          </span>
-        {/if}
-      </span>
-    {/if}
+    <span class="shortcuts">
+      <button class="shortcuts-toggle" class:on={shortcutsOpen} type="button" title={tr("Keyboard shortcuts", "Atalhos de teclado")} aria-label={tr("Keyboard shortcuts", "Atalhos de teclado")} aria-expanded={shortcutsOpen} onclick={() => (shortcutsOpen = !shortcutsOpen)}>?</button>
+      {#if shortcutsOpen}
+        <span class="shortcut-legend" role="note" transition:fade={{ duration: duration(110) }}>
+          <span><kbd>Esc</kbd>{tr("Back to chats", "Voltar aos chats")}</span>
+          <span><kbd>Space</kbd>{tr("Pause or resume", "Pausar ou retomar")}</span>
+          <span><kbd>←</kbd><kbd>→</kbd>{tr("Switch agent", "Trocar de agente")}</span>
+          <span><kbd>Tab</kbd>{tr("Board / Timeline", "Board / Linha do tempo")}</span>
+          <span><kbd>Del</kbd>{tr("Remove selected", "Remover selecionado")}</span>
+        </span>
+      {/if}
+    </span>
     <button class="close-board" type="button" title={tr("Back to chats", "Voltar aos chats")} aria-label={tr("Back to chats", "Voltar aos chats")} onclick={onClose}><svg class="exit-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3v18M21 3l-4.4 1.7v14.6L21 21" /><circle cx="7.4" cy="6.4" r="1.7" /><path d="M7 9.2l1.4 4.6M7.6 10.5l3.4 1.6M7.4 10.2 4.4 11.8M8.4 13.8l2.7 3 .3 3.9M8.4 13.8l-2.9 2.6-1.3 3.5" /></svg></button>
   </header>
 
@@ -1672,7 +1652,7 @@
     {/if}
   {/if}
 
-  {#if !touch && !basicActive}<div class="board-navigation" role="group" aria-label={tr("Canvas view", "Vista do canvas")}>
+  {#if !basicActive}<div class="board-navigation" role="group" aria-label={tr("Canvas view", "Vista do canvas")}>
     <button type="button" aria-label={tr("Zoom out", "Diminuir zoom")} title={tr("Zoom out", "Diminuir zoom")} onclick={() => zoom(1 / 1.2)}><span aria-hidden="true">−</span></button>
     <button class="zoom-label" type="button" title={tr("Reset zoom", "Restaurar zoom")} aria-label={tr("Reset zoom", "Restaurar zoom")} onclick={() => patchLayout({ view: zoomAround(view, { x: viewportWidth / 2, y: viewportHeight / 2 }, 1) })}>{Math.round(view.zoom * 100)}%</button>
     <button type="button" aria-label={tr("Zoom in", "Aumentar zoom")} title={tr("Zoom in", "Aumentar zoom")} onclick={() => zoom(1.2)}><LumeIcon name="plus" size={14} /></button>
@@ -1714,9 +1694,9 @@
       </div>
     </aside>
   {:else if group}
-    <footer class="board-run" class:collapsed={touch && runCollapsed} data-tour="board-run" data-status={run?.status ?? "draft"}>
+    <footer class="board-run" data-tour="board-run" data-status={run?.status ?? "draft"}>
       <span class="run-track" aria-hidden="true"><i style:--progress={(run ? run.steps.filter((step) => ["completed", "skipped"].includes(step.status)).length / Math.max(1, group.steps.length) * 100 : 0) + "%"}></i></span>
-      <div class="run-heading"><span class="run-state"><i></i><strong>{runLoading ? tr("Loading run…", "Carregando execução…") : run ? runStatus(run.status) : tr("Ready to build", "Pronto para montar")}</strong></span>{#if touch}<button class="run-collapse" type="button" aria-expanded={!runCollapsed} aria-label={runCollapsed ? tr("Expand run panel", "Expandir painel de execução") : tr("Collapse run panel", "Recolher painel de execução")} onclick={() => (runCollapsed = !runCollapsed)}><svg viewBox="0 0 20 20" aria-hidden="true" style:transform={runCollapsed ? "rotate(180deg)" : "none"}><path d="m5 8 5 5 5-5" /></svg></button>{/if}<span class="run-progress">{run ? run.steps.filter((step) => ["completed", "skipped"].includes(step.status)).length : chain?.order.length ?? 0}/{group.steps.length} {tr("steps", "etapas")}</span><input class="workflow-name" aria-label={tr("Workflow name", "Nome do workflow")} value={groupName(group)} maxlength="80" onchange={(event) => patchLayout({ name: event.currentTarget.value.trim() || undefined })} /></div>
+      <div class="run-heading"><span class="run-state"><i></i><strong>{runLoading ? tr("Loading run…", "Carregando execução…") : run ? runStatus(run.status) : tr("Ready to build", "Pronto para montar")}</strong></span><span class="run-progress">{run ? run.steps.filter((step) => ["completed", "skipped"].includes(step.status)).length : chain?.order.length ?? 0}/{group.steps.length} {tr("steps", "etapas")}</span><input class="workflow-name" aria-label={tr("Workflow name", "Nome do workflow")} value={groupName(group)} maxlength="80" onchange={(event) => patchLayout({ name: event.currentTarget.value.trim() || undefined })} /></div>
       {#if slotIssue !== null}
         <button class="chain-problem" type="button" onclick={() => basicNode?.querySelector<HTMLElement>(`[data-slot="${slotIssue}"]`)?.focus()}><LumeIcon name="warning" size={13} />{slotIssue === 0 ? tr("Put an agent in the orchestrator slot.", "Coloque um agente no espaço do orquestrador.") : tr("Put an agent in the implementer slot.", "Coloque um agente no espaço do implementador.")}</button>
       {:else if chain?.problems.length}
@@ -1919,8 +1899,6 @@
   .board-toolbar button, .board-navigation button, .board-panel > header button { width: 29px; height: 29px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; }
   .board-toolbar button:hover, .board-navigation button:hover, .board-panel > header button:hover { color: var(--workspace-accent); background: var(--workspace-subtle); }
   .board-toolbar .add-agent { width: auto; display: flex; gap: 5px; margin-left: 4px; padding: 0 10px; border: 1px solid var(--workspace-line) !important; color: var(--workspace-strong) !important; font-size: 11px; font-weight: 650; }
-  .board-toolbar .add-agent-icon { width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-strong); background: var(--workspace-subtle); }
-  .board-toolbar .add-agent-icon:disabled { opacity: .4; }
   .board-toolbar .close-board { margin-left: 2px; }
   .board-toolbar .close-board:hover .exit-icon { transform: translateX(1px); }
   .exit-icon { transition: transform 160ms ease; }
@@ -2163,15 +2141,7 @@
   .run-question-note { margin: 0; display: flex; align-items: center; gap: 5px; color: var(--workspace-muted); font-size: 10px; }
   .run-error { margin: 0; max-height: 44px; overflow: auto; color: var(--board-danger); font-size: 10px; line-height: 1.5; }
   /* Touch: the toolbar clears the notch and the Dynamic Island, and the role bubbles orbit the badge of the tapped card. */
-  .workflow-board.touch .board-toolbar { top: max(10px, env(safe-area-inset-top, 0px)); left: max(10px, env(safe-area-inset-left, 0px)); right: max(10px, env(safe-area-inset-right, 0px)); max-width: none; overflow-x: auto; scrollbar-width: none; }
-  .workflow-board.touch .board-toolbar::-webkit-scrollbar { display: none; }
-  .workflow-board.touch .board-run { width: calc(100% - max(16px, env(safe-area-inset-left, 0px) + env(safe-area-inset-right, 0px) + 16px)); bottom: max(8px, env(safe-area-inset-bottom, 0px)); }
-  .workflow-board.touch .board-run.collapsed { padding-bottom: 8px; }
-  .workflow-board.touch .board-run.collapsed > :not(.run-track):not(.run-heading) { display: none; }
-  .workflow-board.touch .board-run.collapsed .workflow-name { display: none; }
-  .run-collapse { width: 26px !important; height: 26px !important; margin-left: auto; padding: 0; display: grid; place-items: center; border: 0; border-radius: 8px; color: var(--workspace-muted); background: transparent; }
-  .run-collapse svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; transition: transform 180ms ease; }
-  .workflow-board.touch .role-tooltip, .board-card.orbiting .role-tooltip { display: none; }
+  .board-card.orbiting .role-tooltip { display: none; }
   .board-card.orbiting { z-index: 30; }
   .role-orbit { position: absolute; z-index: 6; left: 50%; top: 0; width: 0; height: 0; pointer-events: none; }
   .orbit-role { position: absolute; left: 0; top: 0; width: 36px; height: 36px; margin: -18px 0 0 -18px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 50%; background: transparent; pointer-events: none; opacity: 0; transform: translate(0, 0) scale(.5); transition: transform 380ms cubic-bezier(.34, 1.56, .64, 1), opacity 160ms ease; }

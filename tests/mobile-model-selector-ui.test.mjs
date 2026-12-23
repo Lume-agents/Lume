@@ -86,26 +86,58 @@ await onMobilePage({ name: "model", harness, fixture }, async ({ evaluate, wait,
 
   // Claude does not change models in the middle of a task: the sheet says so instead of failing after the tap.
   await evaluate("document.querySelector('.model-chip').click()");
-  await wait(`${button("Aplicar")}?.disabled && /Espere o Claude terminar/.test(document.querySelector('.sheet').textContent)`);
+  await wait("/Espere o Claude terminar/.test(document.querySelector('.sheet')?.textContent) && [...document.querySelectorAll('.models button')].every((item) => item.disabled) && document.querySelector('.effort-stage input').disabled");
+  await delay(400);
   await screenshot("locked");
   await evaluate("window.__push({ status: 'completed' })");
-  await wait(`${button("Aplicar")} && !${button("Aplicar")}.disabled && !/Espere o Claude/.test(document.querySelector('.sheet').textContent)`);
+  await wait("!/Espere o Claude/.test(document.querySelector('.sheet').textContent) && !document.querySelector('.models button').disabled");
 
-  // Effort, then a model without effort levels.
-  await evaluate("(() => { const input = document.querySelector('.effort-track input'); input.value = '3'; input.dispatchEvent(new Event('input', { bubbles: true })); })()");
+  // Nothing to apply until something changes; then the button says what will be used.
+  const apply = "document.querySelector('.sheet .apply')";
+  assert.equal(await evaluate(`${apply}.disabled && ${apply}.textContent.trim()`), "Já está em uso");
+  const slide = (step) => evaluate(`(() => { const input = document.querySelector('.effort-stage input'); input.value = '${step}'; input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  await slide(3);
+  await wait(`!${apply}.disabled && ${apply}.textContent.replace(/\\s+/g, ' ').trim() === 'Usar Opus · Máximo'`);
+  await delay(450);
   await screenshot("sheet");
-  await evaluate(`${button("Aplicar")}.click()`);
+  // Everything a finger touches is large enough, and nothing leaves the screen.
+  const small = await evaluate(`[...document.querySelectorAll('.sheet button')].filter((item) => { const box = item.getBoundingClientRect(); return box.height < 34 || box.width < 34 || box.left < 0 || box.right > innerWidth; }).map((item) => item.textContent.trim())`);
+  assert.deepEqual(small, []);
+  await evaluate(`${apply}.click()`);
   await wait(`!document.querySelector('.sheet') && ${chip} === 'Opus Máximo'`);
+
+  // A model without effort levels.
   await evaluate("document.querySelector('.model-chip').click()");
   await wait(button("Haiku"));
   await evaluate(`${button("Haiku")}.click()`);
-  await wait("!document.querySelector('.effort-track')");
-  await evaluate(`${button("Aplicar")}.click()`);
+  await wait(`!document.querySelector('.effort-stage') && ${apply}.textContent.replace(/\\s+/g, ' ').trim() === 'Usar Haiku'`);
+  await evaluate(`${apply}.click()`);
   await wait(`!document.querySelector('.sheet') && ${chip} === 'Haiku'`);
   assert.deepEqual(await evaluate("window.__saved"), [["claude-opus", "max"], ["claude-haiku", ""]]);
 
   // A change made on the computer shows when the selector is opened.
   await evaluate("Object.assign(window.__settings, { model: 'claude-opus', reasoningEffort: 'low' }); document.querySelector('.model-chip').click()");
-  await wait(`${chip} === 'Opus Baixo' && document.querySelector('.model-list .on')?.textContent.includes('Opus') && document.querySelector('.effort-value')?.textContent === 'Baixo'`);
+  await wait(`${chip} === 'Opus Baixo' && document.querySelector('.models .on')?.textContent.includes('Opus') && document.querySelector('.effort-steps .active')?.textContent === 'Baixo'`);
+
+  // Dragging the sheet down closes it.
+  await delay(350);
+  await evaluate(`(() => {
+    const handle = document.querySelector('.sheet .handle');
+    handle.setPointerCapture = () => {};
+    const box = handle.getBoundingClientRect();
+    for (const [type, y] of [["pointerdown", 0], ["pointermove", 80], ["pointermove", 160], ["pointerup", 160]]) handle.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, clientX: 100, clientY: box.top + 5 + y }));
+  })()`);
+  await wait("!document.querySelector('.sheet')");
+
+  // An agent with dozens of models gets a search.
+  await evaluate(`(() => {
+    const many = Array.from({ length: 30 }, (_, index) => ({ model: 'm' + index, displayName: 'Modelo ' + index, description: '', isDefault: false, defaultReasoningEffort: '', supportedReasoningEfforts: [] }));
+    window.__settings.models = [...window.__settings.models, ...many];
+    document.querySelector('.model-chip').click();
+  })()`);
+  await wait("document.querySelector('.search input')");
+  await evaluate("(() => { const input = document.querySelector('.search input'); input.value = 'modelo 27'; input.dispatchEvent(new Event('input', { bubbles: true })); })()");
+  await wait("document.querySelectorAll('.models button').length === 1");
+  await screenshot("search");
 });
 console.log("Mobile model selector: ok");

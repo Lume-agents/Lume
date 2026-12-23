@@ -1,5 +1,6 @@
 import type {
   WorkflowConnectionDefinition,
+  WorkflowContextPolicy,
   WorkflowContextSelection,
   WorkflowGroupDefinition,
   WorkflowRole,
@@ -33,6 +34,11 @@ export type BoardLayout = {
   view: BoardView;
 };
 
+/** The phone's page can be served without https, where `randomUUID` does not exist. */
+function uniqueId(): string {
+  return crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
 // ───────────────────────── defaults the orb also uses ─────────────────────────
 
 export function defaultRole(index: number): WorkflowRole {
@@ -58,7 +64,7 @@ export function preserveRoleOverrides(step: WorkflowStepDefinition, previous: Wo
 
 export function newConnection(fromStepId: string, toStepId: string): WorkflowConnectionDefinition {
   return {
-    id: `connection-${crypto.randomUUID()}`,
+    id: `connection-${uniqueId()}`,
     fromStepId,
     toStepId,
     includeResponse: true,
@@ -73,7 +79,7 @@ export function newConnection(fromStepId: string, toStepId: string): WorkflowCon
 }
 
 export function newGroup(): WorkflowGroupDefinition {
-  const id = crypto.randomUUID();
+  const id = uniqueId();
   // The backend only needs a stable, non-empty identifier here; a board group
   // has no docked terminals behind it.
   return { id: `workflow-board-${id}`, terminalGroupId: `board-${id}`, steps: [], connections: [] };
@@ -234,6 +240,32 @@ export function updateConnection(group: WorkflowGroupDefinition, connectionId: s
   return { ...group, connections: group.connections.map((item) => (item.id === connectionId ? { ...item, ...patch } : item)) };
 }
 
+/** What a handoff takes to the next step. */
+export function sharedContext(connection: Pick<WorkflowConnectionDefinition, "contextPolicy" | "contextSelection">): WorkflowContextSelection {
+  if (connection.contextPolicy === "minimal") return { response: true, files: false, checks: false, plan: false, activity: false, diffs: false };
+  if (connection.contextPolicy === "detailed") return { response: true, files: true, checks: true, plan: true, activity: true, diffs: true };
+  if (connection.contextPolicy === "custom") return connection.contextSelection;
+  return defaultContextSelection();
+}
+
+function sharing(contextPolicy: WorkflowContextPolicy, contextSelection: WorkflowContextSelection): Partial<WorkflowConnectionDefinition> {
+  return { contextPolicy, contextSelection, includeResponse: contextSelection.response, includeFiles: contextSelection.files, includeTests: contextSelection.checks };
+}
+
+/** The change that makes a handoff follow `policy`; "custom" starts from what it shares already. */
+export function withContextPolicy(connection: WorkflowConnectionDefinition, policy: WorkflowContextPolicy): Partial<WorkflowConnectionDefinition> {
+  return sharing(policy, sharedContext(policy === "custom" ? connection : { ...connection, contextPolicy: policy }));
+}
+
+/** The change that turns one item on or off. Diffs only go along with the files they belong to. */
+export function withContextOption(connection: WorkflowConnectionDefinition, key: keyof WorkflowContextSelection): Partial<WorkflowConnectionDefinition> {
+  const before = sharedContext(connection);
+  const next = { ...before, [key]: !before[key] };
+  if (key === "diffs" && next.diffs) next.files = true;
+  if (key === "files" && !next.files) next.diffs = false;
+  return sharing("custom", next);
+}
+
 export function removeConnection(group: WorkflowGroupDefinition, connectionId: string): WorkflowGroupDefinition {
   return { ...group, connections: group.connections.filter((item) => item.id !== connectionId) };
 }
@@ -243,11 +275,62 @@ export function insertStep(group: WorkflowGroupDefinition, connectionId: string,
   const connection = group.connections.find((item) => item.id === connectionId);
   if (!connection || group.steps.some((item) => item.id === step.id || item.sessionNativeId === step.sessionNativeId)) return group;
   const first = { ...connection, toStepId: step.id };
-  const second = { ...connection, id: `connection-${crypto.randomUUID()}`, fromStepId: step.id, toStepId: connection.toStepId };
+  const second = { ...connection, id: `connection-${uniqueId()}`, fromStepId: step.id, toStepId: connection.toStepId };
   return {
     ...group,
     steps: [...group.steps, step],
     connections: group.connections.flatMap((item) => (item.id === connectionId ? [first, second] : [item])),
+  };
+}
+
+/** Every step once, as a list shows them: the route from its first step, then the steps left out of it. */
+export function routeOrder(group: WorkflowGroupDefinition): string[] {
+  const next = new Map(group.connections.map((item) => [item.fromStepId, item.toStepId]));
+  const reached = new Set(group.connections.map((item) => item.toStepId));
+  const ids = group.steps.map((step) => step.id);
+  const order: string[] = [];
+  for (const first of [...ids.filter((id) => !reached.has(id)), ...ids]) {
+    for (let id: string | undefined = first; id && ids.includes(id) && !order.includes(id); id = next.get(id)) order.push(id);
+  }
+  return order;
+}
+
+/**
+ * The same steps as one route that follows `order`. A handoff stays with the step it leads to, whose instructions
+ * it carries.
+ */
+export function chainInOrder(group: WorkflowGroupDefinition, order: string[]): WorkflowGroupDefinition {
+  const known = new Set(group.steps.map((step) => step.id));
+  const ids = [...new Set([...order.filter((id) => known.has(id)), ...known])];
+  const pairs = ids.slice(1).map((to, index) => ({ from: ids[index], to }));
+  const free = [...group.connections];
+  const take = (matches: (item: WorkflowConnectionDefinition) => boolean) => {
+    const index = free.findIndex(matches);
+    return index < 0 ? undefined : free.splice(index, 1)[0];
+  };
+  const chosen = pairs.map(({ from, to }) => take((item) => item.fromStepId === from && item.toStepId === to));
+  pairs.forEach(({ to }, index) => { chosen[index] ??= take((item) => item.toStepId === to); });
+  // Any other keeps how it passes the work on, but not what it said to a step it no longer leads to.
+  pairs.forEach((_, index) => {
+    const spare = chosen[index] ? undefined : take(() => true);
+    if (spare) chosen[index] = { ...spare, additionalInstruction: "" };
+  });
+  return {
+    ...group,
+    steps: ids.map((id) => group.steps.find((step) => step.id === id)!),
+    connections: pairs.map(({ from, to }, index) => ({ ...(chosen[index] ?? newConnection(from, to)), fromStepId: from, toStepId: to })),
+  };
+}
+
+/** Gives a step to another conversation; its role, instructions and handoffs stay. */
+export function replaceStepSession(group: WorkflowGroupDefinition, stepId: string, sessionKey: string): WorkflowGroupDefinition {
+  const id = `step-${sessionKey}`;
+  if (group.steps.some((step) => step.id === id || step.sessionNativeId === sessionKey)) return group;
+  const moved = (current: string) => (current === stepId ? id : current);
+  return {
+    ...group,
+    steps: group.steps.map((step) => (step.id === stepId ? { ...step, id, sessionNativeId: sessionKey, attempt: 0 } : step)),
+    connections: group.connections.map((item) => ({ ...item, fromStepId: moved(item.fromStepId), toStepId: moved(item.toStepId) })),
   };
 }
 
@@ -377,7 +460,9 @@ export type StepVisualState = WorkflowStepRunStatus | "idle";
 
 /** What a card shows for its step in the latest run of the workflow. */
 export function stepVisualState(run: WorkflowRun | null | undefined, stepId: string): StepVisualState {
-  return run?.steps.find((step) => step.stepId === stepId)?.status ?? "idle";
+  const status = run?.steps.find((step) => step.stepId === stepId)?.status ?? "idle";
+  // Stopping a run leaves the step it was on as it was.
+  return run?.status === "cancelled" && (status === "running" || status === "waiting") ? "idle" : status;
 }
 
 /** The arrow whose handoff is waiting for the person's approval. */

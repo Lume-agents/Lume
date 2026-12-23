@@ -3,7 +3,7 @@
   import { fade, fly } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import { appearanceAttributes, appearanceThemes, backdropBackground, backdropEffects, paintedBackdrop } from "$lib/appearance";
-  import type { Preferences, ScheduledTask } from "$lib/domain";
+  import type { ScheduledTask } from "$lib/domain";
   import { luminance, toRgb } from "$lib/color";
   import { useMascot } from "$lib/mascotChoice.svelte";
   import { plugin } from "./native";
@@ -13,32 +13,33 @@
   import AgentsScreen from "./AgentsScreen.svelte";
   import ChatScreen from "./ChatScreen.svelte";
   import WorkflowsScreen from "./WorkflowsScreen.svelte";
+  import WorkflowEditor from "./WorkflowEditor.svelte";
   import AutomationsScreen from "./AutomationsScreen.svelte";
   import AutomationEditor from "./AutomationEditor.svelte";
   import NotesScreen from "./NotesScreen.svelte";
   import NoteEditor from "./NoteEditor.svelte";
   import { Automations } from "./automations.svelte";
   import { Notes, type NotePreview } from "./notes.svelte";
+  import { Workflows } from "./workflows.svelte";
+  import { goBack } from "./backStack";
   import SettingsScreen from "./SettingsScreen.svelte";
   import AppearanceScreen from "./AppearanceScreen.svelte";
   import Scenery from "./Scenery.svelte";
   import MobileNav from "./MobileNav.svelte";
   import Banner from "./Banner.svelte";
-  import RotateHint from "./RotateHint.svelte";
   import QrScanner from "./QrScanner.svelte";
   import { followKeyboard, type VisibleArea } from "./iphone";
-  import WorkflowBoard from "$lib/WorkflowBoard.svelte";
 
   const client = new MobileClient();
   const automations = new Automations(client);
   const notes = new Notes(client);
+  const workflows = new Workflows(client);
   type Tab = "agents" | "workflows" | "automations" | "notes" | "settings";
   /** What is open over the tabs. */
-  type Detail = { kind: "automation"; task: ScheduledTask | null } | { kind: "note"; note: NotePreview | null } | { kind: "appearance" };
+  type Detail = { kind: "automation"; task: ScheduledTask | null } | { kind: "note"; note: NotePreview | null } | { kind: "workflow"; id: string } | { kind: "appearance" };
 
   let tab = $state<Tab>("agents");
   let chatId = $state<string | null>(null);
-  let boardOpen = $state(false);
   let detail = $state.raw<Detail | null>(null);
   /** It has edits that were not saved. */
   let detailDirty = $state(false);
@@ -145,12 +146,12 @@
     const followScheme = (event: MediaQueryListEvent) => (client.systemDark = event.matches);
     scheme.addEventListener("change", followScheme);
     window.addEventListener("popstate", followHistory);
-    // Android's back button closes the chat first, then leaves the app as usual.
+    // Android's back button closes what was opened last, then leaves the app as usual.
     const app = plugin<any>("App");
     const back = app?.addListener?.("backButton", () => {
+      if (goBack()) return;
       if (chatId) closeChat();
       else if (detail) closeDetail();
-      else if (boardOpen) boardOpen = false;
       else if (tab !== "agents") tab = "agents";
       else void app.exitApp?.();
     });
@@ -180,7 +181,7 @@
   style:--visible-height={visible ? `${visible.height}px` : undefined}
   lang={client.language}
 >
-  <Scenery {client} paused={Boolean(chatId || boardOpen || (detail && detail.kind !== "appearance"))} />
+  <Scenery {client} paused={Boolean(chatId || (detail && detail.kind !== "appearance"))} />
   {#if client.phase === "app"}
     <div class:behind={Boolean(chatId || detail)} class:away={detail?.kind === "appearance"} class="tabs">
       <div class="tab-stage">
@@ -189,7 +190,7 @@
             {#if tab === "agents"}
               <AgentsScreen {client} onOpenChat={openChat} />
             {:else if tab === "workflows"}
-              <WorkflowsScreen {client} onOpenChat={openChat} onOpenBoard={() => (boardOpen = true)} />
+              <WorkflowsScreen {client} store={workflows} onOpen={(id) => openDetail({ kind: "workflow", id })} />
             {:else if tab === "automations"}
               <AutomationsScreen {client} store={automations} onOpen={(task) => openDetail({ kind: "automation", task })} />
             {:else if tab === "notes"}
@@ -202,28 +203,12 @@
       </div>
       <MobileNav {client} {tab} onSelect={(next) => (tab = next)} />
     </div>
-    {#if boardOpen}
-      <div class="board-layer" transition:fly={{ y: 36, duration: 300, easing: cubicOut, opacity: 0 }}>
-        <WorkflowBoard
-          sessions={client.sessions}
-          preferences={{ workflowGroups: client.snapshot?.workflowGroups ?? [] } as unknown as Preferences}
-          language={client.language}
-          active={boardOpen && !chatId}
-          touch
-          backend={client.workflowBackend}
-          onSaveGroup={(group) => client.saveWorkflowGroup(group)}
-          onDeleteGroup={(id) => client.deleteWorkflowGroup(id)}
-          onOpenChat={(session) => openChat(session.id)}
-          onClose={() => (boardOpen = false)}
-          onFinishSidebarDrag={() => {}}
-        />
-        <RotateHint {client} />
-      </div>
-    {/if}
     {#if detail}
       <div class="detail-layer" class:clear={detail.kind === "appearance"} transition:fly={{ x: 56, duration: 290, easing: cubicOut, opacity: 0 }}>
         {#if detail.kind === "automation"}
           <AutomationEditor {client} store={automations} task={detail.task} bind:dirty={detailDirty} onClose={closeDetail} onOpenChat={openChat} />
+        {:else if detail.kind === "workflow"}
+          <WorkflowEditor {client} store={workflows} id={detail.id} onClose={closeDetail} onOpenChat={openChat} />
         {:else if detail.kind === "appearance"}
           <AppearanceScreen {client} onClose={closeDetail} />
         {:else}
@@ -255,6 +240,5 @@
   .tab-view { position: absolute; inset: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   .detail-layer { position: absolute; z-index: 4; inset: 0; background: var(--mobile-paint, none) var(--workspace-bg); box-shadow: -20px 0 44px rgba(0, 0, 0, .34); }
   .detail-layer.clear { background: none; box-shadow: none; }
-  .board-layer { position: absolute; z-index: 4; inset: 0; background: var(--mobile-paint, none) var(--workspace-bg); }
   .chat-layer { position: absolute; z-index: 5; inset: 0; background: var(--mobile-paint, none) var(--workspace-bg); box-shadow: -20px 0 44px rgba(0, 0, 0, .34); }
 </style>

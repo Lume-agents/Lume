@@ -7,6 +7,7 @@ import {
   analyzeChain,
   cardAt,
   cardRect,
+  chainInOrder,
   checkConnection,
   clampZoom,
   connectionRefusalMessage,
@@ -22,6 +23,8 @@ import {
   problemMessage,
   removeConnection,
   removeStep,
+  replaceStepSession,
+  routeOrder,
   stepVisualState,
   toBoardPoint,
   updateConnection,
@@ -45,6 +48,24 @@ assert.deepEqual(analyzeChain(line).order, ["step-a", "step-b", "step-c"]);
 assert.equal(analyzeChain(line).start, "step-a");
 assert.deepEqual(codes(line), []);
 assert.deepEqual(analyzeChain(chain(build("a"))).order, ["step-a"], "one step is a valid, if short, route");
+
+// ── the route as a list, as the phone shows and reorders it ──
+assert.deepEqual(routeOrder(line), ["step-a", "step-b", "step-c"]);
+assert.deepEqual(routeOrder(chain(build("a", "b", "c", "d"), ["d", "b"])), ["step-a", "step-c", "step-d", "step-b"], "separate routes follow one another");
+const looped = { ...build("a", "b"), connections: [["a", "b"], ["b", "a"]].map(([from, to]) => ({ ...ab0(), id: from, fromStepId: `step-${from}`, toStepId: `step-${to}` })) };
+assert.deepEqual(routeOrder(looped), ["step-a", "step-b"], "a loop still lists every step once");
+const spoken = line.connections.reduce((group, item, index) => updateConnection(group, item.id, { requiresApproval: false, additionalInstruction: `for ${"bc"[index]}` }), line);
+const moved = chainInOrder(spoken, ["step-c", "step-a", "step-b"]);
+assert.deepEqual(analyzeChain(moved), { order: ["step-c", "step-a", "step-b"], start: "step-c", loose: [], problems: [] });
+assert.deepEqual(moved.connections.map((item) => [item.additionalInstruction, item.requiresApproval]), [["", false], ["for b", false]], "an instruction stays with the step it was written for");
+assert.equal(new Set(moved.connections.map((item) => item.id)).size, 2);
+assert.deepEqual(codes(chainInOrder(build("a", "b", "c"), ["step-b"])), [], "loose steps are joined after the ones that were ordered");
+assert.deepEqual(chainInOrder(spoken, routeOrder(spoken)), spoken, "the same order changes nothing");
+const replaced = replaceStepSession(updateStep(spoken, "step-b", { instruction: "Only the API" }), "step-b", "z");
+assert.deepEqual(analyzeChain(replaced).order, ["step-a", "step-z", "step-c"]);
+assert.equal(replaced.steps[1].sessionNativeId, "z");
+assert.equal(replaced.steps[1].instruction, "Only the API", "another chat takes the step as it was");
+assert.equal(replaceStepSession(line, "step-b", "a"), line, "a chat has one step");
 
 // ── why a group cannot run yet ──
 assert.deepEqual(codes(newGroup()), ["empty"]);
@@ -178,6 +199,7 @@ assert.equal(stepVisualState(run, "step-a"), "completed");
 assert.equal(stepVisualState(run, "step-b"), "pending");
 assert.equal(stepVisualState(run, "step-z"), "idle");
 assert.equal(stepVisualState(null, "step-a"), "idle");
+assert.equal(stepVisualState({ ...run, status: "cancelled", steps: [{ ...run.steps[0], status: "running" }] }, "step-a"), "idle", "a stopped run leaves nobody working");
 assert.equal(connectionWaitsForApproval(run, "arrow-1"), true);
 assert.equal(connectionWaitsForApproval(run, "arrow-2"), false);
 assert.equal(connectionWaitsForApproval({ ...run, status: "running" }, "arrow-1"), false);

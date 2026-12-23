@@ -3109,11 +3109,6 @@ export class MobileClient {
     await this.command({ type: "delete_workflow_group", workflowId } as CommandInput);
   }
 
-  async workflow(type: "approve_workflow_handoff" | "advance_workflow" | "pause_workflow" | "resume_workflow" | "retry_workflow_step" | "skip_workflow_step" | "cancel_workflow", workflowId: string) {
-    if (!(await this.verify())) return;
-    try { await this.command({ type, workflowId }); } catch (error) { this.showBanner((error as Error).message, "error"); }
-  }
-
   async compactSession(session: HubSession): Promise<boolean> {
     if (!(await this.verify())) return false;
     const target = this.resolveSessionTarget(session);

@@ -14,6 +14,7 @@
     language,
     label,
     recommended = "",
+    large = false,
     disabled = false,
     labelFor = (effort: string) => effort,
     shortLabelFor = (effort: string) => effort,
@@ -26,6 +27,8 @@
     label: string;
     /** The model's own default, marked under its step. */
     recommended?: string;
+    /** Sized for a finger, on the phone. */
+    large?: boolean;
     disabled?: boolean;
     labelFor?: (effort: string) => string;
     shortLabelFor?: (effort: string) => string;
@@ -81,14 +84,14 @@
   }
 </script>
 
-<div class="effort-slider tier-{tier}" class:disabled style:--tone={tone} style:--ratio={ratio}>
+<div class="effort-slider tier-{tier}" class:disabled class:large style:--tone={tone} style:--ratio={ratio}>
   <div class="effort-head">
     <span class="effort-label">{label}</span>
   </div>
 
   <div class="effort-stage">
     <span class="effort-rider" aria-hidden="true">
-      <EffortMascot {tier} variant={mascotChoice.variant} {facing} {moving} size={40} />
+      <EffortMascot {tier} variant={mascotChoice.variant} {facing} {moving} size={large ? 58 : 40} />
     </span>
     <span class="effort-trail" aria-hidden="true" style:--columns={COLUMNS}>
       {#each cells as cell (cell.column * 10 + cell.row)}
@@ -113,11 +116,11 @@
     </div>
   {/if}
   <div class="effort-ends" aria-hidden="true">
-    <span class:hidden={recommendedRatio !== null && recommendedRatio < 0.25}>{tr("Faster", "Mais rápido")}</span>
+    <span class:hidden={recommendedRatio !== null && recommendedRatio <= 0.25}>{tr("Faster", "Mais rápido")}</span>
     {#if recommendedRatio !== null}
       <span class="effort-recommended" class:start={recommendedRatio < 0.25} class:end={recommendedRatio > 0.75} style:--r={recommendedRatio}>{tr("Recommended", "Recomendado")}</span>
     {/if}
-    <span class:hidden={recommendedRatio !== null && recommendedRatio > 0.75}>{tr("Smarter", "Mais esperto")}</span>
+    <span class:hidden={recommendedRatio !== null && recommendedRatio >= 0.75}>{tr("Smarter", "Mais esperto")}</span>
   </div>
 </div>
 
@@ -241,6 +244,18 @@
   .effort-recommended { position: absolute; top: 0; left: calc(var(--edge) + (100% - 2 * var(--edge)) * var(--r)); width: max-content; color: color-mix(in srgb, var(--strong) 62%, var(--muted)); transform: translateX(-50%); }
   .effort-recommended.start { transform: translateX(-28%); }
   .effort-recommended.end { transform: translateX(-72%); }
+
+  .large { --edge: 16px; font-family: inherit; }
+  .large .effort-label { font-size: 13px; }
+  .large .effort-stage { height: 96px; touch-action: pan-y; }
+  .large .effort-stage input { touch-action: pan-y; }
+  .large .effort-rider { bottom: 34px; }
+  .large .effort-trail { height: 34px; padding: 6px 9px; border-radius: 10px; }
+  .large .effort-trail i { width: 4px; height: 4px; }
+  .large .effort-knob { width: 20px; height: 40px; border-width: 2.5px; border-radius: 9px; }
+  .large .effort-steps { height: 34px; margin-top: 4px; }
+  .large .effort-steps > button { min-width: 40px; height: 34px; justify-content: center; font-family: inherit; font-size: 12.5px; }
+  .large .effort-ends { height: 17px; font-size: 11.5px; line-height: 17px; }
 
   .tier-5 .effort-knob { animation: knob-pulse 1s ease-in-out infinite alternate; }
   .tier-6 .effort-trail i.lit { animation: shimmer 1.6s steps(2, end) infinite; animation-delay: calc(var(--strength) * -1.6s); }

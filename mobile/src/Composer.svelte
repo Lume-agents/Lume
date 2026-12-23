@@ -41,6 +41,8 @@
     type PromptIntent,
   } from "$lib/promptIntent";
   import { sessionContextUsage } from "$lib/contextUsage";
+  import { effortTone } from "$lib/effortMood";
+  import { effortName } from "$lib/interruptNotice";
   import {
     clampCodexCompactPercent,
     clampTokenThreshold,
@@ -53,6 +55,7 @@
   import type { CodexThreadModelSettings, PathMention } from "$lib/lume";
   import { sessionName, type MobileClient } from "./client.svelte";
   import { MAX_IMAGES, clipboardImageFiles, prepareImage, readNativeClipboardImage, type PreparedImage } from "./images";
+  import ModelSheet from "./ModelSheet.svelte";
   import MobileMcpSheet from "./MobileMcpSheet.svelte";
 
   let { client, session }: { client: MobileClient; session: HubSession } = $props();
@@ -89,9 +92,6 @@
   // Model & effort picker
   let models = $state<CodexThreadModelSettings | null>(null);
   let modelSheet = $state(false);
-  let pickedModel = $state("");
-  let pickedEffort = $state("");
-  let savingModel = $state(false);
   let modelsFor = "";
   // Only the latest question about the model counts: an older answer must not undo a newer choice.
   let modelRead = 0;
@@ -222,9 +222,6 @@
     Boolean(activeMention && activeMention.kind === "file" && activeNoteQuery === null && activeMention.query.includes("/")),
   );
   const currentModel = $derived(models?.models.find((option) => option.model === models?.model));
-  const pickedOption = $derived(models?.models.find((option) => option.model === pickedModel));
-  // As on the computer: Claude Code only changes models between tasks.
-  const modelLocked = $derived(session.agent === "claude_code" && ["running", "permission_required"].includes(session.status));
 
   const mobileAllowedActions = new Set(["model", "mcp", "intent-todo", "intent-goal", "intent-planning", "interrupt"]);
 
@@ -302,22 +299,6 @@
     return value >= 1_000_000 ? `${(value / 1_000_000).toFixed(1)}M` : value >= 1_000 ? `${Math.round(value / 1_000)}k` : String(value);
   }
 
-  function effortLabel(value: string) {
-    return ({ minimal: client.tr("Minimal", "Mínimo"), low: client.tr("Low", "Baixo"), medium: client.tr("Medium", "Médio"), high: client.tr("High", "Alto"), xhigh: client.tr("Extra high", "Muito alto"), max: client.tr("Max", "Máximo"), ultracode: "Ultracode" } as Record<string, string>)[value] ?? value;
-  }
-
-  function effortTone(value: string) {
-    switch (value.toLowerCase()) {
-      case "ultra":
-      case "ultracode": return "#9a70e8";
-      case "max": return "#d85c64";
-      case "xhigh": return "#e6813f";
-      case "high": return "#ed9a48";
-      case "medium": return "#eeb561";
-      default: return "#4e98ca";
-    }
-  }
-
   function setDraft(value: string) {
     client.drafts = { ...client.drafts, [id]: value };
   }
@@ -390,7 +371,7 @@
     if (command.action === "model") {
       setDraft("");
       slashMenuDismissed = false;
-      void openModels();
+      openModels();
       return;
     }
     if (command.action === "mcp") {
@@ -543,34 +524,9 @@
     updateCompaction({ codexAutoCompactPercent: next });
   }
 
-  function pickCurrentModel() {
-    pickedModel = models?.model ?? "";
-    pickedEffort = models?.reasoningEffort ?? currentModel?.defaultReasoningEffort ?? "";
-  }
-
-  async function openModels() {
-    if (!models) {
-      client.showBanner(client.tr("This agent's models are not available right now.", "Os modelos deste agente não estão disponíveis agora."), "error");
-      return;
-    }
-    pickCurrentModel();
-    modelSheet = true;
-    // The choice may have changed on the computer. It is shown unless one was already made here.
-    const [model, effort] = [pickedModel, pickedEffort];
-    await readModels(id);
-    if (modelSheet && !savingModel && pickedModel === model && pickedEffort === effort) pickCurrentModel();
-  }
-
-  async function applyModel() {
-    savingModel = true;
-    const sessionId = id;
-    const next = await client.setModelSettings(sessionId, pickedModel, pickedEffort);
-    savingModel = false;
-    if (next && sessionId === id) {
-      modelRead += 1;
-      models = next;
-      modelSheet = false;
-    }
+  function openModels() {
+    if (models) modelSheet = true;
+    else client.showBanner(client.tr("This agent's models are not available right now.", "Os modelos deste agente não estão disponíveis agora."), "error");
   }
 
   function attach(prepared: PreparedImage[]) {
@@ -647,7 +603,7 @@
       switch (matched.action) {
         case "model":
           setDraft("");
-          void openModels();
+          openModels();
           return true;
         case "mcp":
           setDraft("");
@@ -904,9 +860,9 @@
     {#if (running && deliveries.includes("steer") && deliveries.includes("queue")) || models || contextUsage || promptIntent}
       <div class="tools">
         {#if models}
-          <button class="model-chip" type="button" onclick={() => void openModels()}>
+          <button class="model-chip" type="button" onclick={openModels}>
             <span>{currentModel?.displayName ?? models.model}</span>
-            {#if models.reasoningEffort}<small>{effortLabel(models.reasoningEffort)}</small>{/if}
+            {#if models.reasoningEffort}<small style:color={effortTone(models.reasoningEffort)}>{effortName(models.reasoningEffort, client.tr)}</small>{/if}
             <LumeIcon name="chevron-down" size={12} />
           </button>
         {/if}
@@ -1115,43 +1071,7 @@
 {/if}
 
 {#if modelSheet && models}
-  <div class="dialog-backdrop" transition:fade={{ duration: 150 }} onclick={(event) => { if (event.target === event.currentTarget) modelSheet = false; }} role="presentation">
-    <div class="dialog sheet" role="dialog" aria-modal="true" aria-labelledby="model-title" transition:fly={{ y: 30, duration: 200, easing: cubicOut }}>
-      <strong id="model-title">{client.tr("Model", "Modelo")}</strong>
-      <div class="model-list">
-        {#each models.models as option (option.model)}
-          <button class:on={pickedModel === option.model} type="button" onclick={() => { pickedModel = option.model; if (!option.supportedReasoningEfforts.some((effort) => effort.value === pickedEffort)) pickedEffort = option.defaultReasoningEffort; }}>
-            <span><b>{option.displayName}</b>{#if option.description}<small>{option.description}</small>{/if}</span>
-            {#if pickedModel === option.model}<LumeIcon name="check" size={16} />{/if}
-          </button>
-        {/each}
-      </div>
-      {#if pickedOption?.supportedReasoningEfforts.length}
-        <span class="sheet-label">{client.tr("Reasoning effort", "Esforço de raciocínio")}</span>
-        {@const efforts = pickedOption.supportedReasoningEfforts.map((effort) => effort.value)}
-        {@const effortIndex = Math.max(0, efforts.indexOf(pickedEffort))}
-        {@const effortRatio = efforts.length > 1 ? effortIndex / (efforts.length - 1) : 0}
-        <div class:max={pickedEffort.toLowerCase() === "max"} class:ultra={["ultra", "ultracode"].includes(pickedEffort.toLowerCase())} class="effort-field"
-          style={`--effort-tone:${effortTone(pickedEffort)};--effort-progress:${effortRatio * 100}%;--effort-ratio:${effortRatio};`}>
-          <b class="effort-value" aria-live="polite">{effortLabel(pickedEffort) || pickedEffort}</b>
-          <div class="effort-track">
-            <span class="effort-progress" aria-hidden="true"></span>
-            <span class="effort-thumb" aria-hidden="true"></span>
-            <input type="range" min="0" max={Math.max(0, efforts.length - 1)} step="1" value={effortIndex}
-              aria-label={client.tr("Reasoning effort", "Esforço de raciocínio")} aria-valuetext={effortLabel(pickedEffort) || pickedEffort}
-              oninput={(event) => { pickedEffort = efforts[Number(event.currentTarget.value)] ?? pickedEffort; }} />
-          </div>
-        </div>
-      {/if}
-      {#if modelLocked}
-        <p class="sheet-note">{client.tr("Wait for Claude to finish before changing the model or the effort.", "Espere o Claude terminar para mudar o modelo ou o esforço.")}</p>
-      {/if}
-      <div class="dialog-actions">
-        <button type="button" onclick={() => (modelSheet = false)}>{client.tr("Cancel", "Cancelar")}</button>
-        <button class="primary" type="button" disabled={savingModel || modelLocked} onclick={() => void applyModel()}>{savingModel ? client.tr("Saving…", "Salvando…") : client.tr("Apply", "Aplicar")}</button>
-      </div>
-    </div>
-  </div>
+  <ModelSheet {client} {session} settings={models} onChange={(next) => { modelRead += 1; models = next; }} onClose={() => (modelSheet = false)} />
 {/if}
 
 {#if takeover}
@@ -1215,6 +1135,7 @@
   .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .model-chip, .context-chip, .intent-chip { height: 32px; padding: 0 10px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-strong); background: var(--workspace-raised); font-size: 12.5px; font-weight: 680; }
   .model-chip small, .context-chip small { color: var(--workspace-muted); font-size: 11.5px; font-weight: 600; }
+  .model-chip small { font-weight: 720; }
   .context-chip .ctx-dot { width: 7px; height: 7px; border-radius: 50%; background: #57b380; }
   .context-chip.level-warn { border-color: color-mix(in srgb, #d6a24d 45%, var(--workspace-line)); }
   .context-chip.level-warn .ctx-dot { background: #d6a24d; }
@@ -1269,23 +1190,6 @@
   .stepper-controls button:disabled { opacity: .4; }
   .stepper-controls b { min-width: 44px; text-align: center; color: var(--workspace-strong); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 
-  .sheet { max-height: 80vh; overflow-y: auto; }
-  .model-list { display: grid; gap: 4px; }
-  .model-list button { min-height: 52px; padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-strong); background: transparent; text-align: left; }
-  .model-list button.on { border-color: color-mix(in srgb, var(--workspace-strong) 38%, var(--workspace-line)); background: var(--workspace-subtle); color: var(--workspace-strong); }
-  .model-list span { display: grid; gap: 2px; }
-  .model-list b { color: var(--workspace-strong); font-size: 14.5px; }
-  .model-list small { color: var(--workspace-muted); font-size: 10.5px; line-height: 1.35; font-weight: 500; letter-spacing: 0; text-transform: none; }
-  .sheet-note { margin: 0; color: var(--workspace-muted); font-size: 12.5px; line-height: 1.4; }
-  .sheet-label { margin-top: 6px; color: var(--workspace-muted); font-size: 12.5px; font-weight: 700; }
-  .effort-field { display: grid; gap: 4px; padding: 0 4px; }
-  .effort-value { color: var(--workspace-strong); font-size: 13px; font-weight: 700; text-transform: capitalize; }
-  .effort-track { position: relative; height: 44px; margin: 0 12px; display: flex; align-items: center; isolation: isolate; }
-  .effort-track::before, .effort-progress { position: absolute; right: 0; left: 0; height: 12px; border-radius: 999px; content: ""; }
-  .effort-track::before { border: 1px solid color-mix(in srgb, var(--workspace-muted) 16%, var(--workspace-line)); background: color-mix(in srgb, var(--workspace-muted) 14%, transparent); }
-  .effort-progress { z-index: 0; background: linear-gradient(90deg, #4e98ca, var(--effort-tone)); transform: scaleX(var(--effort-ratio)); transform-origin: left; transition: transform 240ms cubic-bezier(.16, 1, .3, 1), background 180ms ease; }
-  .effort-thumb { position: absolute; z-index: 1; left: var(--effort-progress); box-sizing: border-box; width: 28px; height: 28px; border: 4px solid var(--workspace-raised); border-radius: 50%; background: var(--effort-tone); box-shadow: 0 0 0 1px color-mix(in srgb, var(--effort-tone) 76%, transparent), 0 4px 10px rgba(0, 0, 0, .2); pointer-events: none; transform: translateX(-50%); transition: left 240ms cubic-bezier(.16, 1, .3, 1), background 180ms ease; }
-  .effort-track input { position: absolute; z-index: 2; inset: 0; width: 100%; height: 100%; margin: 0; appearance: none; opacity: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: pan-y; }
   .delivery { display: inline-flex; justify-self: start; gap: 2px; padding: 3px; border-radius: 11px; background: var(--workspace-subtle); }
   .delivery button { height: 32px; padding: 0 11px; border: 0; border-radius: 8px; color: var(--workspace-muted); background: transparent; font-size: 12px; font-weight: 680; }
   .delivery button.on { color: var(--workspace-strong); background: var(--workspace-raised); box-shadow: 0 1px 3px rgba(0, 0, 0, .18); }

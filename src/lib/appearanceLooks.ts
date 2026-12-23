@@ -47,6 +47,13 @@ export function lookPatch(look: AppearanceLook, preferences: Preferences): Parti
   };
 }
 
+/** The look of a new install, the same as `Preferences::first_run` in domain.rs. Whoever already has Lume keeps their own. */
+export const firstLook = appearanceLooks[0];
+/** The settings Lume starts with, to go back to them. */
+export const firstPreferences = (defaults: Preferences): Preferences => ({ ...structuredClone(defaults), ...lookPatch(firstLook, defaults) });
+/** The few the first run offers: the one it starts with and three that differ the most. The settings have them all. */
+export const guideLooks: AppearanceLook[] = [firstLook, ...appearanceLooks.filter(({ id }) => id === "midnight" || id === "campfire"), plainLook];
+
 /** Everything a look is made of, for the ones the user puts together. */
 const lookKeys = ["appearanceTheme", "accentColor", "accentOpacity", "darkBase", "lightBase", "customDarkSurfaces", "customLightSurfaces", "backdrop", "panelStyle", "panelOpacity",
   "workspaceBackgroundColor", "workspaceBackgroundOpacity", "workspaceDarkBackgroundColor", "workspaceDarkBackgroundOpacity", "workspaceLightBackgroundColor", "workspaceLightBackgroundOpacity"] as const satisfies readonly (keyof Preferences)[];

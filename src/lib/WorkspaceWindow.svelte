@@ -39,7 +39,7 @@
   import LookHero from "$lib/LookHero.svelte";
   import SettingSlider from "$lib/SettingSlider.svelte";
   import WorkspaceSettings from "$lib/WorkspaceSettings.svelte";
-  import { appearanceLooks, keepOwnLook, lookPatch, plainLook } from "$lib/appearanceLooks";
+  import { appearanceLooks, firstPreferences, keepOwnLook, lookPatch, plainLook } from "$lib/appearanceLooks";
   import type { AppearanceTab } from "$lib/appearanceTabs";
   import type { SettingsPage } from "$lib/settingsIndex";
   import ContextCompactionSettings from "$lib/ContextCompactionSettings.svelte";
@@ -3125,7 +3125,7 @@
       resetConfirming = true;
       return;
     }
-    if (await savePreferencePatch(structuredClone(defaultPreferences))) {
+    if (await savePreferencePatch(firstPreferences(defaultPreferences))) {
       removeBackgroundImage();
       workspaceBackgroundImageOpacity = 100;
       resetBackgroundImageOffset();

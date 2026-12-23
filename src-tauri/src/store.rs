@@ -1842,7 +1842,7 @@ impl Store {
                 }
                 Ok(preferences)
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Preferences::default()),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Preferences::first_run()),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -2663,6 +2663,34 @@ mod tests {
             history[1].run.status,
             crate::domain::WorkflowRunStatus::Completed
         );
+    }
+
+    #[test]
+    fn only_a_new_install_starts_in_the_lume_look() {
+        let store = Store::open(Path::new(":memory:")).expect("banco em memória");
+        let first = serde_json::to_value(store.load_preferences().unwrap()).unwrap();
+        // The windows go back to the same look when the settings are reset.
+        let look: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(include_str!("../../tests/fixtures/first-look.json")).unwrap();
+        for (name, value) in &look {
+            assert_eq!(&first[name], value, "{name}");
+        }
+        let plain = serde_json::to_value(Preferences::default()).unwrap();
+        for (name, value) in plain.as_object().unwrap() {
+            assert!(look.contains_key(name) || &first[name] == value, "{name}");
+        }
+
+        // Settings saved by an earlier version have no live wallpaper and no panels; they stay as plain as they were.
+        for saved in [r#"{"onboardingCompleted":true}"#, r##"{"accentColor":"#3366cc","backdrop":{"style":"solid","glow":20}}"##] {
+            store
+                .connection
+                .execute("INSERT OR REPLACE INTO preferences(id, payload) VALUES (1, ?1)", [saved])
+                .unwrap();
+            let kept = store.load_preferences().unwrap();
+            assert_eq!((kept.backdrop.style.as_str(), kept.backdrop.live.scene.as_str()), ("solid", "none"));
+            assert_eq!((kept.dark_base.as_str(), kept.light_base.as_str()), ("theme", "theme"));
+            assert_ne!(kept.accent_color.as_deref(), Some("#4cc38a"));
+        }
     }
 
     #[test]

@@ -922,6 +922,25 @@ pub const LIGHT_BASES: [&str; 6] = ["theme", "backdrop", "white", "gray", "beige
 pub const PANEL_STYLES: [&str; 3] = ["glass", "floating", "solid"];
 
 impl Preferences {
+    /// What a new install starts with: the "Lume" look, the first of `appearanceLooks.ts`. The defaults stay plain, since
+    /// they also stand in for what is missing in settings saved by an earlier version, which must not change.
+    pub fn first_run() -> Self {
+        Self {
+            accent_color: Some("#4cc38a".into()),
+            dark_base: "backdrop".into(),
+            light_base: "backdrop".into(),
+            backdrop: Backdrop {
+                style: "radial".into(),
+                from: Some("#06130e".into()),
+                to: Some("#114634".into()),
+                angle: 180,
+                live: LiveWallpaper { scene: "studio".into(), ..LiveWallpaper::default() },
+                ..Backdrop::default()
+            },
+            ..Self::default()
+        }
+    }
+
     /// A panel style this version does not know (saved by a newer one) falls back to glass; the opacity is kept readable.
     pub fn normalize_panels(&mut self) {
         if !PANEL_STYLES.contains(&self.panel_style.as_str()) {

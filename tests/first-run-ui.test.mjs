@@ -8,6 +8,7 @@ const harness = `<script>
   import { appearanceAttributes } from "$lib/appearance";
   import LiveWallpaper from "$lib/LiveWallpaper.svelte";
   import LiveWallpaperPicker from "$lib/LiveWallpaperPicker.svelte";
+  import { firstPreferences } from "$lib/appearanceLooks";
   import { defaultPreferences } from "$lib/lume";
   import OnboardingGuide from "$lib/OnboardingGuide.svelte";
   import StartupModeChooser from "$lib/StartupModeChooser.svelte";
@@ -19,7 +20,7 @@ const harness = `<script>
   const calls = [];
   const look = $derived(appearanceAttributes(preferences));
   const dark = $derived(preferences.darkMode ?? false);
-  window.__first = { calls, get preferences() { return $state.snapshot(preferences); } };
+  window.__first = { calls, get preferences() { return $state.snapshot(preferences); }, wear: (patch) => { preferences = { ...preferences, ...patch }; }, first: firstPreferences(defaultPreferences) };
 </script>
 <main class:dark style={look.baseCss} style:--orb-accent={dark ? look.accentCss : look.accentStrongCss} style:--orb-panel={dark ? "#1d2b26" : "#eef3ee"} style:--orb-ink={dark ? "#dde7e1" : "#23302a"}>
   {#if page === "guide"}
@@ -47,20 +48,31 @@ await onPage({
   assert.equal(await title(), "Boas-vindas ao Lume");
   assert.equal(await evaluate("document.querySelector('.art [data-scene]').dataset.scene"), "studio");
   assert.equal(await preference("backdrop.live.scene"), "none");
+  // A new install is already in the Lume look, and its card says so.
+  const own = await evaluate("window.__first.preferences");
+  await evaluate("window.__first.wear({ ...window.__first.first, language: 'pt-BR', darkMode: true })");
+  await next("Escolha um visual");
+  assert.equal(await evaluate("document.querySelector('.look.on').textContent.trim()"), "Lume");
+  await delay(400);
+  await screenshot("new-install");
+  await evaluate("document.querySelector('.onboarding footer .quiet').click()");
+  await wait("document.querySelector('#onboarding-title').textContent.trim() === 'Boas-vindas ao Lume'");
+  await evaluate(`window.__first.wear({ accentColor: undefined, ...${JSON.stringify(own)} })`);
   await delay(300);
   await screenshot("welcome");
 
-  // Every look has its card. Choosing one is seen at once, and the user's own mix is kept for later.
+  // A few looks to choose from. Choosing one is seen at once, and the user's own mix is kept for later.
   await next("Escolha um visual");
-  await wait("document.querySelectorAll('.look canvas').length === 10");
-  assert.equal(await evaluate("document.querySelectorAll('.look').length"), 11);
+  await wait("document.querySelectorAll('.look canvas').length === 3");
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.look')].map((item) => item.textContent.trim())"), ["Lume", "Meia-noite", "Fogueira", "Liso"]);
+  assert.equal(await evaluate("[...document.querySelectorAll('.onboarding .body')].every((item) => item.scrollHeight <= item.clientHeight + 1)"), true, "all of them fit");
   assert.equal(await evaluate("document.querySelector('.look.on')"), null, "an accent of their own is no ready look");
   await evaluate(`${card("Meia-noite")}.click()`);
   await wait(`${card("Meia-noite")}.getAttribute('aria-pressed') === 'true'`);
   assert.deepEqual([await preference("accentColor"), await preference("backdrop.live.scene"), await preference("panelStyle")], ["#a79bff", "skyline", "floating"]);
   assert.deepEqual(await evaluate("JSON.parse(localStorage.getItem('lume:own-looks:v1')).map((look) => look.accentColor)"), ["#3366cc"]);
-  await evaluate(`${card("Farol")}.click()`);
-  await wait(`${card("Farol")}.getAttribute('aria-pressed') === 'true'`);
+  await evaluate(`${card("Fogueira")}.click()`);
+  await wait(`${card("Fogueira")}.getAttribute('aria-pressed') === 'true'`);
   assert.equal(await evaluate("JSON.parse(localStorage.getItem('lume:own-looks:v1')).length"), 1, "a ready look is not one of their own");
   await evaluate("[...document.querySelectorAll('.modes button')].find((button) => button.textContent.trim() === 'Claro').click()");
   await wait("document.querySelector('.modes [aria-checked=true]').textContent.trim() === 'Claro'");
@@ -71,7 +83,7 @@ await onPage({
   // Back and forth keeps everything; the agents say what to do next.
   await evaluate("document.querySelector('.onboarding footer .quiet').click()");
   await wait("document.querySelector('#onboarding-title').textContent.trim() === 'Boas-vindas ao Lume'");
-  assert.equal(await evaluate("document.querySelector('.art [data-scene]').dataset.scene"), "coast", "the scene chosen is the one shown now");
+  assert.equal(await evaluate("document.querySelector('.art [data-scene]').dataset.scene"), "camp", "the scene chosen is the one shown now");
   await next("Escolha um visual");
   await next("Configure seus agentes");
   assert.deepEqual(await evaluate("[...document.querySelectorAll('.agent-actions .named')].map((button) => button.textContent.trim())"), ["Conectar", "Conectar"]);
@@ -87,7 +99,7 @@ await onPage({
   // Then the Orb or the Workspace, each in the look just chosen.
   await wait("document.querySelector('.startup-mode-chooser')");
   assert.deepEqual(await calls(), [["connect", await evaluate("window.__first.calls[0][1]")], ["finish"]]);
-  assert.deepEqual(await evaluate("[...document.querySelectorAll('.mode-preview [data-scene]')].map((item) => item.dataset.scene)"), ["coast", "coast"]);
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.mode-preview [data-scene]')].map((item) => item.dataset.scene)"), ["camp", "camp"]);
   await delay(200);
   await screenshot("chooser");
   await evaluate("document.querySelector('.remember-choice input').click()");

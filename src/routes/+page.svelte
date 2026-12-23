@@ -35,6 +35,7 @@
   import { mirrorLegacyContextCompaction, normalizeContextCompaction } from "$lib/contextCompaction";
   import { ensureCustomFonts } from "$lib/fonts";
   import { appearanceAttributes, backdropBackground, paintedBackdrop } from "$lib/appearance";
+  import { firstPreferences } from "$lib/appearanceLooks";
   import LumeLogo from "$lib/LumeLogo.svelte";
   import OrbResponse from "$lib/OrbResponse.svelte";
   import LumeMascot from "$lib/LumeMascot.svelte";
@@ -3070,7 +3071,7 @@
     resettingSettings = true;
     settingsMessage = null;
     try {
-      preferences = { ...defaultPreferences };
+      preferences = firstPreferences(defaultPreferences);
       await savePreferences(preferences);
       if (isTauri) void emit("lume://preferences-changed", preferences);
       selectedLayoutId = null;

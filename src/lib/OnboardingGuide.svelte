@@ -3,7 +3,7 @@
   import { fly } from "svelte/transition";
   import AgentSetupCards from "$lib/AgentSetupCards.svelte";
   import { normalizeBackdrop } from "$lib/appearance";
-  import { activeLook, appearanceLooks, keepOwnLook, lookPatch, plainLook, type AppearanceLook } from "$lib/appearanceLooks";
+  import { activeLook, guideLooks, keepOwnLook, lookPatch, type AppearanceLook } from "$lib/appearanceLooks";
   import BrandIcon from "$lib/BrandIcon.svelte";
   import type { GitEventInfo } from "$lib/gitEvents";
   import GitEventChips from "$lib/GitEventChips.svelte";
@@ -74,14 +74,13 @@
     { icon: "moon", label: tr("Dark", "Escuro"), value: true },
     { icon: "auto", label: tr("Automatic", "Automático"), value: undefined },
   ]);
-  const looks = [plainLook, ...appearanceLooks];
   const current = $derived(activeLook(preferences));
   let pointed = $state("");
   // The pictures are drawn one after the other, so the step opens smoothly.
   let drawn = $state(0);
   $effect(() => {
     if (step !== "look") { drawn = 0; return; }
-    const timer = setInterval(() => { drawn += 1; if (drawn > looks.length) clearInterval(timer); }, 40);
+    const timer = setInterval(() => { drawn += 1; if (drawn > guideLooks.length) clearInterval(timer); }, 40);
     return () => clearInterval(timer);
   });
   function chooseLook(look: AppearanceLook) {
@@ -134,7 +133,7 @@
           { icon: "shield", title: tr("Everything stays on your computer", "Tudo fica no seu computador"), text: tr("No account, and nothing is sent to the cloud.", "Sem conta, e nada é enviado para a nuvem.") },
         ])}
       {:else if step === "look"}
-        <p class="lead">{tr("Lume wears it right away. You can change it whenever you like in Settings → Appearance.", "O Lume muda na hora. Dá para trocar quando quiser em Configurações → Aparência.")}</p>
+        <p class="lead">{tr("Lume wears it right away. There are more looks in Settings → Appearance, and you can change it whenever you like.", "O Lume muda na hora. Em Configurações → Aparência há outros visuais, e dá para trocar quando quiser.")}</p>
         <div class="modes" role="radiogroup" aria-label={tr("Color mode", "Modo de cores")}>
           {#each modes as mode (mode.icon)}
             {@const on = (preferences.darkMode ?? undefined) === mode.value}
@@ -142,7 +141,7 @@
           {/each}
         </div>
         <div class="looks">
-          {#each looks as look, position (look.id)}
+          {#each guideLooks as look, position (look.id)}
             {@const on = current?.id === look.id}
             <button class="look" class:on type="button" aria-pressed={on} onpointerenter={() => (pointed = look.id)} onpointerleave={() => (pointed = "")} onclick={() => chooseLook(look)}>
               <span class="picture">{#if position < drawn}<LookPreview preferences={{ ...preferences, ...lookPatch(look, preferences) }} {dark} {wallpapers} moving={on || pointed === look.id} />{/if}</span>
@@ -221,7 +220,7 @@
   .modes button { height: 29px; padding: 0 6px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 8px; color: var(--orb-muted); background: transparent; font: inherit; font-size: 11.5px; font-weight: 650; cursor: pointer; transition: color 140ms ease, background 160ms ease; }
   .modes button:hover { color: var(--orb-strong); }
   .modes button.on { color: var(--orb-strong); background: color-mix(in srgb, var(--orb-accent) 20%, var(--orb-raised)); }
-  .looks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px 9px; }
+  .looks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px 11px; }
   .look { min-width: 0; padding: 0; display: grid; gap: 5px; border: 0; color: var(--orb-muted); background: transparent; font: inherit; text-align: left; cursor: pointer; transition: color 140ms ease; }
   .look:hover, .look.on { color: var(--orb-strong); }
   .picture { position: relative; display: block; aspect-ratio: 190 / 107; overflow: hidden; border-radius: 10px; background: var(--orb-soft); box-shadow: 0 0 0 1px var(--orb-line); transition: box-shadow 160ms ease, transform 220ms cubic-bezier(.16, 1, .3, 1); }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
 
@@ -13,7 +14,7 @@ registerHooks({
 const stored = new Map();
 globalThis.localStorage = { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, String(value)) };
 const { accentChoices, appearanceAttributes, appearanceThemes, backdropColorIn, backdropColors, backdropPresets, clearestPanel, inkOnAccent, normalizeBackdrop, normalizePanelOpacity, normalizePanelStyle, paintedBackdrop, workspaceCanvas } = await import("../src/lib/appearance.ts");
-const { activeLook, appearanceLooks, lookPatch, ownLook, plainLook, sameLook, savedLooks, saveLooks } = await import("../src/lib/appearanceLooks.ts");
+const { activeLook, appearanceLooks, firstLook, firstPreferences, guideLooks, lookPatch, ownLook, plainLook, sameLook, savedLooks, saveLooks } = await import("../src/lib/appearanceLooks.ts");
 const { contrast, toOklch, toRgb, toward } = await import("../src/lib/color.ts");
 
 const start = { appearanceTheme: "lume", accentOpacity: 100, darkBase: "theme", lightBase: "theme", panelStyle: "glass", panelOpacity: 78, backdrop: normalizeBackdrop(undefined), uiFont: "default", codeFont: "default" };
@@ -71,7 +72,7 @@ test("panel options fall back to glass and stay in range", () => {
 });
 
 test("a chosen look is recognized until its colors or its scene change", () => {
-  assert.equal(activeLook(start)?.id, plainLook.id, "Lume starts plain");
+  assert.equal(activeLook(start)?.id, plainLook.id, "nothing behind the chats is the plain look");
   for (const look of [...appearanceLooks, plainLook]) {
     const worn = wear(look, { ...start, accentColor: "#123456", workspaceDarkBackgroundColor: "#222222", backdrop: normalizeBackdrop({ style: "mesh", grain: 40, live: { scene: "pond", strength: 55, themed: false } }) });
     assert.equal(activeLook(worn)?.id, look.id);
@@ -91,4 +92,16 @@ test("the user's own looks are kept, the latest first and never twice", () => {
   assert.equal(saveLooks(mine).length, 6);
   assert.ok(sameLook(savedLooks()[3], mine[3]));
   for (const broken of ["{", "7", '[null, "x"]']) { stored.set("lume:own-looks:v1", broken); assert.deepEqual(savedLooks(), []); }
+});
+
+test("a new install and a reset start in the Lume look, with three others at hand", async () => {
+  const { defaultPreferences } = await import("../src/lib/lume.ts");
+  const first = firstPreferences(defaultPreferences);
+  assert.equal(activeLook(first)?.id, "lume");
+  // domain.rs starts a new install with the same values.
+  const expected = JSON.parse(readFileSync(new URL("fixtures/first-look.json", import.meta.url), "utf8"));
+  assert.deepEqual(Object.fromEntries(Object.keys(expected).map((name) => [name, first[name]])), expected);
+  assert.equal(activeLook(defaultPreferences)?.id, plainLook.id, "what is missing in older settings stays plain");
+  assert.equal(guideLooks[0], firstLook);
+  assert.deepEqual(guideLooks.map(({ id }) => id), ["lume", "midnight", "campfire", "plain"]);
 });

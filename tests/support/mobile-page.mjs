@@ -8,7 +8,7 @@ import { onPage } from "./page.mjs";
 export function onMobilePage({ name, harness, fixture }, test) {
   return onPage({
     name: `mobile-${name}`, fixture, ready: "window.__client",
-    entry: 'import "./src/lib/themeTokens.css"; import "./mobile/src/base.css"; import { mount } from "svelte"; import Harness from "./mobile/src/Harness.svelte"; mount(Harness, { target: document.getElementById("app") });',
+    entry: 'import "./src/lib/themeTokens.css"; import "./mobile/src/fonts.css"; import "./mobile/src/base.css"; import { mount } from "svelte"; import Harness from "./mobile/src/Harness.svelte"; mount(Harness, { target: document.getElementById("app") });',
     components: { "mobile/src/Harness.svelte": harness },
     define: { __LUME_MOBILE_VERSION__: '"0.0.0"' },
     viewport: { width: 390, height: 780, deviceScaleFactor: 2, mobile: true },

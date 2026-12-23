@@ -109,7 +109,7 @@ function fixture() {
   window.confirm = (text) => { window.__asked.push(text); return window.__confirm; };
 }
 
-await onMobilePage({ name: "automations-notes", harness, fixture }, async ({ evaluate, wait, delay, screenshot }) => {
+await onMobilePage({ name: "automations-notes", harness, fixture }, async ({ call, evaluate, wait, delay, screenshot }) => {
   const text = (selector) => `(document.querySelector(${JSON.stringify(selector)})?.innerText ?? "").replace(/\\s+/g, " ").trim()`;
   const button = (label, scope = ".mobile-app") => `[...document.querySelectorAll(${JSON.stringify(`${scope} button`)})].find((item) => (item.getAttribute("aria-label") ?? item.textContent).replace(/\\s+/g, " ").trim().startsWith(${JSON.stringify(label)}))`;
   const press = async (label, scope) => { await wait(`Boolean(${button(label, scope)}) && !${button(label, scope)}.disabled`); await evaluate(`${button(label, scope)}.click()`); };
@@ -123,7 +123,12 @@ await onMobilePage({ name: "automations-notes", harness, fixture }, async ({ eva
   await wait("document.querySelectorAll('.card .open').length === 3");
   assert.match(await evaluate(text(".next")), /Próxima Vigiar os testes em (2h|1h)/);
   assert.match(await evaluate(text(".list")), /Todo dia às 09:00.*a última falhou/);
-  assert.equal(await evaluate("[...document.querySelectorAll('nav .label')].every((label) => label.scrollWidth <= label.clientWidth)"), true, "no tab name is cut");
+  assert.equal(await evaluate("document.fonts.load('650 11px Lume Inter').then((found) => found.length > 0)"), true, "in the app's own font");
+  for (const width of [320, 360, 390]) {
+    await call("Emulation.setDeviceMetricsOverride", { width, height: 780, deviceScaleFactor: 2, mobile: true });
+    await wait(`innerWidth === ${width}`);
+    assert.deepEqual(await evaluate("[...document.querySelectorAll('nav .label')].filter((label) => label.scrollWidth > label.clientWidth).map((label) => label.textContent)"), [], `no tab name is cut on a screen of ${width} px`);
+  }
   await screenshot("automations");
 
   // The switch pauses at once and tells the computer; a refusal puts it back.

@@ -49,7 +49,8 @@
     border-radius: 15px;
     color: var(--workspace-muted);
     background: transparent;
-    font-size: 11px;
+    /* The longest name fits a phone 320 px wide. */
+    font-size: clamp(9.5px, 2.95vw, 11px);
     font-weight: 650;
   }
   .label {

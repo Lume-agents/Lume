@@ -42,7 +42,8 @@
         "base-uri": "'self'",
         "frame-ancestors": "'none'"
       },
-      "devCsp": null
+      "devCsp": null,
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "bundle": {

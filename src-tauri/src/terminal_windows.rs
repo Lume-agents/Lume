@@ -1412,7 +1412,71 @@ impl TerminalWindows {
         Ok(())
     }
 
+    /// Carries this terminal and the ones joined to it with the pointer that pressed it. Must run on
+    /// the main thread.
+    pub fn begin_carry(&self, app: &AppHandle, label: &str) -> Result<bool, String> {
+        let current = self.state(label)?;
+        let Some(window) = app.get_webview_window(label) else {
+            return Ok(false);
+        };
+        let Some((_, monitor)) = selected_monitor(app, Some(&current.monitor_id)) else {
+            return Ok(false);
+        };
+        let others = {
+            let placements = self
+                .placements
+                .lock()
+                .map_err(|_| "Não foi possível mover o mini terminal".to_string())?;
+            let Some(placement) = placements.get(label) else {
+                return Ok(false);
+            };
+            group_labels(&placements, placement)
+        };
+        let others = others
+            .iter()
+            .filter(|other| other.as_str() != label)
+            .filter_map(|other| app.get_webview_window(other))
+            .collect::<Vec<_>>();
+        let limit = |x, y| {
+            clamp_drag_to_monitor(
+                x,
+                y,
+                current.width,
+                current.height,
+                monitor.size().width as i32,
+                monitor.size().height as i32,
+                monitor.scale_factor(),
+            )
+        };
+        let (min_x, min_y) = limit(i32::MIN, i32::MIN);
+        let (max_x, max_y) = limit(i32::MAX, i32::MAX);
+        Ok(overlay::begin_terminal_carry(
+            &window,
+            &others,
+            overlay::LayerDragConfig {
+                origin_x: current.x,
+                origin_y: current.y,
+                grab_x: 0.0,
+                grab_y: 0.0,
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+                monitor_id: Some(current.monitor_id),
+                compact: false,
+            },
+        ))
+    }
+
+    fn land_carry(&self, app: &AppHandle, label: &str) {
+        if let Some(window) = app.get_webview_window(label) {
+            let label = label.to_string();
+            let _ = window.run_on_main_thread(move || overlay::land_terminal_carry(&label));
+        }
+    }
+
     pub fn cancel_move(&self, app: &AppHandle, label: &str) -> Result<TerminalWindowState, String> {
+        self.land_carry(app, label);
         emit_dock_preview(app, label, None);
         self.state(label)
     }
@@ -1563,6 +1627,9 @@ impl TerminalWindows {
             return self.state(label);
         }
         validate_coordinates(x, y)?;
+        if finalize {
+            self.land_carry(app, label);
+        }
         let current = self.state(label)?;
         let (x, y) = selected_monitor(app, Some(&current.monitor_id))
             .map(|(_, monitor)| {

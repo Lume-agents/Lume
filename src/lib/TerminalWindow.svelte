@@ -91,6 +91,7 @@
   } from "$lib/workflowOrder";
   import {
     beginLayeredTerminalResize,
+    beginTerminalCarry,
     answerQuestion as answerInteractiveQuestion,
     cancelTerminalWindowMove,
     closeTerminalWindow,
@@ -224,6 +225,7 @@
   let questionSelections = $state<Record<string, string>>({});
   let dragging = $state(false);
   let dragMoved = false;
+  let carrying: Promise<boolean> = Promise.resolve(false);
   let pendingMove: { x: number; y: number } | null = null;
   let lastMove: { x: number; y: number } | null = null;
   let moveSyncRunning = false;
@@ -2084,6 +2086,7 @@
     if (moveSyncRunning) return;
     moveSyncRunning = true;
     try {
+      await carrying;
       while (pendingMove) {
         const next = pendingMove;
         pendingMove = null;
@@ -2171,6 +2174,8 @@
       originY: windowState.y,
       scale: windowState.scale,
     };
+    // Lume's own layer carries the picture of the terminals; the page only says where they would dock.
+    carrying = beginTerminalCarry(label).catch(() => false);
   }
 
   function moveDrag(event: PointerEvent) {

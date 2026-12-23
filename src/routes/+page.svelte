@@ -1223,6 +1223,8 @@
   }
 
   async function toggleExpanded() {
+    // The click that ends a drag.
+    if (dragging) return;
     if (performance.now() < suppressCompactToggleUntil) {
       suppressCompactToggleUntil = 0;
       return;
@@ -1522,6 +1524,7 @@
         minY: overlayWorkArea.y,
         maxY,
         monitorId: preferences.monitorId,
+        compact,
       })
         .then((started) => {
           if (!started && layerDragSession === session) {

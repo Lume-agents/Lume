@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createSurfaceSizeQueue, settleSurfaceSize, surfaceMatches } from "../src/lib/surfaceSizing.ts";
 
@@ -102,4 +103,13 @@ test("a newer resize cancels the check", async () => {
     measure: async () => { measured += 1; return [{ width: 1, height: 1 }]; },
   });
   assert.equal(measured, 0);
+});
+
+test("the installed app keeps the styles written in the pages, as development does", () => {
+  // Tauri adds a nonce to style-src, and with one browsers ignore 'unsafe-inline': the page's wrapper loses
+  // its style, grows with the conversation and the terminals are cut at the bottom.
+  const { security } = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")).app;
+  assert.match(String(security.csp["style-src"]), /'unsafe-inline'/);
+  assert.ok(security.dangerousDisableAssetCspModification.includes("style-src"));
+  assert.ok(!security.dangerousDisableAssetCspModification.includes("script-src"));
 });

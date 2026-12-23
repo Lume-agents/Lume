@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod linux {
+    mod carry;
+
     use std::{
         cell::{Cell, RefCell},
         collections::HashMap,
@@ -341,6 +343,14 @@ mod linux {
             .and_then(|positions| positions.get(window.label()).copied())
     }
 
+    /// Where a layer window is on its monitor, in the units its pointer events use.
+    fn logical_layer_position(label: &str) -> Option<(i32, i32)> {
+        let (x, y) = layer_positions().lock().ok()?.get(label).copied()?;
+        let scale = layer_monitors().lock().ok()?.get(label)?.1;
+        let logical = |value: i32| (f64::from(value) / scale).round() as i32;
+        Some((logical(x), logical(y)))
+    }
+
     fn remember_layer_monitor(window: &WebviewWindow, monitor_id: Option<&str>, scale: f64) {
         if let Ok(mut monitors) = layer_monitors().lock() {
             monitors.insert(
@@ -644,8 +654,23 @@ mod linux {
         let installed = window
             .with_webview(move |webview| {
                 let widget = webview.inner();
+                let draw_label = label_for_install.clone();
+                widget.connect_draw(move |_, context| {
+                    if !carry::on_draw(&draw_label) {
+                        return gtk::glib::Propagation::Proceed;
+                    }
+                    context.set_operator(gtk::cairo::Operator::Clear);
+                    let _ = context.paint();
+                    gtk::glib::Propagation::Stop
+                });
+                let enter_label = label_for_install.clone();
+                widget.connect_enter_notify_event(move |_, _| {
+                    carry::pointer_known(&enter_label);
+                    gtk::glib::Propagation::Proceed
+                });
                 let press_label = label_for_install.clone();
                 widget.connect_button_press_event(move |_, event| {
+                    carry::correct_press(&press_label, event);
                     if event.button() == 1 {
                         let coords = event.position();
                         LAYER_DRAG_HOSTS.with(|hosts| {
@@ -665,6 +690,12 @@ mod linux {
                     let button1_held = event
                         .state()
                         .contains(gtk::gdk::ModifierType::BUTTON1_MASK);
+                    carry::pointer_known(&motion_label);
+                    if !button1_held {
+                        carry::release(&motion_label, None);
+                    } else if carry::motion(&motion_label, coords) {
+                        return gtk::glib::Propagation::Proceed;
+                    }
                     let active_exists = LAYER_DRAG_HOSTS.with(|hosts| {
                         hosts
                             .borrow()
@@ -696,6 +727,8 @@ mod linux {
                                 host.button1_down = false;
                             }
                         });
+                        carry::release(&release_label, Some(coords));
+                        carry::correct_release(&release_label, event);
                         if end_layer_drag(&release_label, Some(coords), false) {
                             return gtk::glib::Propagation::Stop;
                         }
@@ -710,6 +743,7 @@ mod linux {
                             host.button1_down = false;
                         }
                     });
+                    carry::release(&broken_label, None);
                     end_layer_drag(&broken_label, None, true);
                     gtk::glib::Propagation::Proceed
                 });
@@ -721,6 +755,39 @@ mod linux {
                 hosts.borrow_mut().entry(label).or_default().hooks_installed = true;
             });
         }
+    }
+
+    /// Gets ready to carry `window`, and `others` with it, for as long as the button pressed in it is
+    /// held. See `carry`.
+    pub fn begin_carry(
+        window: &WebviewWindow,
+        others: &[WebviewWindow],
+        config: super::LayerDragConfig,
+        orb: bool,
+    ) -> bool {
+        let label = window.label().to_string();
+        if !is_layer_window_label(&label) {
+            return false;
+        }
+        let pressed = LAYER_DRAG_HOSTS.with(|hosts| {
+            hosts
+                .borrow()
+                .get(&label)
+                .filter(|host| host.button1_down)
+                .and_then(|host| Some((host.last_press?, host.latest_motion?)))
+        });
+        let Some((press, latest)) = pressed else {
+            return false;
+        };
+        if carry::arm(window, others, config, press, orb).is_none() {
+            return false;
+        }
+        carry::motion(&label, latest);
+        true
+    }
+
+    pub fn land_carry(label: &str) {
+        carry::land_window(label);
     }
 
     pub fn begin_layer_drag(window: &WebviewWindow, config: super::LayerDragConfig) -> bool {
@@ -1193,6 +1260,7 @@ mod linux {
 
     pub fn forget_window(label: &str) {
         destroy_workflow_connectors(label);
+        carry::forget(label);
         LAYER_DRAG_HOSTS.with(|hosts| {
             if let Some(mut host) = hosts.borrow_mut().remove(label) {
                 if let Some(mut active) = host.active.take() {
@@ -1490,14 +1558,18 @@ mod linux {
         position_x: i32,
         position_y: i32,
     ) -> bool {
-        configure_layer(
+        let configured = configure_layer(
             window,
             show_over_fullscreen,
             monitor_id,
             Some(position_x),
             Some(position_y),
             &format!("lume-{}", window.label()),
-        )
+        );
+        if configured {
+            install_layer_drag_hooks(window);
+        }
+        configured
     }
 
     pub fn configure_workflow_editor(
@@ -1581,6 +1653,9 @@ mod linux {
             let pointer = application_pointer.cast::<gtk::ffi::GtkWindow>();
             if (api.is_layer_window)(pointer) == 0 {
                 return false;
+            }
+            if carry::holds(window.label(), (x, y)) {
+                return true;
             }
             if let Some(scale) = cached_layer_scale(window, monitor_id) {
                 (api.set_margin)(pointer, 0, (f64::from(x) / scale).round() as i32);
@@ -1728,6 +1803,9 @@ pub struct LayerDragConfig {
     pub min_y: i32,
     pub max_y: i32,
     pub monitor_id: Option<String>,
+    /// The closed Orb is carried; the open panel moves its own window.
+    #[serde(default)]
+    pub compact: bool,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -1942,6 +2020,9 @@ pub fn begin_layer_drag(window: &tauri::WebviewWindow, config: LayerDragConfig) 
         if linux::uses_x11_window_coordinates() {
             return linux::begin_x11_drag(window, config);
         }
+        if config.compact {
+            return linux::begin_carry(window, &[], config, true);
+        }
         linux::begin_layer_drag(window, config)
     }
     #[cfg(not(target_os = "linux"))]
@@ -1949,6 +2030,32 @@ pub fn begin_layer_drag(window: &tauri::WebviewWindow, config: LayerDragConfig) 
         let _ = (window, config);
         false
     }
+}
+
+/// Carries a terminal, and the ones joined to it, with the pointer. False where windows are not
+/// placed by Lume's own layer, and the page moves them itself.
+pub fn begin_terminal_carry(
+    window: &tauri::WebviewWindow,
+    others: &[tauri::WebviewWindow],
+    config: LayerDragConfig,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::begin_carry(window, others, config, false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (window, others, config);
+        false
+    }
+}
+
+/// The carried terminal was told where it lands.
+pub fn land_terminal_carry(label: &str) {
+    #[cfg(target_os = "linux")]
+    linux::land_carry(label);
+    #[cfg(not(target_os = "linux"))]
+    let _ = label;
 }
 
 #[derive(Clone, Copy, Debug)]

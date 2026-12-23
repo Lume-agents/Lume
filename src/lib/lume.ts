@@ -518,6 +518,7 @@ export interface OverlayLayerDragConfig {
   minY: number;
   maxY: number;
   monitorId?: string;
+  compact: boolean;
 }
 
 export async function beginOverlayLayerDrag(
@@ -534,6 +535,7 @@ export async function beginOverlayLayerDrag(
       minY: Math.round(config.minY),
       maxY: Math.round(config.maxY),
       monitorId: config.monitorId,
+      compact: config.compact,
     },
   });
 }
@@ -1137,6 +1139,11 @@ export async function loadTerminalDragSnapshot(
   label: string,
 ): Promise<{ pressed: boolean; x: number; y: number }> {
   return invoke("terminal_drag_snapshot", { label });
+}
+
+/** Has Lume carry this terminal, and the ones joined to it, with the pointer. False where the page moves it itself. */
+export async function beginTerminalCarry(label: string): Promise<boolean> {
+  return invoke<boolean>("begin_terminal_carry", { label });
 }
 
 export async function beginTerminalNativeDrag(label: string): Promise<void> {

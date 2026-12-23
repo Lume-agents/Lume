@@ -3933,6 +3933,27 @@ fn terminal_drag_snapshot(
 }
 
 #[tauri::command]
+async fn begin_terminal_carry(
+    app: AppHandle,
+    terminals: State<'_, terminal_windows::TerminalWindows>,
+    label: String,
+) -> Result<bool, String> {
+    let terminals = terminals.inner().clone();
+    let (completed, completion) = std::sync::mpsc::sync_channel(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = completed.send(terminals.begin_carry(&handle, &label));
+    })
+    .map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        completion.recv_timeout(std::time::Duration::from_secs(2))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|_| "O mini terminal não confirmou o início do arraste".to_string())?
+}
+
+#[tauri::command]
 fn begin_terminal_native_drag(
     app: AppHandle,
     terminals: State<'_, terminal_windows::TerminalWindows>,
@@ -5411,6 +5432,7 @@ pub fn run() {
             cancel_terminal_window_move,
             sync_terminal_window_position,
             terminal_drag_snapshot,
+            begin_terminal_carry,
             begin_terminal_native_drag,
             resize_terminal_window,
             begin_layered_terminal_resize,

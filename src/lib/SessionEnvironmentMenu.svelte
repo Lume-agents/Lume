@@ -71,7 +71,7 @@
 
   function positionMenu() {
     if (!trigger || !menu) return;
-    copyResolvedColorTokens(trigger, menu, ["raised", "text", "strong", "muted", "line", "accent", "subtle", "accent-soft"].map((token) => ({ source: `--workspace-${token}` })));
+    copyResolvedColorTokens(trigger, menu, ["raised", "text", "strong", "muted", "line", "accent", "subtle", "accent-soft", "menu-line", "menu-shade"].map((token) => ({ source: `--workspace-${token}` })));
     const rect = trigger.getBoundingClientRect();
     const width = Math.min(324, window.innerWidth - 24);
     const height = Math.min(menu.scrollHeight, window.innerHeight - 32, 390);
@@ -239,7 +239,7 @@
   .environment-trigger.compact { width: 24px; height: 24px; border-radius: 7px; background: var(--workspace-sidebar); }
   .environment-trigger:focus-visible { outline: 2px solid var(--workspace-accent); outline-offset: 3px; }
   .environment-count { position: absolute; top: -3px; right: -3px; min-width: 15px; height: 15px; padding: 0 3px; display: grid; place-items: center; border-radius: 8px; color: var(--workspace-on-accent); background: var(--workspace-accent); font-size: 10px; font-weight: 750; font-variant-numeric: tabular-nums; }
-  .environment-menu { position: fixed; z-index: 300; width: min(324px, calc(100vw - 24px)); padding: 8px; display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; border-radius: 14px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 14px 42px rgba(8, 18, 13, .22); font-family: inherit; outline: none; }
+  .environment-menu { position: fixed; z-index: 300; width: min(324px, calc(100vw - 24px)); padding: 8px; display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; border: 1px solid var(--workspace-menu-line, color-mix(in srgb, var(--workspace-strong) 24%, var(--workspace-raised))); border-radius: 14px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 14px 42px var(--workspace-menu-shade, rgba(8, 18, 13, .3)); font-family: inherit; outline: none; }
   .environment-menu header { display: flex; align-items: center; justify-content: space-between; padding: 4px 5px 9px; }
   .environment-menu header > strong { color: var(--workspace-strong); font-size: 12px; font-weight: 700; }
   .environment-menu button { border: 0; padding: 0; color: var(--workspace-muted); background: transparent; cursor: pointer; }

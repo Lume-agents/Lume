@@ -206,7 +206,7 @@
   .icon b { color: var(--workspace-accent); font-size: 10px; }
   .spinning :global(svg) { animation: spin 1s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  .menu { position: absolute; top: calc(100% + 5px); z-index: 40; max-height: 340px; padding: 4px; overflow: auto; display: grid; gap: 1px; border: 1px solid var(--workspace-line); border-radius: 10px; background: var(--workspace-raised, #262a28); background-clip: padding-box; box-shadow: 0 16px 38px rgba(12, 20, 16, .28); scrollbar-width: thin; }
+  .menu { position: absolute; top: calc(100% + 5px); z-index: 40; max-height: 340px; padding: 4px; overflow: auto; display: grid; gap: 1px; border: 1px solid var(--workspace-menu-line, var(--workspace-line)); border-radius: 10px; background: var(--workspace-raised, #262a28); background-clip: padding-box; box-shadow: 0 16px 38px var(--workspace-menu-shade, rgba(12, 20, 16, .28)); scrollbar-width: thin; }
   .menu.branches { left: 0; right: 0; }
   .menu.actions { right: 0; width: min(270px, 100%); }
   .menu-title { margin: 2px 6px 4px; color: var(--workspace-muted); font-size: 10px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; }

@@ -72,7 +72,7 @@
   .usage-ring circle.used { stroke: var(--workspace-accent); stroke-linecap: round; transition: stroke-dasharray 300ms ease; }
   .usage-ring.high circle.used { stroke: #c9963d; }
   .usage-bars path { stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
-  .usage-popover { position: absolute; z-index: 12; top: 36px; right: 0; width: 268px; padding: 12px 13px 10px; display: grid; gap: 10px; border: 1px solid var(--workspace-line); border-radius: 14px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 16px 40px rgba(8, 18, 13, .18); animation: usage-arrive 180ms cubic-bezier(.16, 1, .3, 1) both; }
+  .usage-popover { position: absolute; z-index: 12; top: 36px; right: 0; width: 268px; padding: 12px 13px 10px; display: grid; gap: 10px; border: 1px solid var(--workspace-menu-line, var(--workspace-line)); border-radius: 14px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 16px 40px var(--workspace-menu-shade, rgba(8, 18, 13, .18)); animation: usage-arrive 180ms cubic-bezier(.16, 1, .3, 1) both; }
   .usage-popover header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
   .usage-popover header strong { color: var(--workspace-strong); font-size: 12px; font-weight: 720; }
   .usage-popover header small { color: var(--workspace-muted); font-size: 10px; }

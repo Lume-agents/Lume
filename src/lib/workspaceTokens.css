@@ -21,6 +21,9 @@
     --workspace-user-line: var(--lume-user-line-light);
     --workspace-code: var(--lume-code-light);
     --workspace-scroll-thumb: var(--lume-scroll-light);
+    /* What opens over the chat has nearly the chat's own color: a firmer edge and a deeper shadow tell them apart. */
+    --workspace-menu-line: color-mix(in srgb, var(--workspace-strong) 24%, var(--workspace-raised));
+    --workspace-menu-shade: rgba(16, 28, 22, .24);
     --file-monochrome-filter: grayscale(1) brightness(0) contrast(.82);
     --file-monochrome-opacity: .78;
     --chat-small-font-size: 10px;
@@ -49,6 +52,7 @@
     --workspace-user-line: var(--lume-user-line-dark);
     --workspace-code: var(--lume-code-dark);
     --workspace-scroll-thumb: var(--lume-scroll-dark);
+    --workspace-menu-shade: rgba(0, 0, 0, .55);
     --file-monochrome-filter: grayscale(1) brightness(0) invert(.94) contrast(.9);
     --file-monochrome-opacity: .88;
 }

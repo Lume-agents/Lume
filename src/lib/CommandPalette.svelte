@@ -459,8 +459,8 @@
     flex-direction: column;
     overflow: hidden;
     border-radius: 18px;
-    border: 1px solid color-mix(in srgb, var(--workspace-line) 85%, rgba(255, 255, 255, 0.14));
-    background: color-mix(in srgb, var(--workspace-surface) 92%, transparent);
+    border: 1px solid var(--workspace-menu-line);
+    background: color-mix(in srgb, var(--workspace-raised) 94%, transparent);
     backdrop-filter: blur(22px) saturate(1.25);
     -webkit-backdrop-filter: blur(22px) saturate(1.25);
     box-shadow:

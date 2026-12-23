@@ -138,7 +138,7 @@
 
   function syncTheme() {
     if (!root || !popoverNode) return;
-    copyResolvedColorTokens(root, popoverNode, ["surface", "pane", "text", "muted", "line", "accent", "subtle"].map((token) => ({ source: `--picker-${token}` })));
+    copyResolvedColorTokens(root, popoverNode, ["surface", "pane", "text", "muted", "line", "accent", "subtle", "menu-line", "menu-shade"].map((token) => ({ source: `--picker-${token}` })));
   }
 
   function placePopover() {
@@ -247,14 +247,14 @@
 </div>
 
 <style>
-  .accent-color-picker { --picker-surface: var(--workspace-raised, var(--lume-raised-light)); --picker-pane: var(--workspace-pane, var(--lume-surface-light)); --picker-text: var(--workspace-strong, var(--lume-ink-strong-light)); --picker-muted: var(--workspace-muted, var(--lume-ink-muted-light)); --picker-line: var(--workspace-line, var(--lume-line-light)); --picker-accent: var(--workspace-accent, var(--lume-accent-strong)); --picker-subtle: var(--workspace-subtle, var(--lume-subtle-light)); position: relative; flex: 0 0 auto; }
+  .accent-color-picker { --picker-surface: var(--workspace-raised, var(--lume-raised-light)); --picker-pane: var(--workspace-pane, var(--lume-surface-light)); --picker-text: var(--workspace-strong, var(--lume-ink-strong-light)); --picker-muted: var(--workspace-muted, var(--lume-ink-muted-light)); --picker-menu-line: var(--workspace-menu-line, var(--picker-line)); --picker-menu-shade: var(--workspace-menu-shade, rgba(12, 20, 16, .22)); --picker-line: var(--workspace-line, var(--lume-line-light)); --picker-accent: var(--workspace-accent, var(--lume-accent-strong)); --picker-subtle: var(--workspace-subtle, var(--lume-subtle-light)); position: relative; flex: 0 0 auto; }
   :global(.overlay-shell.dark) .accent-color-picker, :global(.terminal-window.dark) .accent-color-picker, :global(.bridge-window.dark) .accent-color-picker { --picker-surface: var(--lume-raised-dark); --picker-pane: var(--lume-surface-dark); --picker-text: var(--lume-ink-strong-dark); --picker-muted: var(--lume-ink-muted-dark); --picker-line: var(--lume-line-dark); --picker-accent: var(--lume-accent); --picker-subtle: var(--lume-subtle-dark); }
   .checkerboard { background-color: var(--picker-pane); background-image: linear-gradient(45deg, color-mix(in srgb, var(--picker-text) 10%, transparent) 25%, transparent 25%), linear-gradient(-45deg, color-mix(in srgb, var(--picker-text) 10%, transparent) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, color-mix(in srgb, var(--picker-text) 10%, transparent) 75%), linear-gradient(-45deg, transparent 75%, color-mix(in srgb, var(--picker-text) 10%, transparent) 75%); background-position: 0 0, 0 4px, 4px -4px, -4px 0; background-size: 8px 8px; }
   .color-trigger { width: 35px; height: 29px; padding: 3px; display: grid; place-items: stretch; border: 1px solid var(--picker-line); border-radius: 8px; cursor: pointer; }
   .color-trigger span { border-radius: 5px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--picker-text) 13%, transparent); }
   .color-trigger:hover, .color-trigger.open { border-color: color-mix(in srgb, var(--picker-accent) 48%, var(--picker-line)); }
   .color-trigger:focus-visible { outline: 2px solid color-mix(in srgb, var(--picker-accent) 45%, transparent); outline-offset: 2px; }
-  .color-popover { position: fixed; z-index: 1001; width: min(270px, calc(100vw - 16px)); box-sizing: border-box; padding: 12px; display: grid; gap: 10px; border: 1px solid var(--picker-line); border-radius: 14px; color: var(--picker-text); background: var(--picker-surface); box-shadow: 0 18px 48px rgba(7, 17, 12, .22); }
+  .color-popover { position: fixed; z-index: 1001; width: min(270px, calc(100vw - 16px)); box-sizing: border-box; padding: 12px; display: grid; gap: 10px; border: 1px solid var(--picker-menu-line); border-radius: 14px; color: var(--picker-text); background: var(--picker-surface); box-shadow: 0 18px 48px var(--picker-menu-shade); }
   .color-popover header { display: flex; align-items: center; gap: 8px; }
   .color-popover header strong { min-width: 0; flex: 1; font-size: 10px; }
   .color-popover header button { width: 27px; height: 27px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 7px; color: var(--picker-muted); background: transparent; cursor: pointer; }

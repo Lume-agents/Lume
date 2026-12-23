@@ -582,7 +582,7 @@
       const root = anchorElement.closest<HTMLElement>(".workspace");
       if (root) {
         const styles = getComputedStyle(root);
-        copyResolvedColorTokens(root, node, ["raised", "text", "strong", "muted", "line", "subtle", "accent", "accent-soft"].map((token) => ({ source: `--workspace-${token}` })));
+        copyResolvedColorTokens(root, node, ["raised", "text", "strong", "muted", "line", "subtle", "accent", "accent-soft", "menu-line", "menu-shade"].map((token) => ({ source: `--workspace-${token}` })));
         node.style.fontFamily = styles.fontFamily;
       }
     };
@@ -4744,6 +4744,9 @@
     --workspace-user-line: var(--lume-user-line-light);
     --workspace-code: var(--lume-code-light);
     --workspace-scroll-thumb: var(--lume-scroll-light);
+    /* What opens over the chat has nearly the chat's own color: a firmer edge and a deeper shadow tell them apart. */
+    --workspace-menu-line: color-mix(in srgb, var(--workspace-strong) 24%, var(--workspace-raised));
+    --workspace-menu-shade: rgba(16, 28, 22, .24);
     --file-monochrome-filter: grayscale(1) brightness(0) contrast(.82);
     --file-monochrome-opacity: .78;
     --chat-small-font-size: 10px;
@@ -4784,6 +4787,7 @@
     --workspace-user-line: var(--lume-user-line-dark);
     --workspace-code: var(--lume-code-dark);
     --workspace-scroll-thumb: var(--lume-scroll-dark);
+    --workspace-menu-shade: rgba(0, 0, 0, .55);
     --file-monochrome-filter: grayscale(1) brightness(0) invert(.94) contrast(.9);
     --file-monochrome-opacity: .88;
     --workspace-lift: 0 12px 34px rgba(0, 0, 0, .28);
@@ -4800,9 +4804,10 @@
   .workspace[data-panels="floating"] .sidebar { border: 1px solid var(--workspace-line); border-radius: 18px; box-shadow: var(--workspace-lift); }
   .workspace[data-panels="floating"] .sidebar > * { width: calc(var(--sidebar-open) - 2px); }
   .workspace[data-panels="floating"].sidebar-collapsed .sidebar > * { width: 54px; }
-  .workspace[data-panels="floating"] .inspector-shell { border-radius: 18px; }
+  .workspace[data-panels="floating"] .inspector-shell { margin-left: 10px; border-radius: 18px; }
+  .workspace[data-panels="floating"] .review-shell.open { border: 1px solid var(--workspace-line); border-radius: 18px; }
+  .workspace[data-panels="floating"] .workspace-stage.review-open:not(.review-wide) .review-shell { margin-left: 10px; }
   .workspace[data-panels="floating"] .workspace-stage { overflow: visible; }
-  .workspace[data-panels="floating"] .workspace-stage.inspector-open { grid-template-columns: minmax(0, 1fr) clamp(270px, 23vw, 350px) 0px; }
   .workspace-scenery { position: absolute; z-index: -1; inset: 0; overflow: hidden; pointer-events: none; }
   ::selection { color: var(--workspace-strong); background: var(--workspace-accent-soft); }
   button, input { font: inherit; }
@@ -4945,7 +4950,7 @@
   .session-launcher > button:active { transform: scale(.94); }
   .session-launcher > button :global(svg) { transition: transform 180ms cubic-bezier(.16, 1, .3, 1); }
   .session-launcher > button.active :global(svg) { transform: rotate(45deg); }
-  .session-launcher-popover { position: fixed; z-index: 1000; box-sizing: border-box; padding: 10px; overflow-y: auto; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 18px 46px rgba(8, 18, 13, .22); }
+  .session-launcher-popover { position: fixed; z-index: 1000; box-sizing: border-box; padding: 10px; overflow-y: auto; border: 1px solid var(--workspace-menu-line, var(--workspace-line)); border-radius: 13px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 18px 46px var(--workspace-menu-shade, rgba(8, 18, 13, .22)); }
   .session-launcher-popover > strong { display: block; margin: 1px 3px 9px; color: var(--workspace-strong); font-size: 10px; }
   .launcher-agent { border-top: 1px solid var(--workspace-line); }
   .launcher-agent-row { min-height: 44px; display: flex; align-items: center; gap: 5px; }
@@ -5118,7 +5123,7 @@
   .session-skeleton .lume-skel { animation-delay: var(--skel-delay, 0ms); }
   .session-skeleton-avatar { width: 34px; height: 34px; flex: 0 0 auto; border-radius: 10px; }
   .session-skeleton-copy { flex: 1; min-width: 0; padding-top: 2px; display: grid; gap: 6px; }
-  .session-context-menu { position: fixed; z-index: 29; width: min(214px, calc(100vw - 16px)); max-height: calc(100vh - 16px); box-sizing: border-box; padding: 8px; display: grid; gap: 7px; overflow-y: auto; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 14px 40px rgba(6, 19, 11, .22); animation: session-menu-in 150ms var(--lume-ease-apple) both; }
+  .session-context-menu { position: fixed; z-index: 29; width: min(214px, calc(100vw - 16px)); max-height: calc(100vh - 16px); box-sizing: border-box; padding: 8px; display: grid; gap: 7px; overflow-y: auto; border: 1px solid var(--workspace-menu-line, var(--workspace-line)); border-radius: 13px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 92%, transparent); backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 14px 40px var(--workspace-menu-shade, rgba(6, 19, 11, .22)); animation: session-menu-in 150ms var(--lume-ease-apple) both; }
   .session-context-menu > strong { padding: 3px 5px 5px; overflow: hidden; color: var(--workspace-strong); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
   .session-context-menu p { margin: 0; padding: 0 5px; color: var(--workspace-muted); font-size: 10px; line-height: 1.5; }
   .session-context-rename { display: grid; gap: 7px; }

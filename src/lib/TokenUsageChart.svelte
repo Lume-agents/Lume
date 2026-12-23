@@ -187,7 +187,7 @@
   .token-graph .graph-cursor { fill: none; stroke: color-mix(in srgb, var(--workspace-accent) 40%, transparent); stroke-width: 1; stroke-dasharray: 2 3; }
   .token-graph.loading { animation: token-pulse 1.2s ease-in-out infinite alternate; }
   /* The tooltip sits above the prompt and slides inward at the edges so it stays over the chart. */
-  .token-tip { position: absolute; z-index: 20; bottom: auto; min-width: max-content; padding: 6px 9px; display: grid; gap: 2px; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 10px 26px rgba(8, 18, 13, .18); font-size: 10px; line-height: 1.35; pointer-events: none; transform: translate(-50%, calc(-100% - 9px)); }
+  .token-tip { position: absolute; z-index: 20; bottom: auto; min-width: max-content; padding: 6px 9px; display: grid; gap: 2px; border: 1px solid var(--workspace-menu-line, var(--workspace-line)); border-radius: 9px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 10px 26px var(--workspace-menu-shade, rgba(8, 18, 13, .18)); font-size: 10px; line-height: 1.35; pointer-events: none; transform: translate(-50%, calc(-100% - 9px)); }
   .token-tip.edge-left { transform: translate(-14px, calc(-100% - 9px)); }
   .token-tip.edge-right { transform: translate(calc(-100% + 14px), calc(-100% - 9px)); }
   .token-tip strong { color: var(--workspace-strong); font-size: 11px; font-weight: 750; font-variant-numeric: tabular-nums; }

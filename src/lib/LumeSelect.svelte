@@ -47,7 +47,7 @@
 
   function syncFloatingTheme() {
     if (!root || !menuNode) return;
-    copyResolvedColorTokens(root, menuNode, ["surface", "text", "muted", "line", "accent", "hover", "active"].map((token) => ({ source: `--select-${token}` })));
+    copyResolvedColorTokens(root, menuNode, ["surface", "text", "muted", "line", "accent", "hover", "active", "menu-line", "menu-shade"].map((token) => ({ source: `--select-${token}` })));
     menuNode.style.setProperty("--select-font", getComputedStyle(root).getPropertyValue("--select-font"));
   }
 
@@ -197,7 +197,7 @@
 </div>
 
 <style>
-  .lume-select { --select-surface: var(--workspace-raised, var(--dropdown-surface, var(--lume-raised-light))); --select-text: var(--workspace-text, var(--dropdown-text, var(--lume-ink-light))); --select-muted: var(--workspace-muted, var(--dropdown-muted, var(--lume-ink-muted-light))); --select-line: var(--workspace-line, var(--dropdown-line, var(--lume-line-light))); --select-accent: var(--workspace-accent, var(--dropdown-accent, var(--lume-accent-strong))); --select-hover: var(--workspace-subtle, var(--dropdown-hover, var(--lume-subtle-light))); --select-active: var(--workspace-accent-soft, var(--lume-accent-soft-light)); position: relative; min-width: 0; flex: 0 1 auto; }
+  .lume-select { --select-surface: var(--workspace-raised, var(--dropdown-surface, var(--lume-raised-light))); --select-text: var(--workspace-text, var(--dropdown-text, var(--lume-ink-light))); --select-muted: var(--workspace-muted, var(--dropdown-muted, var(--lume-ink-muted-light))); --select-menu-line: var(--workspace-menu-line, var(--select-line)); --select-menu-shade: var(--workspace-menu-shade, rgba(12, 20, 16, .22)); --select-line: var(--workspace-line, var(--dropdown-line, var(--lume-line-light))); --select-accent: var(--workspace-accent, var(--dropdown-accent, var(--lume-accent-strong))); --select-hover: var(--workspace-subtle, var(--dropdown-hover, var(--lume-subtle-light))); --select-active: var(--workspace-accent-soft, var(--lume-accent-soft-light)); position: relative; min-width: 0; flex: 0 1 auto; }
   :global(.overlay-shell.dark) .lume-select,
   :global(.workspace.dark) .lume-select,
   :global(.terminal-window.dark) .lume-select,
@@ -214,7 +214,7 @@
   .select-chevron { min-width: 13px; display: grid; place-items: center; flex: 0 0 auto; color: var(--select-muted); transition: transform 160ms cubic-bezier(.16, 1, .3, 1); }
   .lume-select-trigger.open > .select-chevron { transform: rotate(180deg); }
   .lume-select-trigger:focus-visible { outline: 2px solid color-mix(in srgb, var(--select-accent) 45%, transparent); outline-offset: 2px; }
-  .lume-select-menu { position: fixed; z-index: 260; padding: 5px; display: grid; gap: 2px; overflow-y: auto; isolation: isolate; contain: paint; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--select-line) transparent; border: 1px solid var(--select-line); border-radius: 11px; color: var(--select-text); background: var(--select-surface); background-clip: padding-box; box-shadow: 0 16px 38px rgba(12, 20, 16, .19); }
+  .lume-select-menu { position: fixed; z-index: 260; padding: 5px; display: grid; gap: 2px; overflow-y: auto; isolation: isolate; contain: paint; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--select-line) transparent; border: 1px solid var(--select-menu-line); border-radius: 11px; color: var(--select-text); background: var(--select-surface); background-clip: padding-box; box-shadow: 0 16px 38px var(--select-menu-shade); }
   .lume-select-menu > button { width: 100%; min-height: 34px; padding: 5px 7px; display: flex; align-items: center; gap: 6px; border: 0; border-radius: 8px; color: var(--select-text); background: transparent; cursor: pointer; text-align: left; }
   .lume-select-menu > button:hover,
   .lume-select-menu > button.focused { background: var(--select-hover); }

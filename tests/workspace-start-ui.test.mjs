@@ -8,7 +8,7 @@ function fixture() {
   localStorage.setItem("lume:workflow-board:open", "false");
   const callbacks = new Map(), listeners = new Map(), now = Date.now();
   let nextId = 1;
-  const fake = window.__fixture = { sessions: [], asked: [], picked: "/fixture/loja" };
+  const fake = window.__fixture = { sessions: [], asked: [], picked: "/fixture/loja", dark: true };
   const say = (id, kind, offset, detail, title = kind) => ({ id, kind, title, detail, status: "completed", createdAt: now - offset, files: [], attachments: [] });
   fake.open = () => fake.sessions.push({
     id: "one", nativeSessionId: "native-one", sessionName: "Loja", agent: "claude_code", agentLabel: "Claude Code", project: "loja", workingDirectory: "/fixture/loja",
@@ -33,7 +33,7 @@ function fixture() {
       if (command === "integration_statuses") return [agent("codex", "Codex"), agent("claude", "Claude Code"), agent("grok", "Grok", false)];
       if (command === "plugin:dialog|open") return fake.picked;
       if (command === "launch_session") { fake.open(); setTimeout(() => fake.emit("lume://sessions-changed", {}), 50); return; }
-      if (command === "get_preferences") return { ...structuredClone(window.__defaults), language: "pt-BR", darkMode: true };
+      if (command === "get_preferences") return { ...structuredClone(window.__defaults), language: "pt-BR", panelStyle: "floating", darkMode: fake.dark };
       if (command === "get_hub_snapshot") return { protocolVersion: 1, desktopVersion: "1.0.0", generatedAt: Date.now(), features: [], sessions: structuredClone(fake.sessions), internalServices: [], workflowGroups: [], workflowHistory: [] };
       if (command === "list_sessions") return structuredClone(fake.sessions);
       if (command === "get_hub_session") return structuredClone(fake.sessions[0] ?? null);
@@ -55,7 +55,7 @@ await onPage({
   name: "workspace-start", fixture, ready: "document.querySelector('.workspace-start .start-new')", viewport: { width: 1200, height: 760 },
   entry: 'import "./src/app.css"; import { mount } from "svelte"; import Workspace from "./src/lib/WorkspaceWindow.svelte"; import { defaultPreferences } from "./src/lib/lume"; window.__defaults = defaultPreferences; mount(Workspace, { target: document.getElementById("app") });',
   define: { "import.meta.env": '{"DEV":true}' },
-}, async ({ evaluate, wait, screenshot }) => {
+}, async ({ call, evaluate, wait, screenshot }) => {
   const asked = (command) => evaluate(`window.__fixture.asked.filter(([name]) => name === ${JSON.stringify(command)}).map(([, args]) => args)`);
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}).innerText.replace(/\\s+/g, " ").trim()`);
 
@@ -92,5 +92,68 @@ await onPage({
   await evaluate("document.querySelector('.peer-message button').click()");
   await wait("document.querySelector('.peer-message .body strong')?.textContent === 'só o total'");
   await screenshot("peer-message");
+
+  // Floating panels are loose cards: none touches the chat, and closed ones leave no empty strip beside it.
+  const gap = (panel) => evaluate(`document.querySelector(".${panel}").getBoundingClientRect().left - document.querySelector(".workbench").getBoundingClientRect().right`);
+  const stageLeft = () => evaluate("Math.round(document.querySelector('.workspace-stage').getBoundingClientRect().right - document.querySelector('.workbench').getBoundingClientRect().right)");
+  const settle = () => evaluate("new Promise((done) => setTimeout(done, 600))");
+  await settle();
+  assert.equal(await gap("inspector-shell"), 10);
+  await screenshot("floating");
+  await evaluate("document.querySelector('.inspector-button').click()");
+  await settle();
+  assert.equal(await stageLeft(), 0);
+  await call("Emulation.setDeviceMetricsOverride", { width: 1000, height: 760, deviceScaleFactor: 1, mobile: false });
+  await evaluate("document.querySelector('.inspector-button').click()");
+  await settle();
+  assert.equal(await stageLeft(), 0, "in a narrow window the inspector opens over the chat");
+  await screenshot("floating-narrow");
+  await call("Emulation.setDeviceMetricsOverride", { width: 1400, height: 760, deviceScaleFactor: 1, mobile: false });
+  await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true }))");
+  const review = "[...document.querySelectorAll('.palette-row')].find((row) => row.innerText.includes('Abrir Central de Revisão'))";
+  await wait(review);
+  await settle();
+  await screenshot("palette");
+  await evaluate(`${review}.click()`);
+  await wait("document.querySelector('.review-center')");
+  await settle();
+  assert.equal(await gap("review-shell"), 10);
+  await screenshot("floating-review");
+
+  // What opens over the chat has an edge that tells it from the chat, by night and by day.
+  await evaluate(`(() => {
+    const { sessions, emit } = window.__fixture;
+    sessions[0].activities.push({ id: "s1", kind: "shell", title: "npm run dev", detail: "npm run dev", status: "running", createdAt: Date.now(), files: [], attachments: [] });
+    sessions[0].updatedAt++;
+    emit("lume://sessions-changed", {});
+  })()`);
+  await wait("document.querySelector('.session-pane .environment-trigger')");
+  const edge = (menu) => evaluate(`(() => {
+    const context = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+    const style = getComputedStyle(document.querySelector("${menu}"));
+    const page = getComputedStyle(document.querySelector(".workspace")).getPropertyValue("--workspace-raised");
+    const light = (...colors) => {
+      for (const color of colors) { context.fillStyle = color; context.fillRect(0, 0, 1, 1); }
+      const [red, green, blue] = [...context.getImageData(0, 0, 1, 1).data].map((channel) => (channel / 255) ** 2.2);
+      return .2126 * red + .7152 * green + .0722 * blue + .05;
+    };
+    const pair = [light(page, style.borderTopColor), light(page)];
+    return style.borderTopStyle === "solid" ? Math.max(...pair) / Math.min(...pair) : 0;
+  })()`);
+  const menus = [[".session-pane .environment-trigger", ".environment-menu"], [".plus-button", ".plus-menu"], [".permission-trigger", ".permission-menu"], [".model-trigger:not(.permission-trigger)", ".agent-controls-popover"]];
+  for (const dark of [true, false]) {
+    await evaluate(`window.__fixture.dark = ${dark}; window.__fixture.emit("lume://preferences-changed", { ...structuredClone(window.__defaults), language: "pt-BR", panelStyle: "floating", darkMode: ${dark} })`);
+    await wait(`document.querySelector(".workspace").classList.contains("dark") === ${dark}`);
+    for (const [trigger, menu] of menus) {
+      await evaluate(`document.querySelector(${JSON.stringify(trigger)}).click()`);
+      await wait(`document.querySelector("${menu}")`);
+      await settle();
+      const contrast = await edge(menu);
+      assert.ok(contrast >= 1.4, `${menu}, ${dark ? "dark" : "light"}: ${contrast.toFixed(2)}`);
+      await screenshot(`menu${menu.replace(".", "-")}-${dark ? "dark" : "light"}`);
+      await evaluate(`document.querySelector(${JSON.stringify(trigger)}).click()`);
+      await wait(`!document.querySelector("${menu}")`);
+    }
+  }
 });
 console.log("Workspace start page and peer message browser checks passed.");

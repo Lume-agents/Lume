@@ -13,7 +13,7 @@
   import { mcpActivityInfo, mcpRunChips } from "$lib/mcpEvents";
   import { gitActivityInfo } from "$lib/gitEvents";
   import FileTypeIcon from "$lib/FileTypeIcon.svelte";
-  import { displayFileChangePath, fileChangeKind, isPreviewableImage, normalizeFileChangePath } from "$lib/fileChanges";
+  import { displayFileChangePath, fileChangeKind, groupFilesByFolder, isPreviewableImage, normalizeFileChangePath } from "$lib/fileChanges";
   import ChangedImagePreview from "$lib/ChangedImagePreview.svelte";
   import { parseReviewDiff } from "$lib/reviewDiffs";
   import LumeIcon from "$lib/LumeIcon.svelte";
@@ -43,12 +43,18 @@
   ));
   let visibleActivityLimit = $state(40);
   const hiddenActivityCount = $derived(Math.max(0, activities.length - visibleActivityLimit));
-  const visibleActivities = $derived(
-    hiddenActivityCount > 0 ? activities.slice(-visibleActivityLimit) : activities,
-  );
-  const visibleRuns: ActivityRun[] = $derived(plain
-    ? groupConsecutiveTraceActivities(visibleActivities)
-    : visibleActivities.map((activity: SessionActivity) => ({ id: activity.id, category: activity.kind === "analysis" ? "analysis" : activityCategory(activity), activities: [activity] })));
+  const visibleRuns: ActivityRun[] = $derived.by(() => {
+    const runs: ActivityRun[] = plain
+      ? groupConsecutiveTraceActivities(activities)
+      : activities.map((activity: SessionActivity) => ({ id: activity.id, category: activity.kind === "analysis" ? "analysis" : activityCategory(activity), activities: [activity] }));
+    // Cut after grouping: a run that starts among the hidden events keeps its id, so new events do not draw it anew.
+    let hidden = hiddenActivityCount;
+    return runs.flatMap((run) => {
+      const skipped = Math.min(hidden, run.activities.length);
+      hidden -= skipped;
+      return skipped === run.activities.length ? [] : [skipped ? { ...run, activities: run.activities.slice(skipped) } : run];
+    });
+  });
   // From the first event on, so the rail is already there when the next one arrives.
   const hasTimeline = $derived(visibleRuns.length > 0);
   let expanded = $state(true);
@@ -97,6 +103,22 @@
       : [...collapsedFileRuns, id];
   }
 
+  /**
+   * The files of a run as the rows of a tree: a folder, the files it shares, and files on their own. The rows stay
+   * in one list so a file already on screen keeps its row when a second one of its folder arrives.
+   */
+  function fileTreeRows(paths: string[]) {
+    const groups = groupFilesByFolder(paths, (path) => normalizeFileChangePath(path, workingDirectory), workingDirectory ? [workingDirectory] : []);
+    return groups.flatMap(({ key, folder, files }, index) => {
+      /** Another branch follows, so the main rail goes on. */
+      const more = index < groups.length - 1;
+      return [
+        ...(folder ? [{ key, folder, path: "", name: "", nested: false, last: false, more }] : []),
+        ...files.map(({ file, name }, position) => ({ key: file, folder: "", path: file, name, nested: Boolean(folder), last: position === files.length - 1, more })),
+      ];
+    });
+  }
+
   /** What the floating card of an edited file shows: its own diff lines, or the raw detail when it is not a diff. */
   function fileCard(detail: string) {
     const lines = detail && /^(?:diff --git |--- |\*\*\* (?:Update|Add|Delete) File:)/m.test(detail) ? parseReviewDiff(detail).filter((line) => line.kind !== "meta") : [];
@@ -143,7 +165,7 @@
     if (!isWorking) return true;
     const at = firstSeen.get(id);
     if (at === undefined) { firstSeen.set(id, Date.now()); return false; }
-    return Date.now() - at > 500;
+    return Date.now() - at > 700;
   }
 
   function runStatus(run: ActivityRun) {
@@ -208,49 +230,60 @@
             {#if !collapsedFileRuns.includes(run.id)}
               <div class="file-tree" in:slide={{ duration: motionDuration(190), easing: cubicOut }} out:slide={{ duration: motionDuration(130), easing: cubicOut }}>
                 <div class="file-tree-files" role="list">
-                  {#each runFiles as path, fileIndex (path)}
-                    {@const detail = activityRunFileDetail(run, path)}
-                    {@const fileKey = `${run.id}:${path}`}
-                    {@const editRun = run.category === "edit"}
-                    {@const card = editRun ? fileCard(detail) : { lines: [], added: 0, removed: 0 }}
-                    {@const shownPath = normalizeFileChangePath(path, workingDirectory)}
-                    {@const changeKind = editRun ? fileChangeKind(detail) : "edited"}
-                    {@const image = editRun && isPreviewableImage(path)}
-                    {@const opens = image || Boolean(detail) || (editRun && Boolean(onOpenReview))}
-                    <div class:selected={selectedFileKey === fileKey} class="file-node" role="listitem" data-file-key={fileKey} style={`--file-delay: ${Math.min(fileIndex, 6) * 30}ms`}>
-                      <button class="file-node-trigger" type="button" title={shownPath} disabled={!opens} aria-expanded={opens ? selectedFileKey === fileKey : undefined} onclick={(event) => openFileCard(event, fileKey)}>
-                        <span class="file-node-action">{run.category === "read" ? tr("Read", "Leu") : changeKind === "created" ? tr("Created", "Criou") : changeKind === "deleted" ? tr("Removed", "Removeu") : tr("Edited", "Editou")}</span>
-                        <FileTypeIcon {path} />
-                        <span class="file-node-name">{displayFileChangePath(shownPath, workingDirectory ? [workingDirectory] : [])}</span>
-                        {#if card.added || card.removed}<span class="file-node-stats"><b class="added"><RollingNumber value={card.added} prefix="+" /></b><b class="removed"><RollingNumber value={card.removed} prefix="−" /></b></span>{/if}
-                      </button>
-                      {#if opens && selectedFileKey === fileKey}
-                        <div class:above={fileCardAbove} class="file-card" style:--file-card-max-height={`${fileCardMaxHeight}px`} role="dialog" aria-label={path} in:fly={{ y: -4, duration: motionDuration(150), easing: cubicOut }} out:fade={{ duration: motionDuration(90) }}>
-                          <header>
-                            <FileTypeIcon {path} />
-                            <strong title={path}>{shownPath}</strong>
-                            {#if card.added || card.removed}<span class="file-card-stats"><b class="added"><RollingNumber value={card.added} prefix="+" /></b><b class="removed"><RollingNumber value={card.removed} prefix="−" /></b></span>{/if}
-                            <button class="file-card-close" type="button" aria-label={tr("Close", "Fechar")} onclick={() => (selectedFileKey = "")}><LumeIcon name="close" size={12} /></button>
-                          </header>
-                          {#if image}
-                            <ChangedImagePreview {path} name={displayFileChangePath(shownPath, workingDirectory ? [workingDirectory] : [])} kind={changeKind} {language} />
-                          {:else if card.lines.length}
-                            <div class="file-card-diff">
-                              {#each card.lines as line, lineIndex (lineIndex)}
-                                <div class="diff-line kind-{line.kind}"><span class="num">{line.kind === "hunk" ? "" : line.newLine ?? line.oldLine ?? ""}</span><code>{line.kind === "hunk" ? line.content : `${line.kind === "added" ? "+" : line.kind === "removed" ? "−" : " "}${line.content}`}</code></div>
-                              {/each}
-                            </div>
-                          {:else if detail}
-                            <pre>{detail}</pre>
-                          {:else}
-                            <p class="file-card-empty">{tr("No diff was recorded for this change.", "Nenhum diff foi registrado para esta alteração.")}</p>
+                  {#each fileTreeRows(runFiles) as row, fileIndex (row.key)}
+                    {#if row.folder}
+                      <div class:more={row.more} class:settled={settled(`${run.id}:${row.key}`)} class="file-node folder-node" role="listitem" style={`--file-delay: ${Math.min(fileIndex, 6) * 30}ms`}>
+                        <span class="folder-node-name" title={row.folder}><LumeIcon name="folder" size={13} /><span><bdi>{row.folder}</bdi></span></span>
+                      </div>
+                    {:else}
+                      {@const path = row.path}
+                      {@const detail = activityRunFileDetail(run, path)}
+                      {@const fileKey = `${run.id}:${path}`}
+                      {@const editRun = run.category === "edit"}
+                      {@const card = editRun ? fileCard(detail) : { lines: [], added: 0, removed: 0 }}
+                      {@const shownPath = normalizeFileChangePath(path, workingDirectory)}
+                      {@const changeKind = editRun ? fileChangeKind(detail) : "edited"}
+                      {@const image = editRun && isPreviewableImage(path)}
+                      {@const opens = image || Boolean(detail) || (editRun && Boolean(onOpenReview))}
+                      <div class:selected={selectedFileKey === fileKey} class:nested={row.nested} class:last={row.last} class:more={row.more} class:settled={settled(fileKey)} class="file-node" role="listitem" data-file-key={fileKey} style={`--file-delay: ${Math.min(fileIndex, 6) * 30}ms`}>
+                        {#if row.nested}<i class="outer-rail" aria-hidden="true"></i>{/if}
+                        <button class="file-node-trigger" type="button" title={shownPath} disabled={!opens} aria-expanded={opens ? selectedFileKey === fileKey : undefined} onclick={(event) => openFileCard(event, fileKey)}>
+                          <span class="file-node-action">{run.category === "read" ? tr("Read", "Leu") : changeKind === "created" ? tr("Created", "Criou") : changeKind === "deleted" ? tr("Removed", "Removeu") : tr("Edited", "Editou")}</span>
+                          <FileTypeIcon {path} />
+                          <span class="file-node-name">{row.name}</span>
+                          {#if card.added || card.removed}
+                            {@const arriving = !settled(`${fileKey}:stats`)}
+                            <span class:arriving class="file-node-stats"><b class="added"><RollingNumber value={card.added} prefix="+" {arriving} /></b><b class="removed"><RollingNumber value={card.removed} prefix="−" {arriving} /></b></span>
                           {/if}
-                          {#if editRun && onOpenReview && !image}
-                            <footer><button type="button" onclick={() => { selectedFileKey = ""; onOpenReview?.(path); }}><LumeIcon name="diff" size={13} />{tr("Open in review center", "Abrir na central de revisão")}</button></footer>
-                          {/if}
-                        </div>
-                      {/if}
-                    </div>
+                        </button>
+                        {#if opens && selectedFileKey === fileKey}
+                          <div class:above={fileCardAbove} class="file-card" style:--file-card-max-height={`${fileCardMaxHeight}px`} role="dialog" aria-label={path} in:fly={{ y: -4, duration: motionDuration(150), easing: cubicOut }} out:fade={{ duration: motionDuration(90) }}>
+                            <header>
+                              <FileTypeIcon {path} />
+                              <strong title={path}>{shownPath}</strong>
+                              {#if card.added || card.removed}<span class="file-card-stats"><b class="added"><RollingNumber value={card.added} prefix="+" /></b><b class="removed"><RollingNumber value={card.removed} prefix="−" /></b></span>{/if}
+                              <button class="file-card-close" type="button" aria-label={tr("Close", "Fechar")} onclick={() => (selectedFileKey = "")}><LumeIcon name="close" size={12} /></button>
+                            </header>
+                            {#if image}
+                              <ChangedImagePreview {path} name={displayFileChangePath(shownPath, workingDirectory ? [workingDirectory] : [])} kind={changeKind} {language} />
+                            {:else if card.lines.length}
+                              <div class="file-card-diff">
+                                {#each card.lines as line, lineIndex (lineIndex)}
+                                  <div class="diff-line kind-{line.kind}"><span class="num">{line.kind === "hunk" ? "" : line.newLine ?? line.oldLine ?? ""}</span><code>{line.kind === "hunk" ? line.content : `${line.kind === "added" ? "+" : line.kind === "removed" ? "−" : " "}${line.content}`}</code></div>
+                                {/each}
+                              </div>
+                            {:else if detail}
+                              <pre>{detail}</pre>
+                            {:else}
+                              <p class="file-card-empty">{tr("No diff was recorded for this change.", "Nenhum diff foi registrado para esta alteração.")}</p>
+                            {/if}
+                            {#if editRun && onOpenReview && !image}
+                              <footer><button type="button" onclick={() => { selectedFileKey = ""; onOpenReview?.(path); }}><LumeIcon name="diff" size={13} />{tr("Open in review center", "Abrir na central de revisão")}</button></footer>
+                            {/if}
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
                   {/each}
                 </div>
               </div>
@@ -442,8 +475,19 @@
   .file-tree-files { min-width: 0; display: grid; gap: 1px; }
   .file-node { position: relative; min-width: 0; padding-left: 10px; color: var(--workspace-muted, #61736a); animation: file-node-arrive 280ms cubic-bezier(.16, 1, .3, 1) both; animation-delay: calc(var(--step-delay, 0ms) + 90ms + var(--file-delay, 0ms)); }
   .file-node::before { position: absolute; top: 0; left: -17px; width: 20px; height: 50%; border-bottom: 1px solid color-mix(in srgb, var(--workspace-accent, #428066) 23%, transparent); border-left: 1px solid color-mix(in srgb, var(--workspace-accent, #428066) 23%, transparent); border-bottom-left-radius: 6px; content: ""; }
-  .has-timeline .file-node:not(:last-child)::after, .has-timeline .file-tree-row:not(:last-child) .file-node:last-child::after { position: absolute; top: calc(50% - 6px); bottom: -1px; left: -17px; width: 1px; background: var(--activity-rail-color); content: ""; pointer-events: none; }
-  .has-timeline .file-tree-row:not(:last-child) .file-node:last-child::after { bottom: -7px; }
+  .has-timeline .file-node.more::after, .has-timeline .file-tree-row:not(:last-child) .file-node::after, .outer-rail { position: absolute; top: calc(50% - 6px); bottom: -1px; left: -17px; width: 1px; background: var(--activity-rail-color); content: ""; pointer-events: none; }
+  /* The files of a folder hang from its icon; the main rail passes beside them when something follows. */
+  .file-node.nested { padding-left: 32px; }
+  .file-node.nested::before { top: -5px; left: 19px; width: 14px; height: calc(50% + 5px); }
+  .has-timeline .file-tree-row .file-node.nested::after { left: 19px; background: color-mix(in srgb, var(--workspace-accent, #428066) 23%, transparent); }
+  .has-timeline .file-tree-row .file-node.nested.last::after { content: none; }
+  .outer-rail { top: 0; display: none; }
+  .has-timeline .file-node.more > .outer-rail, .has-timeline .file-tree-row:not(:last-child) .outer-rail { display: block; }
+  .has-timeline .file-tree-row:not(:last-child) .file-node:last-child::after, .file-node:last-child > .outer-rail { bottom: -7px; }
+  .folder-node-name { min-width: 0; min-height: 26px; padding: 3px; display: flex; align-items: center; gap: 7px; color: var(--workspace-muted, #61736a); font: 650 var(--activity-detail-size, var(--chat-tiny-font-size, 10px))/1.3 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); }
+  .folder-node-name :global(.lume-icon) { flex: 0 0 auto; color: var(--workspace-accent, #428066); }
+  /* A long path loses its start: the last folders are the ones that tell the groups apart. */
+  .folder-node-name > span { min-width: 0; overflow: hidden; direction: rtl; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
   .file-node-trigger { min-width: 0; min-height: 26px; padding: 3px; display: flex; align-items: center; gap: 7px; border: 0; border-radius: 6px; color: inherit; background: transparent; text-align: left; cursor: pointer; }
   .file-node-trigger:hover:not(:disabled), .file-node-trigger:focus-visible { color: var(--workspace-accent, #428066); background: var(--workspace-subtle, #eef4f0); }
   .file-node-trigger:disabled { cursor: default; }
@@ -460,6 +504,8 @@
   .file-card-stats .added, .file-node-stats .added { color: #3e9870; }
   .file-card-stats .removed, .file-node-stats .removed { color: #b36a68; }
   .file-node-stats { flex: 0 0 auto; display: flex; gap: 5px; font: 700 var(--activity-detail-size, var(--chat-tiny-font-size, 10px))/1 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); font-variant-numeric: tabular-nums; }
+  /* The file's row comes first, then its line counts, and only then do they roll. */
+  .file-node-stats.arriving { animation: file-node-arrive 280ms cubic-bezier(.16, 1, .3, 1) 400ms both; }
   :global(.terminal-window.dark) .file-node-stats .added { color: #7fcca4; }
   :global(.terminal-window.dark) .file-node-stats .removed { color: #e09a98; }
   .file-card-close { width: 22px; height: 22px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 6px; color: var(--workspace-muted, #61736a); background: transparent; cursor: pointer; }
@@ -510,7 +556,7 @@
   @keyframes file-node-arrive { from { opacity: 0; transform: translateY(3px); } }
   /* The content arrives after the rail has come down to it, so the row's own line is never faded with it. */
   .activity-row > summary, .activity-row > .event-trigger, .activity-row > .reasoning-summary, .activity-row > .reasoning-text { animation: step-arrive 260ms cubic-bezier(.16, 1, .3, 1) both; animation-delay: calc(var(--step-delay) + 90ms); }
-  .activity-row.settled > summary, .activity-row.settled > .event-trigger, .activity-row.settled > .reasoning-summary, .activity-row.settled > .reasoning-text, .activity-row.settled .file-node { animation: none; }
+  .activity-row.settled > summary, .activity-row.settled > .event-trigger, .activity-row.settled > .reasoning-summary, .activity-row.settled > .reasoning-text, .file-node.settled { animation: none; }
   .activity-copy strong { transition: color 320ms ease; }
   /* Where the engine animates a details element, opening and closing a row glide. */
   .activity-cluster { interpolate-size: allow-keywords; }
@@ -522,7 +568,7 @@
     .activity-row > summary, .activity-row > .event-trigger, .activity-row > .reasoning-summary, .activity-row > .reasoning-text { animation: none; }
     .has-timeline .activity-row::before { animation: none; transition: none; }
     details.activity-row::details-content, .mcp-line-details::details-content { transition: none; }
-    .file-node { animation: none; }
+    .file-node, .file-node-stats.arriving { animation: none; }
     .activity-row.running .activity-copy strong { color: #4e7fa6; }
     :global(.terminal-window.dark) .activity-row.running .activity-copy strong { color: #72a9cf; }
   }

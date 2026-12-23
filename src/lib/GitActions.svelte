@@ -233,7 +233,7 @@
   .confirm p { margin: 0; color: var(--workspace-text); font-size: 10.5px; line-height: 1.4; }
   .confirm div { display: flex; gap: 6px; }
   .solid, .plain { height: 24px; padding: 0 9px; border: 1px solid transparent; border-radius: 6px; font-size: 10.5px; }
-  .solid { color: #fff; background: var(--workspace-accent); }
+  .solid { color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .solid.danger { background: #b9483e; }
   .plain { border-color: var(--workspace-line); color: var(--workspace-text); background: transparent; }
   .note { position: relative; margin: 0; padding: 6px 26px 6px 8px; border-radius: 7px; color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-muted) 9%, transparent); font-size: 10.5px; line-height: 1.4; }

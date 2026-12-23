@@ -854,7 +854,7 @@
 </section>
 
 <style>
-  .extensions { position: absolute; z-index: 31; inset: 0; display: grid; grid-template-columns: 216px minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; color: var(--workspace-text); background: var(--workspace-bg); isolation: isolate; container-type: inline-size; }
+  .extensions { position: absolute; z-index: 31; inset: 0; display: grid; grid-template-columns: 216px minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; color: var(--workspace-text); border-radius: var(--workspace-page-radius, 0); outline: var(--workspace-page-edge, none); outline-offset: -1px; background: var(--workspace-page, var(--workspace-bg)); isolation: isolate; container-type: inline-size; }
   .extensions-bar { grid-column: 1 / -1; min-width: 0; height: 56px; padding: 0 14px 0 18px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--workspace-line); }
   .extensions-title { display: flex; align-items: center; gap: 9px; color: var(--workspace-strong); }
   .extensions-title strong { font-size: 14px; font-weight: 720; letter-spacing: -.01em; }
@@ -983,7 +983,7 @@
   .detail-path { padding: 6px 8px; overflow: hidden; border-radius: 7px; color: var(--workspace-muted); background: var(--workspace-subtle); font: 10.5px/1.4 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); text-overflow: ellipsis; white-space: nowrap; }
   .detail-actions { display: flex; flex-wrap: wrap; gap: 6px; }
   .detail-actions button { height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-strong); background: var(--workspace-raised); font: 650 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: var(--lume-tactile); }
-  .detail-actions button.primary { border-color: transparent; color: #fff; background: var(--workspace-accent); }
+  .detail-actions button.primary { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .detail-actions button.primary:hover:not(:disabled) { color: #fff; filter: brightness(1.06); }
   .detail-actions button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--workspace-accent) 40%, var(--workspace-line)); color: var(--workspace-accent); }
   .detail-actions button.danger:hover:not(:disabled) { border-color: color-mix(in srgb, #b4574f 45%, var(--workspace-line)); color: #b4574f; }
@@ -1032,7 +1032,7 @@
   .confirm pre { max-height: 160px; margin: 0; padding: 9px 10px; overflow: auto; border-radius: 8px; color: var(--workspace-strong); background: var(--workspace-subtle); font: 11px/1.5 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
   .confirm footer { display: flex; justify-content: flex-end; gap: 7px; }
   .confirm footer button { height: 30px; padding: 0 13px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-strong); background: transparent; font: 650 11.5px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
-  .confirm footer button.primary { border-color: transparent; color: #fff; background: var(--workspace-accent); }
+  .confirm footer button.primary { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent); }
 
   :global(.workspace.dark) .extensions-tabs button.on { box-shadow: 0 1px 3px rgba(0, 0, 0, .35); }
   :global(.workspace.dark) button.ext-card:hover { box-shadow: 0 8px 22px rgba(0, 0, 0, .3); }

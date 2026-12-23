@@ -30,18 +30,46 @@ function semanticResponseText(value) {
     .replace(/\s+/g, " ");
 }
 
-/** @param {string | null | undefined} value */
-function semanticCompactText(value) {
-  return semanticResponseText(value).replace(/\s+/g, "");
+/**
+ * What two texts are compared by. Each part is worked out the first time it is needed.
+ * @typedef {{ key: string, compact?: string, words?: Set<string>, semantic?: string }} Comparable
+ */
+
+/**
+ * The texts compared lately. Every step of an agent compares the answers of the conversation with one another again,
+ * and preparing the same sixty answers each time kept the window busy for a third of a second.
+ * @type {Map<string, Comparable>}
+ */
+const comparables = new Map();
+const MAX_COMPARABLES = 600;
+
+/** @param {string | null | undefined} value @returns {Comparable} */
+function comparable(value) {
+  const text = String(value ?? "");
+  const known = comparables.get(text);
+  if (known) return known;
+  const made = { key: comparableResponseText(text) };
+  // The oldest go first; one that is still in use only has to be prepared once more.
+  if (comparables.size >= MAX_COMPARABLES) {
+    for (const old of [...comparables.keys()].slice(0, MAX_COMPARABLES / 4)) comparables.delete(old);
+  }
+  comparables.set(text, made);
+  return made;
 }
 
-/** @param {string | null | undefined} value */
-function responseWordSet(value) {
-  return new Set(
-    semanticResponseText(value)
-      .split(" ")
-      .filter((word) => word.length >= 3),
-  );
+/** @param {Comparable} text */
+function semanticOf(text) {
+  return (text.semantic ??= semanticResponseText(text.key));
+}
+
+/** @param {Comparable} text */
+function compactOf(text) {
+  return (text.compact ??= semanticOf(text).replace(/\s+/g, ""));
+}
+
+/** @param {Comparable} text */
+function wordsOf(text) {
+  return (text.words ??= new Set(semanticOf(text).split(" ").filter((word) => word.length >= 3)));
 }
 
 /**
@@ -49,8 +77,10 @@ function responseWordSet(value) {
  * @param {string | null | undefined} right
  */
 export function sameResponseText(left, right) {
-  const leftKey = comparableResponseText(left);
-  const rightKey = comparableResponseText(right);
+  const leftText = comparable(left);
+  const rightText = comparable(right);
+  const leftKey = leftText.key;
+  const rightKey = rightText.key;
   if (!leftKey || !rightKey) return false;
   if (leftKey === rightKey) return true;
 
@@ -58,8 +88,8 @@ export function sameResponseText(left, right) {
     leftKey.length <= rightKey.length ? [leftKey, rightKey] : [rightKey, leftKey];
   if (shorter.length >= 256 && longer.startsWith(shorter)) return true;
 
-  const leftCompact = semanticCompactText(left);
-  const rightCompact = semanticCompactText(right);
+  const leftCompact = compactOf(leftText);
+  const rightCompact = compactOf(rightText);
   if (!leftCompact || !rightCompact) return false;
   if (leftCompact === rightCompact) return true;
 
@@ -69,16 +99,15 @@ export function sameResponseText(left, right) {
   if (compactShorter.length >= 120 && compactLonger.startsWith(compactShorter)) {
     return true;
   }
+  if (compactShorter.length / compactLonger.length < 0.72) return false;
 
-  const leftWords = responseWordSet(left);
-  const rightWords = responseWordSet(right);
-  if (Math.min(leftWords.size, rightWords.size) < 12) return false;
-  const sharedWords = [...leftWords].filter((word) => rightWords.has(word)).length;
-  const coverage = sharedWords / Math.min(leftWords.size, rightWords.size);
-  const lengthRatio =
-    Math.min(leftCompact.length, rightCompact.length)
-    / Math.max(leftCompact.length, rightCompact.length);
-  return coverage >= 0.9 && lengthRatio >= 0.72;
+  const leftWords = wordsOf(leftText);
+  const rightWords = wordsOf(rightText);
+  const fewer = Math.min(leftWords.size, rightWords.size);
+  if (fewer < 12) return false;
+  let sharedWords = 0;
+  for (const word of leftWords) if (rightWords.has(word)) sharedWords += 1;
+  return sharedWords / fewer >= 0.9;
 }
 
 /**

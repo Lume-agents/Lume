@@ -58,7 +58,7 @@ const fixture = `<script>
 <style>
   main { min-height:100dvh; padding:24px; background:var(--lume-canvas-light); color:var(--lume-ink-light); }
   main.dark { background:var(--lume-canvas-dark); color:var(--lume-ink-dark); }
-  .settings { max-width:400px; margin:0 auto; display:grid; gap:16px; }
+  .settings { max-width:400px; margin:0 auto; display:grid; gap:16px; backdrop-filter:blur(22px); }
   h1 { margin:0; font-size:22px; }
   details { padding:12px; border-bottom:1px solid currentColor; }
 </style>`;
@@ -171,6 +171,11 @@ try {
   assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.release-history .release summary strong')).map(item => item.textContent)"), ["0.18.3", "0.18.2"], "newest first, no pre-releases");
   assert.equal(await evaluate("document.querySelector('.release-history .release[open] summary strong').textContent"), "0.18.2", "the installed version starts open");
   assert.equal(await evaluate("document.querySelectorAll('.release-history a')[1].getAttribute('href')"), "https://github.com/Lume-agents/Lume/releases/tag/v0.18.2", "a link outside GitHub is replaced");
+  // Over the whole window, in its colors and with the keyboard in it: the blurred panel of Settings would keep it inside.
+  assert.equal(await evaluate("(() => { const { left, top, width, height } = document.querySelector('.release-history-backdrop').getBoundingClientRect(); return left === 0 && top === 0 && width === innerWidth && height === innerHeight; })()"), true);
+  assert.equal(await evaluate("Boolean(document.querySelector('main[data-appearance] .release-history'))"), true);
+  assert.equal(await evaluate("document.activeElement === document.querySelector('.release-history')"), true);
+  await screenshot("release-history");
   await evaluate("document.querySelector('.release-history button.close').click()");
   await wait("!document.querySelector('.release-history')");
   assert.deepEqual(errors, []);

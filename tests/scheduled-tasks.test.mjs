@@ -2,13 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   AUTOMATION_PRESETS,
+  automationDiffers,
   createScheduledTaskDraft,
   describeSchedule,
   formatAgo,
   formatNextRun,
   fromDateTimeLocalValue,
+  intervalLabel,
+  nameFromPrompt,
   toDateTimeLocalValue,
+  toggledWeekdays,
   upcomingRuns,
+  withEdits,
 } from "../src/lib/scheduledTasks.ts";
 
 test("describeSchedule formats interval, daily, weekly and once schedules in PT-BR and EN", () => {
@@ -102,4 +107,22 @@ test("formatAgo gives short past labels", () => {
 
 test("every template has an icon", () => {
   for (const preset of AUTOMATION_PRESETS) assert.ok(preset.icon);
+});
+
+test("an edited automation keeps what the computer changed meanwhile", () => {
+  const opened = { ...createScheduledTaskDraft({ language: "pt-BR", workingDirectory: "/work/lume" }), id: "a", name: "Testes" };
+  const ran = { ...opened, enabled: false, lastRunAt: 5, updatedAt: 5 };
+  assert.equal(automationDiffers(opened, ran), false, "a run or a pause is not an edit");
+  const draft = { ...opened, prompt: "Outro pedido", weekdays: [1] };
+  assert.equal(automationDiffers(draft, opened), true);
+  assert.deepEqual(withEdits(ran, draft), { ...ran, prompt: "Outro pedido", weekdays: [1] });
+});
+
+test("the editor's helpers name automations, label intervals and keep one weekday on", () => {
+  assert.equal(nameFromPrompt("  Rode os testes  "), "Rode os testes");
+  assert.equal(nameFromPrompt("Rode os testes e conserte o que falhar"), "Rode os testes e conserte o…");
+  assert.deepEqual([intervalLabel(30, "pt-BR"), intervalLabel(60, "pt-BR"), intervalLabel(120, "en")], ["30 min", "1 hora", "2 hours"]);
+  assert.deepEqual(toggledWeekdays([5, 1], 3), [1, 3, 5]);
+  assert.deepEqual(toggledWeekdays([1, 3], 3), [1]);
+  assert.deepEqual(toggledWeekdays([1], 1), [1]);
 });

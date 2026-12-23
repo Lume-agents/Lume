@@ -164,7 +164,7 @@ export interface AgentRateLimit {
 
 export interface SessionActivity {
   id: string;
-  kind: "prompt" | "queued_prompt" | "codex_queued_prompt" | "message" | "activity" | "analysis" | "plan" | "plan_document" | "command" | "file" | "test" | "tool" | "subagent" | "permission" | "question" | "warning" | "error" | "interrupt" | "compact" | "connection" | "model_change" | "shell" | "user_command";
+  kind: "prompt" | "queued_prompt" | "codex_queued_prompt" | "message" | "activity" | "analysis" | "plan" | "plan_document" | "command" | "file" | "test" | "tool" | "subagent" | "permission" | "question" | "warning" | "error" | "interrupt" | "compact" | "connection" | "model_change" | "shell" | "user_command" | "peer_message";
   title: string;
   detail?: string;
   status: "running" | "completed" | "failed" | "waiting" | "interrupted";
@@ -268,9 +268,27 @@ export interface SurfacePalette {
   sidebar?: string;
 }
 
+/** How the panels around the chats are drawn over the Workspace's background. */
+export type PanelStyle = "glass" | "floating" | "solid";
+
 export type BackdropStyle = "solid" | "linear" | "radial" | "mesh";
 
-/** What sits behind the Workspace chats: a plain color or gradient, plus optional effects. */
+export type LiveWallpaperScene = "none" | "studio" | "skyline" | "ridge" | "coast" | "camp" | "orbit" | "pond" | "aurora" | "valley" | "contours";
+
+/** A picture drawn in dots over the backdrop, in the theme's colors, that moves a little. */
+export interface LiveWallpaper {
+  scene: LiveWallpaperScene;
+  /** How strong the picture is, in percent. */
+  strength: number;
+  texture: "dots" | "pixels";
+  motion: boolean;
+  /** The accent colors lights and flowers; without it everything is drawn in the color of the text. */
+  themed: boolean;
+  /** The picture shows agents working or waiting for an answer. */
+  reactive: boolean;
+}
+
+/** What sits behind the Workspace chats: a plain color or gradient, plus optional effects and a live wallpaper. */
 export interface Backdrop {
   style: BackdropStyle;
   from?: string;
@@ -279,6 +297,7 @@ export interface Backdrop {
   grain: number;
   vignette: number;
   glow: number;
+  live: LiveWallpaper;
 }
 
 export interface ContextCompactionSettings {
@@ -306,10 +325,10 @@ export interface Preferences {
   appearanceTheme: "lume" | "forest" | "ocean" | "violet" | "ember";
   accentColor?: string;
   accentOpacity: number;
-  /** Neutral dark surfaces; "theme" keeps the tinted ones of the base theme. */
-  darkBase: "theme" | "graphite" | "black" | "slate" | "custom";
-  /** Neutral light surfaces; "theme" keeps the tinted ones of the base theme. */
-  lightBase: "theme" | "white" | "gray" | "beige" | "custom";
+  /** Dark surfaces: "theme" keeps the tinted ones of the base theme, "backdrop" takes the colors of the background. */
+  darkBase: "theme" | "backdrop" | "graphite" | "black" | "slate" | "custom";
+  /** Light surfaces: "theme" keeps the tinted ones of the base theme, "backdrop" takes the colors of the background. */
+  lightBase: "theme" | "backdrop" | "white" | "gray" | "beige" | "custom";
   /** "default", a bundled font id, "system", or "custom:<id>". */
   uiFont: string;
   codeFont: string;
@@ -325,6 +344,9 @@ export interface Preferences {
   customDarkSurfaces: SurfacePalette;
   customLightSurfaces: SurfacePalette;
   backdrop: Backdrop;
+  panelStyle: PanelStyle;
+  /** How opaque translucent panels are, in percent. */
+  panelOpacity: number;
   soundEnabled: boolean;
   soundVolume: number;
   popupNotificationsEnabled: boolean;

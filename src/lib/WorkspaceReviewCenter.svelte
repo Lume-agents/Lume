@@ -11,7 +11,8 @@
   import type { PromptDelivery, ReviewDecision, ReviewNote, WorkflowHistoryRecord, WorkflowRun } from "$lib/domain";
   import type { Language } from "$lib/i18n";
   import { cleanPromptTransport, extractResponseFiles } from "$lib/chatAttachments";
-  import { displayFileChangePath } from "$lib/fileChanges";
+  import { groupFilesByFolder } from "$lib/fileChanges";
+  import FileFolder from "$lib/FileFolder.svelte";
   import { buildReviewTurns, parseReviewDiff, type ReviewDiffLine } from "$lib/reviewDiffs";
   import { approveWorkflowHandoff, deleteReviewNote, loadReviewDecisions, loadReviewNotes, loadWorkflowHistory, loadWorkflowRun, saveReviewNote, setReviewDecision, submitPrompt } from "$lib/lume";
   import { getRepositoryDiff, getRepositorySnapshot, getSessionCommit, getSessionCommitDiff, repositoryError, type CommitFile, type RepositoryFile } from "$lib/repositories";
@@ -80,7 +81,7 @@
   const selectedTurn = $derived(gitMode || commitMode ? null : turns.find((turn) => turn.id === selectedTurnId) ?? turns[0] ?? null);
   const turnKey = $derived(gitMode ? GIT_TURN : commitMode ? commitTurn : selectedTurn?.id ?? "");
   const loadedGitDiff = (path: string) => { const entry = gitDiffs[path]; return entry && "diff" in entry ? entry : null; };
-  const files = $derived.by(() => {
+  const changedFiles = $derived.by(() => {
     if (commitMode) {
       return commitFiles.map((file) => ({ path: file.path, added: file.added ?? 0, removed: file.removed ?? 0, diff: loadedGitDiff(file.path)?.diff, loaded: file.added !== null }));
     }
@@ -103,6 +104,9 @@
       };
     });
   });
+  const fileGroups = $derived(groupFilesByFolder(changedFiles, (file) => file.path, session.workingDirectory ? [session.workingDirectory] : []));
+  /** In the order of the list, so the next file is always the one below. */
+  const files = $derived(fileGroups.flatMap((group) => group.files.map((entry) => entry.file)));
   const selectedFile = $derived(files.find((file) => file.path === selectedPath) ?? files[0] ?? null);
   const selectedFileHasCapturedDiff = $derived(Boolean(
     selectedTurn?.files.find((file) => file.path === selectedFile?.path)?.diff,
@@ -651,17 +655,21 @@
     {#if viewMode === "changes"}
       <aside class="review-files" aria-label={tr("Changed files", "Arquivos alterados")}>
         <nav>
-          {#each files as file (file.path)}
-            {@const done = reviewedPaths.includes(file.path)}
-            <div class="file-row" class:active={selectedFile?.path === file.path} class:done>
-              <button class="file-check" type="button" role="checkbox" aria-checked={done} title={done ? tr("Reviewed — click to undo", "Revisado — clique para desfazer") : tr("Mark as reviewed", "Marcar como revisado")} aria-label={tr("Reviewed", "Revisado") + ": " + file.path} onclick={() => toggleReviewed(file.path)}>{#if done}<LumeIcon name="check" size={11} />{/if}</button>
-              <button class="file-open" type="button" title={file.path} onclick={() => selectedPath = file.path}>
-                <FileTypeIcon path={file.path} />
-                <span>{displayFileChangePath(file.path, session.workingDirectory ? [session.workingDirectory] : [])}</span>
-                {#if commentCount(file.path)}<em class="file-comments" title={tr("Pending comments", "Comentários pendentes")}>{commentCount(file.path)}</em>{/if}
-                {#if file.loaded}<b>+{file.added}</b><i>−{file.removed}</i>{/if}
-              </button>
-            </div>
+          {#each fileGroups as group (group.key)}
+            <FileFolder label={group.folder}>
+              {#each group.files as { file, name } (file.path)}
+                {@const done = reviewedPaths.includes(file.path)}
+                <div class="file-row" class:active={selectedFile?.path === file.path} class:done>
+                  <button class="file-check" type="button" role="checkbox" aria-checked={done} title={done ? tr("Reviewed — click to undo", "Revisado — clique para desfazer") : tr("Mark as reviewed", "Marcar como revisado")} aria-label={tr("Reviewed", "Revisado") + ": " + file.path} onclick={() => toggleReviewed(file.path)}>{#if done}<LumeIcon name="check" size={11} />{/if}</button>
+                  <button class="file-open" type="button" title={file.path} onclick={() => selectedPath = file.path}>
+                    <FileTypeIcon path={file.path} />
+                    <span>{name}</span>
+                    {#if commentCount(file.path)}<em class="file-comments" title={tr("Pending comments", "Comentários pendentes")}>{commentCount(file.path)}</em>{/if}
+                    {#if file.loaded}<b>+{file.added}</b><i>−{file.removed}</i>{/if}
+                  </button>
+                </div>
+              {/each}
+            </FileFolder>
           {:else}
             {#if (commitMode || gitMode) && gitState === "loading"}
               <div class="review-files-skel" role="status" aria-busy="true" aria-label={commitMode ? tr("Reading the commit…", "Lendo o commit…") : tr("Reading the repository…", "Lendo o repositório…")}>
@@ -901,7 +909,7 @@
   .review-decisions button:hover:not(:disabled) { color: var(--workspace-strong); background: var(--workspace-subtle); }
   .review-decisions button:active:not(:disabled) { transform: scale(.97); }
   .review-decisions .request-changes { border-color: var(--workspace-line); background: var(--workspace-raised); }
-  .review-decisions .approve-result { color: var(--workspace-raised); background: var(--workspace-accent); }
+  .review-decisions .approve-result { color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .review-decisions .approve-result:hover:not(:disabled) { color: var(--workspace-raised); background: color-mix(in srgb, var(--workspace-accent) 88%, black); }
   .review-decisions button:disabled { opacity: .42; cursor: default; }
   .decision-state { display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; color: var(--workspace-muted); font-size: 11px; white-space: nowrap; }
@@ -913,14 +921,14 @@
   .correction-footer { min-width: 0; grid-column: 1 / -1; display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
   .correction-footer small { min-width: 0; margin-right: auto; overflow: hidden; color: var(--workspace-faint); font-size: 11px; text-overflow: ellipsis; }
   .correction-footer button { min-height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-muted); background: var(--workspace-raised); font-size: 11px; font-weight: 650; cursor: pointer; }
-  .correction-footer .send-correction { color: var(--workspace-raised); border-color: transparent; background: var(--workspace-accent); }
+  .correction-footer .send-correction { color: var(--workspace-on-accent); border-color: transparent; background: var(--workspace-accent); }
   .correction-footer button:disabled { opacity: .42; cursor: default; }
   .review-body { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-columns: clamp(170px, 26%, 250px) minmax(0, 1fr); }
   .review-body.notes-open { grid-template-columns: clamp(160px, 22%, 215px) minmax(0, 1fr) clamp(220px, 27%, 290px); }
   .review-body.simple-view { grid-template-columns: minmax(0, 1fr); }
   .review-body.simple-view.notes-open { grid-template-columns: minmax(0, 1fr) clamp(220px, 27%, 290px); }
   .review-files { min-width: 0; min-height: 0; padding: 8px 6px 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; border-right: 1px solid var(--workspace-line); background: var(--workspace-sidebar); }
-  .review-files nav { min-height: 0; display: grid; align-content: start; gap: 1px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--workspace-scroll-thumb) transparent; }
+  .review-files nav { min-height: 0; display: grid; align-content: start; gap: 1px; font-size: 12px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--workspace-scroll-thumb) transparent; }
   .file-row { min-width: 0; display: flex; align-items: center; border-radius: 7px; transition: background-color 140ms var(--lume-ease-apple); }
   .file-row:hover { background: var(--workspace-subtle); }
   .file-row.active { background: var(--workspace-accent-soft); }
@@ -987,7 +995,7 @@
   .split-cell.line-empty { background: color-mix(in srgb, var(--workspace-line) 18%, transparent); }
   .split-cell.line-empty code { opacity: .3; }
   .num { position: relative; }
-  .add-comment { position: absolute; top: 10px; left: 3px; width: 17px; height: 17px; padding: 0; display: none; place-items: center; border: 0; border-radius: 5px; color: var(--workspace-raised); background: var(--workspace-accent); font: 700 13px/1 var(--lume-font-ui, sans-serif); transform: translateY(-50%); cursor: pointer; }
+  .add-comment { position: absolute; top: 10px; left: 3px; width: 17px; height: 17px; padding: 0; display: none; place-items: center; border: 0; border-radius: 5px; color: var(--workspace-on-accent); background: var(--workspace-accent); font: 700 13px/1 var(--lume-font-ui, sans-serif); transform: translateY(-50%); cursor: pointer; }
   .diff-line:hover .add-comment, .split-cell:hover .add-comment, .add-comment:focus-visible { display: grid; }
   .split-threads { grid-column: 1 / -1; min-width: 0; }
   .comment-card, .comment-composer { position: sticky; left: 0; box-sizing: border-box; width: min(560px, 62cqw); margin: 5px 0 6px 96px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 38%, var(--workspace-line)); border-radius: 10px; background: var(--workspace-pane); font-family: var(--lume-font-ui, sans-serif); white-space: normal; }
@@ -1006,13 +1014,13 @@
   .comment-composer > span { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
   .comment-composer small { margin-right: auto; color: var(--workspace-faint); font-size: 10px; }
   .comment-composer button { min-height: 26px; padding: 0 10px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-muted); background: var(--workspace-raised); font-size: 11px; font-weight: 650; cursor: pointer; }
-  .comment-composer .comment-save { color: var(--workspace-raised); border-color: transparent; background: var(--workspace-accent); }
+  .comment-composer .comment-save { color: var(--workspace-on-accent); border-color: transparent; background: var(--workspace-accent); }
   .comment-composer .comment-save:disabled { opacity: .42; cursor: default; }
   .handoff-chip { max-width: 220px; min-height: 24px; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px; overflow: hidden; border: 1px solid color-mix(in srgb, #bd8434 45%, transparent); border-radius: 999px; color: #bd8434; background: color-mix(in srgb, #bd8434 10%, transparent); font-size: 11px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
   .git-note { margin: 0; padding: 7px 12px; display: flex; align-items: center; gap: 6px; color: var(--workspace-muted); background: var(--workspace-pane); border-bottom: 1px solid var(--workspace-line); font-size: 11px; }
   .empty-action { min-height: 28px; padding: 0 12px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-accent); background: var(--workspace-raised); font-size: 12px; font-weight: 650; cursor: pointer; }
   .comments-chip { min-height: 24px; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 40%, transparent); border-radius: 999px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font-size: 11px; font-weight: 650; cursor: pointer; }
-  .file-comments { min-width: 16px; padding: 0 5px; border-radius: 999px; color: var(--workspace-raised); background: var(--workspace-accent); font-size: 10px; font-style: normal; font-weight: 700; line-height: 16px; text-align: center; }
+  .file-comments { min-width: 16px; padding: 0 5px; border-radius: 999px; color: var(--workspace-on-accent); background: var(--workspace-accent); font-size: 10px; font-style: normal; font-weight: 700; line-height: 16px; text-align: center; }
   .correction-comments { grid-column: 1 / -1; margin: 0; display: flex; align-items: center; gap: 6px; color: var(--workspace-accent); font-size: 11px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .fold-row { grid-column: 1 / -1; width: 100%; min-height: 26px; padding: 0 12px; display: flex; align-items: center; gap: 7px; border: 0; border-block: 1px solid color-mix(in srgb, var(--workspace-line) 60%, transparent); color: var(--workspace-muted); background: color-mix(in srgb, var(--workspace-accent) 6%, var(--workspace-pane)); font-size: 11px; text-align: left; cursor: pointer; position: sticky; left: 0; }
   .fold-row:hover { color: var(--workspace-accent); }
@@ -1039,7 +1047,7 @@
   .review-deliverables > header > span { display: inline-flex; align-items: center; gap: 7px; }
   .review-deliverables > header small { padding: 2px 6px; border-radius: 5px; color: var(--workspace-muted); background: var(--workspace-subtle); font-size: 11px; }
   .review-deliverables :global(.response-attachments) { align-self: start; }
-  .review-notes { min-width: 0; min-height: 0; padding: 12px; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 10px; overflow: hidden; border-left: 1px solid var(--workspace-line); background: var(--workspace-pane); animation: reveal-notes 190ms cubic-bezier(.16, 1, .3, 1); }.review-notes > header { min-width: 0; min-height: 28px; display: flex; align-items: center; gap: 8px; }.review-notes > header > span { min-width: 0; display: flex; align-items: center; gap: 6px; flex: 1; color: var(--workspace-accent); }.review-notes header strong { color: var(--workspace-strong); font-size: 10px; }.review-notes header small { overflow: hidden; color: var(--workspace-faint); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }.review-notes textarea { box-sizing: border-box; min-width: 0; min-height: 0; width: 100%; padding: 10px; resize: none; border: 1px solid var(--workspace-line); border-radius: 10px; outline: 0; color: var(--workspace-text); background: var(--workspace-raised); font: 12px/1.55 inherit; }.review-notes textarea::placeholder { color: var(--workspace-faint); }.review-notes textarea:focus { border-color: color-mix(in srgb, var(--workspace-accent) 48%, var(--workspace-line)); box-shadow: 0 0 0 2px var(--workspace-accent-soft); }.review-notes textarea:disabled { opacity: .65; }.review-notes footer { min-width: 0; min-height: 29px; display: flex; align-items: center; gap: 6px; }.review-notes footer > span { min-width: 0; flex: 1; overflow: hidden; color: var(--workspace-faint); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }.review-notes footer > span.dirty { color: #bd8434; }.review-notes footer button { min-height: 28px; padding: 0 8px; display: flex; align-items: center; gap: 5px; border: 0; border-radius: 8px; color: var(--workspace-muted); background: var(--workspace-subtle); font-size: 11px; font-weight: 720; cursor: pointer; }.review-notes footer button:hover:not(:disabled) { color: var(--workspace-strong); }.review-notes footer button:disabled { opacity: .45; cursor: default; }.review-notes footer .delete-note { width: 28px; padding: 0; justify-content: center; color: #b96862; }.review-notes footer .save-note { color: var(--workspace-raised); background: var(--workspace-accent); }.note-empty { margin: auto; max-width: 190px; display: grid; justify-items: center; gap: 8px; color: var(--workspace-faint); text-align: center; }.note-empty p { margin: 0; font-size: 11px; line-height: 1.5; }@keyframes reveal-notes { from { opacity: .4; transform: translateX(12px); } to { opacity: 1; transform: translateX(0); } }
+  .review-notes { min-width: 0; min-height: 0; padding: 12px; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 10px; overflow: hidden; border-left: 1px solid var(--workspace-line); background: var(--workspace-pane); animation: reveal-notes 190ms cubic-bezier(.16, 1, .3, 1); }.review-notes > header { min-width: 0; min-height: 28px; display: flex; align-items: center; gap: 8px; }.review-notes > header > span { min-width: 0; display: flex; align-items: center; gap: 6px; flex: 1; color: var(--workspace-accent); }.review-notes header strong { color: var(--workspace-strong); font-size: 10px; }.review-notes header small { overflow: hidden; color: var(--workspace-faint); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }.review-notes textarea { box-sizing: border-box; min-width: 0; min-height: 0; width: 100%; padding: 10px; resize: none; border: 1px solid var(--workspace-line); border-radius: 10px; outline: 0; color: var(--workspace-text); background: var(--workspace-raised); font: 12px/1.55 inherit; }.review-notes textarea::placeholder { color: var(--workspace-faint); }.review-notes textarea:focus { border-color: color-mix(in srgb, var(--workspace-accent) 48%, var(--workspace-line)); box-shadow: 0 0 0 2px var(--workspace-accent-soft); }.review-notes textarea:disabled { opacity: .65; }.review-notes footer { min-width: 0; min-height: 29px; display: flex; align-items: center; gap: 6px; }.review-notes footer > span { min-width: 0; flex: 1; overflow: hidden; color: var(--workspace-faint); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }.review-notes footer > span.dirty { color: #bd8434; }.review-notes footer button { min-height: 28px; padding: 0 8px; display: flex; align-items: center; gap: 5px; border: 0; border-radius: 8px; color: var(--workspace-muted); background: var(--workspace-subtle); font-size: 11px; font-weight: 720; cursor: pointer; }.review-notes footer button:hover:not(:disabled) { color: var(--workspace-strong); }.review-notes footer button:disabled { opacity: .45; cursor: default; }.review-notes footer .delete-note { width: 28px; padding: 0; justify-content: center; color: #b96862; }.review-notes footer .save-note { color: var(--workspace-on-accent); background: var(--workspace-accent); }.note-empty { margin: auto; max-width: 190px; display: grid; justify-items: center; gap: 8px; color: var(--workspace-faint); text-align: center; }.note-empty p { margin: 0; font-size: 11px; line-height: 1.5; }@keyframes reveal-notes { from { opacity: .4; transform: translateX(12px); } to { opacity: 1; transform: translateX(0); } }
 
   .review-views button:focus-visible, .review-decisions button:focus-visible, .correction-footer button:focus-visible, .correction-request textarea:focus-visible, .file-check:focus-visible, .file-open:focus-visible, .mark-reviewed:focus-visible { outline: 2px solid var(--workspace-accent); outline-offset: 2px; }
   @container review (max-width: 760px) { .review-decisions .decision-state, .progress .bar { display: none; }.review-reading-pane { padding: 14px; }.review-body.simple-view.notes-open { grid-template-columns: minmax(0, 1fr); }.review-body.notes-open { grid-template-columns: clamp(160px, 27%, 210px) minmax(0, 1fr); }.review-notes { position: absolute; z-index: 3; inset: 0 0 0 auto; width: min(290px, 82%); box-shadow: -12px 0 32px rgba(8, 20, 14, .16); }.mode-switch button span { display: none; } }

@@ -10,7 +10,7 @@ function isDirectUsageNotice(text: string): boolean {
 
 /** Provider notices belong in the usage banner, including notices saved by older Lume versions. */
 export function isUsageLimitActivity(activity: SessionActivity): boolean {
-  if (["prompt", "queued_prompt", "codex_queued_prompt", "command", "test", "file"].includes(activity.kind)) return false;
+  if (["prompt", "queued_prompt", "codex_queued_prompt", "peer_message", "command", "test", "file"].includes(activity.kind)) return false;
   if (activity.kind === "tool") return isDirectUsageNotice(activity.title);
   if (activity.kind === "error" || activity.status === "failed") {
     return isUsageLimitText(`${activity.title}\n${activity.detail ?? ""}`);

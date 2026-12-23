@@ -9,7 +9,6 @@
     IntegrationStatus,
     ScheduledTask,
     ScheduledTaskRun,
-    ScheduleKind,
   } from "$lib/domain";
   import type { HubSession } from "$lib/hubProtocol";
   import type { Language } from "$lib/i18n";
@@ -25,13 +24,20 @@
   } from "$lib/lume";
   import {
     AUTOMATION_PRESETS,
+    INTERVAL_PRESETS,
+    SCHEDULE_KINDS,
+    TIME_PRESETS,
+    automationDiffers,
     createScheduledTaskDraft,
     describeSchedule,
     formatAgo,
     formatNextRun,
     fromDateTimeLocalValue,
+    intervalLabel,
     localTimezoneOffsetMinutes,
+    nameFromPrompt,
     toDateTimeLocalValue,
+    toggledWeekdays,
     upcomingRuns,
     weekdayLabel,
     type AutomationPreset,
@@ -117,21 +123,7 @@
     return [...new Set(folders.map((folder) => folder.trim()).filter(Boolean))].slice(0, 6);
   });
 
-  const intervalPresets = [15, 30, 60, 120, 360];
-  const timePresets = ["08:00", "09:00", "12:00", "18:00"];
-  const scheduleKinds: { id: ScheduleKind; en: string; pt: string }[] = [
-    { id: "daily", en: "Every day", pt: "Todo dia" },
-    { id: "weekly", en: "Some days", pt: "Alguns dias" },
-    { id: "interval", en: "Repeat", pt: "Repetir" },
-    { id: "once", en: "Once", pt: "Uma vez" },
-  ];
-
-  const editableKeys = [
-    "name", "prompt", "targetKind", "agent", "workingDirectory", "sessionId", "scheduleKind",
-    "intervalMinutes", "timeOfDay", "weekdays", "runAt", "notifyMobile", "notifyDesktop",
-  ] as const;
-  const comparable = (task: ScheduledTask) => JSON.stringify(editableKeys.map((key) => task[key] ?? null));
-  const dirty = $derived(Boolean(draft && (!draft.id || !selectedTask || comparable(draft) !== comparable(selectedTask))));
+  const dirty = $derived(Boolean(draft && (!draft.id || !selectedTask || automationDiffers(draft, selectedTask))));
 
   const railStart = $derived(nowMs - RAIL_PAST_MS);
   const railEnd = $derived(nowMs + RAIL_FUTURE_MS);
@@ -292,19 +284,7 @@
   }
 
   function toggleWeekday(day: number) {
-    if (!draft) return;
-    const days = new Set(draft.weekdays);
-    if (days.has(day)) {
-      if (days.size > 1) days.delete(day);
-    } else {
-      days.add(day);
-    }
-    edit({ weekdays: [...days].sort((a, b) => a - b) });
-  }
-
-  function nameFromPrompt(prompt: string): string {
-    const words = prompt.trim().split(/\s+/).slice(0, 6).join(" ");
-    return words.length < prompt.trim().length ? `${words}…` : words;
+    if (draft) edit({ weekdays: toggledWeekdays(draft.weekdays, day) });
   }
 
   async function handleSave() {
@@ -403,14 +383,6 @@
   function sessionLabel(sessionId: string | null | undefined): string {
     const session = promptableSessions.find((item) => item.id === sessionId);
     return session ? sessionNameOf(session) : "";
-  }
-
-  function intervalLabel(minutes: number): string {
-    if (minutes % 60 === 0) {
-      const hours = minutes / 60;
-      return pt ? `${hours} ${hours === 1 ? "hora" : "horas"}` : `${hours} ${hours === 1 ? "hour" : "hours"}`;
-    }
-    return `${minutes} min`;
   }
 
   function taskRuns(taskId: string): ScheduledTaskRun[] {
@@ -655,7 +627,7 @@
                 <div class="token-panel" transition:slide={{ duration: 180, easing: cubicOut }}>
                   {#if openToken === "when"}
                     <div class="pill-tabs" role="radiogroup" aria-label={tr("Frequency", "Frequência")}>
-                      {#each scheduleKinds as kind (kind.id)}
+                      {#each SCHEDULE_KINDS as kind (kind.id)}
                         <button type="button" role="radio" aria-checked={draft.scheduleKind === kind.id} class:active={draft.scheduleKind === kind.id} onclick={() => edit({ scheduleKind: kind.id })}>
                           {pt ? kind.pt : kind.en}
                         </button>
@@ -664,8 +636,8 @@
                     {#if draft.scheduleKind === "interval"}
                       <div class="panel-row">
                         <span class="panel-label">{tr("Every", "A cada")}</span>
-                        {#each intervalPresets as minutes (minutes)}
-                          <button type="button" class="chip" class:active={draft.intervalMinutes === minutes} onclick={() => edit({ intervalMinutes: minutes })}>{intervalLabel(minutes)}</button>
+                        {#each INTERVAL_PRESETS as minutes (minutes)}
+                          <button type="button" class="chip" class:active={draft.intervalMinutes === minutes} onclick={() => edit({ intervalMinutes: minutes })}>{intervalLabel(minutes, language)}</button>
                         {/each}
                         <label class="inline-number">
                           <input
@@ -716,7 +688,7 @@
                           value={draft.timeOfDay ?? "09:00"}
                           oninput={(event) => edit({ timeOfDay: (event.currentTarget as HTMLInputElement).value })}
                         />
-                        {#each timePresets as time (time)}
+                        {#each TIME_PRESETS as time (time)}
                           <button type="button" class="chip" class:active={draft.timeOfDay === time} onclick={() => edit({ timeOfDay: time })}>{time}</button>
                         {/each}
                       </div>
@@ -861,7 +833,10 @@
     z-index: 12;
     display: flex;
     flex-direction: column;
-    background: var(--workspace-bg);
+    border-radius: var(--workspace-page-radius, 0);
+    outline: var(--workspace-page-edge, none);
+    outline-offset: -1px;
+    background: var(--workspace-page, var(--workspace-bg));
     color: var(--workspace-text);
   }
 
@@ -962,7 +937,7 @@
     border-radius: 50%;
     border: 1.5px solid var(--workspace-accent);
     opacity: 0;
-    animation: pulse 2.2s ease-out infinite;
+    animation: pulse 2.2s steps(6) infinite;
   }
 
   @keyframes pulse {
@@ -985,7 +960,7 @@
     align-items: center;
     gap: 6px;
     background: var(--workspace-accent);
-    color: #fff;
+    color: var(--workspace-on-accent);
     font-size: 12px;
     font-weight: 680;
     cursor: pointer;
@@ -1692,7 +1667,7 @@
   .day.active {
     border-color: transparent;
     background: var(--workspace-accent);
-    color: #fff;
+    color: var(--workspace-on-accent);
   }
 
   .weekdays { display: flex; gap: 4px; }
@@ -1974,7 +1949,7 @@
     align-items: center;
     gap: 6px;
     background: var(--workspace-accent);
-    color: #fff;
+    color: var(--workspace-on-accent);
     font-size: 12px;
     font-weight: 700;
     cursor: pointer;

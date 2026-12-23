@@ -1,29 +1,45 @@
 <script lang="ts">
+  import { cubicOut } from "svelte/easing";
+  import { fly } from "svelte/transition";
   import AgentSetupCards from "$lib/AgentSetupCards.svelte";
+  import { normalizeBackdrop } from "$lib/appearance";
+  import { activeLook, appearanceLooks, keepOwnLook, lookPatch, plainLook, type AppearanceLook } from "$lib/appearanceLooks";
   import BrandIcon from "$lib/BrandIcon.svelte";
-  import type { IntegrationDiagnostic, IntegrationStatus } from "$lib/domain";
+  import type { GitEventInfo } from "$lib/gitEvents";
+  import GitEventChips from "$lib/GitEventChips.svelte";
+  import type { IntegrationDiagnostic, IntegrationStatus, Preferences } from "$lib/domain";
   import type { Language } from "$lib/i18n";
+  import LookPreview, { type WallpaperKit } from "$lib/LookPreview.svelte";
   import type { CliInstallPlan } from "$lib/lume";
+  import LumeIcon from "$lib/LumeIcon.svelte";
+  import SettingsIcon, { type SettingsIconName } from "$lib/SettingsIcon.svelte";
 
   let {
-    language,
+    preferences,
+    dark,
+    wallpapers,
     integrations,
     plans,
     diagnostics = {},
     configuring = null,
     diagnosing = null,
+    onPatch,
     onInstall,
     onConnect,
     onDisconnect,
     onTest,
     onFinish,
   }: {
-    language: Language;
+    preferences: Preferences;
+    dark: boolean;
+    wallpapers: WallpaperKit;
     integrations: IntegrationStatus[];
     plans: CliInstallPlan[];
     diagnostics?: Partial<Record<IntegrationStatus["kind"], IntegrationDiagnostic>>;
     configuring?: IntegrationStatus["kind"] | null;
     diagnosing?: IntegrationStatus["kind"] | null;
+    /** A look or a color mode was chosen; the guide wears it at once. */
+    onPatch: (patch: Partial<Preferences>) => void | Promise<void>;
     onInstall: (plan: CliInstallPlan) => void;
     onConnect: (integration: IntegrationStatus) => void;
     onDisconnect: (integration: IntegrationStatus) => void;
@@ -32,14 +48,56 @@
     onFinish: () => void | Promise<void>;
   } = $props();
 
+  const language = $derived<Language>(preferences.language);
   const tr = (english: string, portuguese: string) => (language === "pt-BR" ? portuguese : english);
-  const steps = ["welcome", "agents", "github", "ready"] as const;
+  const steps = ["welcome", "look", "agents", "github", "ready"] as const;
   let index = $state(0);
+  let forward = $state(true);
   let finishing = $state(false);
   const step = $derived(steps[index]);
   const connected = $derived(integrations.filter((integration) => integration.configured));
   const installedCount = $derived(integrations.filter((integration) => integration.installed).length);
+  const title = $derived({
+    welcome: tr("Welcome to Lume", "Boas-vindas ao Lume"),
+    look: tr("Pick a look", "Escolha um visual"),
+    agents: tr("Set up your agents", "Configure seus agentes"),
+    github: "GitHub CLI",
+    ready: tr("You're all set", "Tudo pronto"),
+  }[step]);
 
+  // The first and the last step open with Lume at its desk, in the colors in use, unless there is a scene already.
+  const backdrop = $derived(normalizeBackdrop(preferences.backdrop));
+  const art = $derived(backdrop.live.scene === "none" ? { ...preferences, backdrop: { ...backdrop, glow: 45, live: { ...backdrop.live, scene: "studio" as const } } } : preferences);
+
+  const modes = $derived<Array<{ icon: SettingsIconName; label: string; value: boolean | undefined }>>([
+    { icon: "sun", label: tr("Light", "Claro"), value: false },
+    { icon: "moon", label: tr("Dark", "Escuro"), value: true },
+    { icon: "auto", label: tr("Automatic", "Automático"), value: undefined },
+  ]);
+  const looks = [plainLook, ...appearanceLooks];
+  const current = $derived(activeLook(preferences));
+  let pointed = $state("");
+  // The pictures are drawn one after the other, so the step opens smoothly.
+  let drawn = $state(0);
+  $effect(() => {
+    if (step !== "look") { drawn = 0; return; }
+    const timer = setInterval(() => { drawn += 1; if (drawn > looks.length) clearInterval(timer); }, 40);
+    return () => clearInterval(timer);
+  });
+  function chooseLook(look: AppearanceLook) {
+    // What the user put together before opening the guide again stays among the looks in Appearance.
+    keepOwnLook(preferences);
+    void onPatch(lookPatch(look, preferences));
+  }
+
+  // What a pull request looks like in the chat, for whoever wonders what the GitHub CLI is for.
+  const example: GitEventInfo = { tool: "gh", operations: ["pull-request"], operation: "pull-request", fromBranch: "pix", branch: "main", stats: { files: 6, added: 182, removed: 40 }, flags: [], result: "ok", command: "", output: "" };
+
+  const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function go(to: number) {
+    forward = to > index;
+    index = to;
+  }
   async function finish() {
     if (finishing) return;
     finishing = true;
@@ -48,94 +106,142 @@
   }
 </script>
 
-<div class="onboarding" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+{#snippet points(items: Array<{ icon: SettingsIconName; title: string; text: string }>)}
+  <ul class="points">
+    {#each items as item (item.icon)}
+      <li><span class="tile"><SettingsIcon name={item.icon} size={19} /></span><span class="words"><b>{item.title}</b><span>{item.text}</span></span></li>
+    {/each}
+  </ul>
+{/snippet}
+
+<div class="onboarding" class:pictured={step === "welcome" || step === "ready"} role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+  {#if step === "welcome" || step === "ready"}
+    <div class="art" aria-hidden="true"><LookPreview preferences={art} {dark} {wallpapers} frame="none" moving grid={{ cols: 196, rows: 102 }} /></div>
+  {/if}
   <header>
-    <span class="mark"><BrandIcon name="lume" size={25} /></span>
-    <span class="heading">
-      <strong id="onboarding-title">
-        {#if step === "welcome"}{tr("Welcome to Lume", "Bem-vindo ao Lume")}
-        {:else if step === "agents"}{tr("Set up your agents", "Configure seus agentes")}
-        {:else if step === "github"}{tr("GitHub CLI", "GitHub CLI")}
-        {:else}{tr("You're all set", "Tudo pronto")}{/if}
-      </strong>
-      <small>{tr(`Step ${index + 1} of ${steps.length}`, `Passo ${index + 1} de ${steps.length}`)}</small>
-    </span>
-    <span class="dots" aria-hidden="true">{#each steps as _, position}<i class:done={position <= index}></i>{/each}</span>
+    <span class="mark"><BrandIcon name="lume" size={26} /></span>
+    <span class="dots" role="img" aria-label={tr(`Step ${index + 1} of ${steps.length}`, `Passo ${index + 1} de ${steps.length}`)}>{#each steps as name, position (name)}<i class:done={position < index} class:now={position === index}></i>{/each}</span>
   </header>
 
-  <div class="body">
-    {#if step === "welcome"}
-      <p class="lead">{tr("Lume keeps an eye on every AI coding agent on your computer, so you always know who is working, who is waiting and who needs you.", "O Lume acompanha todos os agentes de IA do seu computador, para você saber quem está trabalhando, quem está esperando e quem precisa de você.")}</p>
-      <ul class="points">
-        <li><b>{tr("See every session", "Veja todas as sessões")}</b><span>{tr("Claude Code, Codex, Gemini, OpenCode and more, in one place.", "Claude Code, Codex, Gemini, OpenCode e mais, em um só lugar.")}</span></li>
-        <li><b>{tr("Answer without switching windows", "Responda sem trocar de janela")}</b><span>{tr("Approve permissions, reply to questions and send prompts from Lume.", "Aprove permissões, responda perguntas e envie prompts pelo Lume.")}</span></li>
-        <li><b>{tr("Everything stays on your computer", "Tudo fica no seu computador")}</b><span>{tr("No account, and nothing is sent to the cloud.", "Sem conta, e nada é enviado para a nuvem.")}</span></li>
-      </ul>
-    {:else if step === "agents"}
-      <p class="lead">{tr("Install the CLIs you want to use, then connect them so Lume can follow their sessions. You can do this later in Settings.", "Instale as CLIs que quer usar e conecte-as para o Lume acompanhar as sessões. Você pode fazer isso depois nas configurações.")}</p>
-      <AgentSetupCards {language} {integrations} {plans} {diagnostics} {configuring} {diagnosing} only="agents" compact {onInstall} {onConnect} {onDisconnect} {onTest} />
-    {:else if step === "github"}
-      <p class="lead">{tr("Optional. With the GitHub CLI, Lume shows previews of pull requests and issues in the chat and can commit your changes.", "Opcional. Com o GitHub CLI, o Lume mostra prévias de pull requests e issues no chat e consegue commitar suas mudanças.")}</p>
-      <AgentSetupCards {language} {integrations} {plans} {diagnostics} only="tools" compact {onInstall} {onConnect} {onDisconnect} {onTest} />
-    {:else}
-      <p class="lead">
-        {#if connected.length}
-          {tr(`${connected.length} agent${connected.length === 1 ? "" : "s"} connected.`, `${connected.length} agente${connected.length === 1 ? "" : "s"} conectado${connected.length === 1 ? "" : "s"}.`)}
-        {:else if installedCount}
-          {tr("You have agents installed but none connected yet. Connect them in Settings → Agents.", "Você tem agentes instalados, mas nenhum conectado ainda. Conecte em Configurações → Agentes.")}
-        {:else}
-          {tr("No agent yet. Install one in Settings → Agents whenever you like.", "Nenhum agente ainda. Instale um em Configurações → Agentes quando quiser.")}
-        {/if}
-      </p>
-      <ul class="points tips">
-        <li><b>{tr("Open the panel", "Abra o painel")}</b><span>{tr("Click the capsule at the top of the screen. You can drag it anywhere.", "Clique na cápsula no topo da tela. Você pode arrastá-la para qualquer lugar.")}</span></li>
-        <li><b>{tr("Chat with your agents", "Converse com seus agentes")}</b><span>{tr("Open the Workspace to run several agents side by side. Type @ to reference files and / for commands.", "Abra o Workspace para rodar vários agentes lado a lado. Digite @ para citar arquivos e / para comandos.")}</span></li>
-        <li><b>{tr("Come back anytime", "Volte quando quiser")}</b><span>{tr("Settings → Agents lets you install, connect or test any agent, and reopen this guide.", "Configurações → Agentes permite instalar, conectar ou testar qualquer agente e reabrir este guia.")}</span></li>
-      </ul>
-    {/if}
-  </div>
+  {#key step}
+    <div class="body" in:fly={{ x: still() ? 0 : forward ? 22 : -22, duration: still() ? 0 : 260, easing: cubicOut }}>
+      <h2 id="onboarding-title">{title}</h2>
+      {#if step === "welcome"}
+        <p class="lead">{tr("Lume keeps an eye on every AI coding agent on your computer, so you always know who is working, who is waiting and who needs you.", "O Lume acompanha todos os agentes de IA do seu computador, para você saber quem está trabalhando, quem está esperando e quem precisa de você.")}</p>
+        {@render points([
+          { icon: "agents", title: tr("See every session", "Veja todas as sessões"), text: tr("Claude Code, Codex, Gemini, OpenCode and more, in one place.", "Claude Code, Codex, Gemini, OpenCode e mais, em um só lugar.") },
+          { icon: "companions", title: tr("Answer without switching windows", "Responda sem trocar de janela"), text: tr("Approve permissions, reply to questions and send prompts from Lume.", "Aprove permissões, responda perguntas e envie prompts pelo Lume.") },
+          { icon: "shield", title: tr("Everything stays on your computer", "Tudo fica no seu computador"), text: tr("No account, and nothing is sent to the cloud.", "Sem conta, e nada é enviado para a nuvem.") },
+        ])}
+      {:else if step === "look"}
+        <p class="lead">{tr("Lume wears it right away. You can change it whenever you like in Settings → Appearance.", "O Lume muda na hora. Dá para trocar quando quiser em Configurações → Aparência.")}</p>
+        <div class="modes" role="radiogroup" aria-label={tr("Color mode", "Modo de cores")}>
+          {#each modes as mode (mode.icon)}
+            {@const on = (preferences.darkMode ?? undefined) === mode.value}
+            <button class:on type="button" role="radio" aria-checked={on} onclick={() => void onPatch({ darkMode: mode.value })}><SettingsIcon name={mode.icon} size={15} />{mode.label}</button>
+          {/each}
+        </div>
+        <div class="looks">
+          {#each looks as look, position (look.id)}
+            {@const on = current?.id === look.id}
+            <button class="look" class:on type="button" aria-pressed={on} onpointerenter={() => (pointed = look.id)} onpointerleave={() => (pointed = "")} onclick={() => chooseLook(look)}>
+              <span class="picture">{#if position < drawn}<LookPreview preferences={{ ...preferences, ...lookPatch(look, preferences) }} {dark} {wallpapers} moving={on || pointed === look.id} />{/if}</span>
+              <span class="name">{tr(look.label, look.labelPt)}{#if on}<i><LumeIcon name="check" size={10} /></i>{/if}</span>
+            </button>
+          {/each}
+        </div>
+      {:else if step === "agents"}
+        <p class="lead">{tr("Install the CLIs you want to use, then connect them so Lume can follow their sessions. You can do this later in Settings.", "Instale as CLIs que quer usar e conecte-as para o Lume acompanhar as sessões. Você pode fazer isso depois nas configurações.")}</p>
+        <AgentSetupCards {language} {integrations} {plans} {diagnostics} {configuring} {diagnosing} only="agents" compact {onInstall} {onConnect} {onDisconnect} {onTest} />
+      {:else if step === "github"}
+        <p class="lead">{tr("Optional. With the GitHub CLI, Lume shows previews of pull requests and issues in the chat and can commit your changes.", "Opcional. Com o GitHub CLI, o Lume mostra prévias de pull requests e issues no chat e consegue commitar suas mudanças.")}</p>
+        <div class="example" aria-hidden="true">
+          <span class="tile"><LumeIcon name="pull-request" size={17} /></span>
+          <span class="words"><b>{tr("Pay with Pix at checkout", "Pagar com Pix no checkout")}</b><span>ana/loja #128</span><GitEventChips info={example} {language} /></span>
+        </div>
+        <AgentSetupCards {language} {integrations} {plans} {diagnostics} only="tools" compact {onInstall} {onConnect} {onDisconnect} {onTest} />
+      {:else}
+        <p class="lead">
+          {#if connected.length}
+            {tr(`${connected.length} agent${connected.length === 1 ? "" : "s"} connected.`, `${connected.length} agente${connected.length === 1 ? "" : "s"} conectado${connected.length === 1 ? "" : "s"}.`)}
+          {:else if installedCount}
+            {tr("You have agents installed but none connected yet. Connect them in Settings → Agents.", "Você tem agentes instalados, mas nenhum conectado ainda. Conecte em Configurações → Agentes.")}
+          {:else}
+            {tr("No agent yet. Install one in Settings → Agents whenever you like.", "Nenhum agente ainda. Instale um em Configurações → Agentes quando quiser.")}
+          {/if}
+        </p>
+        {@render points([
+          { icon: "interface", title: tr("Open the panel", "Abra o painel"), text: tr("Click the capsule at the top of the screen. You can drag it anywhere.", "Clique na cápsula no topo da tela. Você pode arrastá-la para qualquer lugar.") },
+          { icon: "agents", title: tr("Chat with your agents", "Converse com seus agentes"), text: tr("Open the Workspace to run several agents side by side. Type @ to reference files and / for commands.", "Abra o Workspace para rodar vários agentes lado a lado. Digite @ para citar arquivos e / para comandos.") },
+          { icon: "preferences", title: tr("Come back anytime", "Volte quando quiser"), text: tr("Settings → Agents lets you install, connect or test any agent, and reopen this guide.", "Configurações → Agentes permite instalar, conectar ou testar qualquer agente e reabrir este guia.") },
+        ])}
+      {/if}
+    </div>
+  {/key}
 
   <footer>
+    {#if index > 0}
+      <button class="quiet" type="button" onclick={() => go(index - 1)}>{tr("Back", "Voltar")}</button>
+    {:else}
+      <button class="quiet" type="button" disabled={finishing} onclick={() => void finish()}>{tr("Skip guide", "Pular guia")}</button>
+    {/if}
     {#if step === "ready"}
-      <button class="quiet" type="button" onclick={() => { index = index - 1; }}>{tr("Back", "Voltar")}</button>
       <button class="primary" type="button" disabled={finishing} onclick={() => void finish()}>{tr("Start using Lume", "Começar a usar o Lume")}</button>
     {:else}
-      {#if index > 0}
-        <button class="quiet" type="button" onclick={() => { index = index - 1; }}>{tr("Back", "Voltar")}</button>
-      {:else}
-        <button class="quiet" type="button" disabled={finishing} onclick={() => void finish()}>{tr("Skip guide", "Pular guia")}</button>
-      {/if}
-      <button class="primary" type="button" onclick={() => { index = index + 1; }}>{index === 0 ? tr("Get started", "Começar") : step === "github" ? tr("Continue", "Continuar") : tr("Next", "Próximo")}</button>
+      <button class="primary" type="button" onclick={() => go(index + 1)}>{index === 0 ? tr("Get started", "Começar") : step === "github" ? tr("Continue", "Continuar") : tr("Next", "Próximo")}</button>
     {/if}
   </footer>
 </div>
 
 <style>
-  .onboarding { --workspace-accent: var(--lume-accent-strong, #3f9b69); --agent-setup-font: 10px; position: absolute; z-index: 45; inset: 0; padding: 16px 16px 12px; display: flex; flex-direction: column; gap: 12px; overflow: hidden; border-radius: inherit; color: #27342e; background: #f7faf7; }
-  header { display: flex; align-items: center; gap: 10px; }
-  .mark { width: 36px; height: 36px; display: grid; place-items: center; flex: 0 0 auto; color: var(--lume-accent-strong); }
-  .heading { min-width: 0; flex: 1; display: grid; gap: 2px; }
-  .heading strong { font-size: 15px; font-weight: 780; letter-spacing: -.025em; }
-  .heading small { color: #6f7e76; font-size: 10px; }
-  .dots { display: flex; gap: 5px; }
-  .dots i { width: 6px; height: 6px; border-radius: 50%; background: rgba(60, 90, 75, .2); transition: background 200ms ease, transform 200ms ease; }
-  .dots i.done { background: var(--lume-accent-strong); }
-  .body { min-height: 0; flex: 1; display: flex; flex-direction: column; gap: 11px; overflow-y: auto; overscroll-behavior: contain; padding-right: 2px; }
-  .lead { margin: 0; color: #4a5b52; font-size: 10.5px; line-height: 1.55; }
-  .points { margin: 0; padding: 0; display: grid; gap: 8px; list-style: none; }
-  .points li { padding: 10px 12px; display: grid; gap: 3px; border: 1px solid rgba(74, 104, 89, .14); border-radius: 12px; background: rgba(255, 255, 252, .7); }
-  .points b { font-size: 11px; font-weight: 750; }
-  .points span { color: #62736a; font-size: 10px; line-height: 1.5; }
-  footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  footer button { min-height: 34px; padding: 0 16px; border: 1px solid rgba(74, 104, 89, .2); border-radius: 10px; color: inherit; background: transparent; font: inherit; font-size: 11px; font-weight: 700; cursor: pointer; }
-  footer button.primary { margin-left: auto; border-color: transparent; color: #f5fbf7; background: var(--lume-accent-strong, #3f9b69); }
+  /* It wears the look in use, from the Orb around it, so a look chosen here is seen on the guide itself. */
+  .onboarding { --agent-setup-font: 11.5px; position: absolute; z-index: 45; inset: 0; display: flex; flex-direction: column; overflow: hidden; border-radius: inherit; color: var(--orb-ink); }
+  .art { position: absolute; inset: 0 0 auto; height: 204px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 58%, transparent 96%); mask-image: linear-gradient(#000 58%, transparent 96%); }
+  header { position: relative; padding: 14px 13px 0 14px; display: flex; align-items: center; justify-content: space-between; }
+  .mark { width: 34px; height: 34px; display: grid; place-items: center; }
+  .dots { padding: 6px 7px; display: flex; gap: 5px; border-radius: 999px; }
+  .pictured .dots { background: color-mix(in srgb, var(--orb-panel) 74%, transparent); }
+  .dots i { width: 6px; height: 6px; border-radius: 999px; background: var(--orb-track); transition: width 260ms cubic-bezier(.16, 1, .3, 1), background 200ms ease; }
+  .dots i.done { background: color-mix(in srgb, var(--orb-accent) 58%, transparent); }
+  .dots i.now { width: 20px; background: var(--orb-accent); }
+  .body { position: relative; min-height: 0; flex: 1; padding: 10px 16px 14px; display: flex; flex-direction: column; gap: 11px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--orb-scroll) transparent; }
+  /* The words start where the picture fades. */
+  .pictured .body { padding-top: 116px; }
+  h2 { margin: 0 2px; color: var(--orb-strong); font-size: 21px; font-weight: 750; letter-spacing: -.03em; line-height: 1.15; }
+  .lead { margin: -4px 2px 2px; color: var(--orb-muted); font-size: 12px; line-height: 1.5; }
+  .points { margin: 0; padding: 0; display: grid; list-style: none; }
+  .points li { padding: 9px 2px; display: flex; align-items: flex-start; gap: 11px; }
+  .points li + li { border-top: 1px solid var(--orb-line); }
+  .tile { width: 33px; height: 33px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 10px; color: var(--orb-accent); background: color-mix(in srgb, var(--orb-accent) 15%, transparent); }
+  .words { min-width: 0; display: grid; gap: 1px; }
+  .words b { color: var(--orb-strong); font-size: 12.5px; font-weight: 700; }
+  .words > span { color: var(--orb-muted); font-size: 11.5px; line-height: 1.42; }
+
+  .modes { padding: 3px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; border-radius: 11px; background: var(--orb-soft); }
+  .modes button { height: 29px; padding: 0 6px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 8px; color: var(--orb-muted); background: transparent; font: inherit; font-size: 11.5px; font-weight: 650; cursor: pointer; transition: color 140ms ease, background 160ms ease; }
+  .modes button:hover { color: var(--orb-strong); }
+  .modes button.on { color: var(--orb-strong); background: color-mix(in srgb, var(--orb-accent) 20%, var(--orb-raised)); }
+  .looks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px 9px; }
+  .look { min-width: 0; padding: 0; display: grid; gap: 5px; border: 0; color: var(--orb-muted); background: transparent; font: inherit; text-align: left; cursor: pointer; transition: color 140ms ease; }
+  .look:hover, .look.on { color: var(--orb-strong); }
+  .picture { position: relative; display: block; aspect-ratio: 190 / 107; overflow: hidden; border-radius: 10px; background: var(--orb-soft); box-shadow: 0 0 0 1px var(--orb-line); transition: box-shadow 160ms ease, transform 220ms cubic-bezier(.16, 1, .3, 1); }
+  .look:hover .picture { transform: translateY(-1.5px); }
+  .look.on .picture { box-shadow: 0 0 0 2px var(--orb-panel), 0 0 0 4px var(--orb-accent); }
+  .name { min-width: 0; padding-left: 1px; display: flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 650; line-height: 1.25; }
+  .name i { width: 14px; height: 14px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 50%; color: var(--orb-on-accent); background: var(--orb-accent); }
+
+  .example { --workspace-line: var(--orb-line); --workspace-muted: var(--orb-muted); --workspace-strong: var(--orb-strong); --workspace-faint: var(--orb-faint); padding: 12px; display: flex; align-items: flex-start; gap: 11px; border: 1px solid var(--orb-line); border-radius: 14px; background: color-mix(in srgb, var(--orb-raised) 60%, transparent); }
+  .example .words { gap: 2px; }
+  .example .words :global(.git-chips) { margin-top: 6px; }
+
+  footer { position: relative; padding: 10px 14px 13px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--orb-line); }
+  footer button { height: 36px; padding: 0 17px; border: 0; border-radius: 11px; font: inherit; font-size: 12.5px; font-weight: 700; cursor: pointer; transition: background 150ms ease, color 150ms ease, filter 150ms ease, transform 160ms cubic-bezier(.16, 1, .3, 1); }
+  footer button:active { transform: scale(.98); }
+  footer .quiet { margin-left: -5px; padding: 0 11px; color: var(--orb-muted); background: transparent; }
+  footer .quiet:hover { color: var(--orb-strong); background: var(--orb-hover); }
+  .primary { color: var(--orb-on-accent); background: var(--orb-accent); }
+  .primary:hover { filter: brightness(1.07); }
   footer button:disabled { opacity: .55; cursor: default; }
-  footer button:focus-visible { outline: 2px solid color-mix(in srgb, var(--lume-accent-strong) 55%, transparent); outline-offset: 2px; }
-  :global(.dark) .onboarding { color: #dce8e1; background: #111b16; }
-  :global(.dark) .heading small, :global(.dark) .lead, :global(.dark) .points span { color: #98aaa0; }
-  :global(.dark) .points li { border-color: rgba(201, 224, 211, .1); background: rgba(27, 41, 34, .8); }
-  :global(.dark) .dots i { background: rgba(190, 215, 200, .22); }
-  :global(.dark) .dots i.done { background: var(--lume-accent); }
-  :global(.dark) footer button { border-color: rgba(201, 224, 211, .16); }
-  :global(.dark) footer button.primary { color: #0e1612; background: var(--lume-accent); }
+  button:focus-visible { outline: 2px solid var(--orb-accent); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>

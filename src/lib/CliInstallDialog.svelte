@@ -3,6 +3,7 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { dialogFocus } from "$lib/dialogFocus";
+  import { windowPortal } from "$lib/portal";
   import type { Language } from "$lib/i18n";
   import { cancelCliInstall, startCliInstall, type CliInstallFinished, type CliInstallPlan } from "$lib/lume";
 
@@ -90,7 +91,7 @@
   const installedButNotFound = $derived(Boolean(finished?.success && !finished.installed));
 </script>
 
-<div class="cli-install-backdrop">
+<div class="cli-install-backdrop" use:windowPortal>
   <button class="backdrop-dismiss" type="button" aria-label={tr("Close", "Fechar")} disabled={stage === "running"} onclick={close}></button>
   <div class="cli-install-dialog" role="dialog" aria-modal="true" aria-labelledby="cli-install-title" tabindex="-1" use:dialogFocus={{ onDismiss: close }}>
     <h2 id="cli-install-title">
@@ -193,7 +194,7 @@
   button:disabled { opacity: .5; cursor: default; }
   .actions button { padding: 9px 14px; font-size: 12px; font-weight: 650; }
   .actions .quiet { background: transparent; border: 1px solid var(--workspace-line, rgba(150, 180, 165, .24)); }
-  .actions .primary { color: var(--workspace-pane, #18221f); background: var(--workspace-accent, #8acaab); font-weight: 750; }
+  .actions .primary { color: var(--workspace-on-accent); background: var(--workspace-accent, #8acaab); font-weight: 750; }
   button:focus-visible { outline: 2px solid var(--workspace-accent, #8acaab); outline-offset: 2px; }
   @media (prefers-reduced-motion: reduce) { .progress i { animation: none; } }
 </style>

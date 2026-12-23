@@ -59,6 +59,6 @@
   code { font-size: 12px; overflow-wrap: anywhere; }
   button { cursor: pointer; border: 0; border-radius: 7px; color: var(--workspace-strong, #e9f2eb); background: color-mix(in srgb, var(--workspace-strong, #e9f2eb) 10%, transparent); }
   .connection-command button { padding: 6px 9px; font-size: 11px; }
-  .close { display: block; margin: 20px 0 0 auto; padding: 9px 16px; color: var(--workspace-pane, #18221f); background: var(--workspace-accent, #8acaab); font-weight: 700; }
+  .close { display: block; margin: 20px 0 0 auto; padding: 9px 16px; color: var(--workspace-on-accent); background: var(--workspace-accent, #8acaab); font-weight: 700; }
   button:focus-visible { outline: 2px solid var(--workspace-accent, #8acaab); outline-offset: 2px; }
 </style>

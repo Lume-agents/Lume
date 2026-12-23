@@ -59,7 +59,7 @@ export function stripLumeHandoffTags(value?: string, live = false): string {
   return text.trimEnd();
 }
 
-const syntheticPromptPrefixes = ["<task-notification>", "<system-reminder>", "<command-", "<local-command-", "<bash-input>", "<bash-stdout>", "<bash-stderr>", "The user sent a new message while you were working:", "This session is being continued from a previous conversation"];
+const syntheticPromptPrefixes = ["<task-notification>", "<system-reminder>", "<system-reminder ", "<command-", "<local-command-", "<bash-input>", "<bash-stdout>", "<bash-stderr>", "The user sent a new message while you were working:", "This session is being continued from a previous conversation"];
 
 /** Providers also record notices and injected project/environment context with the user role. */
 export function isSyntheticPromptText(value?: string): boolean {

@@ -19,11 +19,10 @@
   import { isFastServiceTier } from "$lib/agentControls";
   import AgentConnectionDialog from "$lib/AgentConnectionDialog.svelte";
   import { agentConnectionMessage, type ConnectableAgent } from "$lib/agentConnection";
-  import { appearanceFontCss, ensureCustomFonts } from "$lib/fonts";
-  import { appearanceBaseCss, colorWithOpacity, normalizeAccentColor, normalizeAppearanceTheme, type AppearanceTheme } from "$lib/appearance";
+  import { ensureCustomFonts } from "$lib/fonts";
+  import { appearanceAttributes } from "$lib/appearance";
   import ActivityTraceGroup from "$lib/ActivityTraceGroup.svelte";
   import CollapsibleUserMessage from "$lib/CollapsibleUserMessage.svelte";
-  import ThinkingOrb from "$lib/ThinkingOrb.svelte";
   import LumeLogo from "$lib/LumeLogo.svelte";
   import LumeMascot from "$lib/LumeMascot.svelte";
   import EffortSlider from "$lib/EffortSlider.svelte";
@@ -68,12 +67,13 @@
   type ChatFeedItem = ConversationFeedItem;
   import {
     addFileChanges,
-    displayFileChangePath,
+    groupFilesByFolder,
     isSeparateEdit,
     mergeFileChanges,
     summarizeFileChanges,
     type FileChangeSummary,
   } from "$lib/fileChanges";
+  import FileFolder from "$lib/FileFolder.svelte";
   import {
     buildHandoffBody,
     buildHandoffPrompt,
@@ -110,6 +110,7 @@
     searchSessionPaths,
     interruptPrompt,
     loadDisplayBackend,
+    defaultPreferences,
     loadPreferences,
     loadSessionNotes,
     loadTerminalHubSnapshot,
@@ -340,17 +341,9 @@
   let textZoom = $state(1);
   let headerActionsOpen = $state(false);
   const effectiveDark = $derived(darkMode ?? systemDark);
-  let appearanceTheme = $state<AppearanceTheme>("lume");
-  let accentColor = $state<string | undefined>(undefined);
-  let accentOpacity = $state(100);
-  let darkBase = $state<Preferences["darkBase"]>("theme");
-  let lightBase = $state<Preferences["lightBase"]>("theme");
-  let customDarkSurfaces = $state<Preferences["customDarkSurfaces"]>({});
-  let customLightSurfaces = $state<Preferences["customLightSurfaces"]>({});
-  let uiFont = $state("default");
-  let codeFont = $state("default");
-  const baseCss = $derived([appearanceBaseCss(darkBase, lightBase, customDarkSurfaces, customLightSurfaces), appearanceFontCss(uiFont, codeFont)].filter(Boolean).join(";"));
-  $effect(() => { void ensureCustomFonts({ uiFont, codeFont }); });
+  let look = $state.raw<Preferences>(defaultPreferences);
+  const appearance = $derived(appearanceAttributes(look));
+  $effect(() => { void ensureCustomFonts(look); });
   const workflowGroup = $derived.by(() => {
     if (!windowState?.groupId) return undefined;
     return workflowGroups.find((group) => group.terminalGroupId === windowState?.groupId);
@@ -1599,15 +1592,7 @@
       ]);
       language = nextPreferences.language;
       darkMode = nextPreferences.darkMode;
-      appearanceTheme = normalizeAppearanceTheme(nextPreferences.appearanceTheme);
-      accentColor = normalizeAccentColor(nextPreferences.accentColor);
-      accentOpacity = nextPreferences.accentOpacity;
-      darkBase = nextPreferences.darkBase;
-      lightBase = nextPreferences.lightBase;
-      customDarkSurfaces = nextPreferences.customDarkSurfaces ?? {};
-      customLightSurfaces = nextPreferences.customLightSurfaces ?? {};
-      uiFont = nextPreferences.uiFont;
-      codeFont = nextPreferences.codeFont;
+      look = nextPreferences;
       void applyInterfaceScale(nextPreferences.interfaceScale);
       workflowGroups = nextPreferences.workflowGroups;
       composerTriggers = normalizeComposerTriggers(nextPreferences.composerTriggers);
@@ -1701,15 +1686,7 @@
       stopPreferences = await listen<Preferences>("lume://preferences-changed", ({ payload }) => {
         language = payload.language;
         darkMode = payload.darkMode;
-        appearanceTheme = normalizeAppearanceTheme(payload.appearanceTheme);
-        accentColor = normalizeAccentColor(payload.accentColor);
-        accentOpacity = payload.accentOpacity;
-        darkBase = payload.darkBase;
-        lightBase = payload.lightBase;
-        customDarkSurfaces = payload.customDarkSurfaces ?? {};
-        customLightSurfaces = payload.customLightSurfaces ?? {};
-        uiFont = payload.uiFont;
-        codeFont = payload.codeFont;
+        look = payload;
         void applyInterfaceScale(payload.interfaceScale);
         workflowGroups = payload.workflowGroups;
         composerTriggers = normalizeComposerTriggers(payload.composerTriggers);
@@ -3255,7 +3232,7 @@
 
 </script>
 
-<main class:dark={effectiveDark} class="terminal-window" data-appearance={appearanceTheme} style={baseCss} style:--lume-accent={colorWithOpacity(accentColor, accentOpacity)} style:--lume-accent-strong={colorWithOpacity(accentColor, accentOpacity)} onpointerdown={() => void currentWindow.setFocus().catch(() => undefined)}>
+<main class:dark={effectiveDark} class="terminal-window" data-appearance={appearance.theme} style={appearance.baseCss} style:--lume-accent={appearance.accentCss} style:--lume-accent-strong={appearance.accentStrongCss} onpointerdown={() => void currentWindow.setFocus().catch(() => undefined)}>
   <SystemBannerStack items={systemBanners} {language} dismissLabel={tr("Dismiss", "Fechar")} />
   {#if session}
     <section
@@ -3715,8 +3692,12 @@
             <strong>{tr("All changed files", "Todos os arquivos alterados")}</strong>
             {#if changedFiles.length}
               <div class="change-list">
-                {#each changedFiles as file}
-                  <code title={file.path}><FileTypeIcon path={file.path} /><span class="file-path">{displayFileChangePath(file.path, session?.workingDirectory ? [session.workingDirectory] : [])}</span><span class="added">+{file.added}</span><span class="removed">-{file.removed}</span></code>
+                {#each groupFilesByFolder(changedFiles, (file) => file.path, session?.workingDirectory ? [session.workingDirectory] : []) as group (group.key)}
+                  <FileFolder label={group.folder}>
+                    {#each group.files as { file, name }}
+                      <code title={file.path}><FileTypeIcon path={file.path} /><span class="file-path">{name}</span><span class="added">+{file.added}</span><span class="removed">-{file.removed}</span></code>
+                    {/each}
+                  </FileFolder>
                 {/each}
               </div>
             {:else}
@@ -4575,7 +4556,7 @@
   }
   .dock-button { color: #4a7564; }
   .workflow-connection { position: absolute; z-index: 25; overflow: hidden; background: linear-gradient(180deg, rgba(62, 162, 111, 0.14), rgba(82, 185, 130, 0.72) 45%, rgba(62, 162, 111, 0.14)); pointer-events: none; opacity: 0.62; animation: workflow-connect-confirm 620ms cubic-bezier(0.22, 1, 0.36, 1) 1; }
-  .workflow-bridge-link { opacity: .92; box-shadow: 0 0 10px rgba(68, 183, 123, .42); animation: workflow-bridge-current 2.2s ease-in-out infinite; }
+  .workflow-bridge-link { opacity: .92; box-shadow: 0 0 10px rgba(68, 183, 123, .42); animation: workflow-bridge-current 2.2s steps(4) infinite; }
   .workflow-left, .workflow-right { top: 18px; bottom: 18px; width: 3px; }
   .workflow-left { left: 0; border-radius: 0 999px 999px 0; }
   .workflow-right { right: 0; border-radius: 999px 0 0 999px; }
@@ -4692,7 +4673,6 @@
   .markdown-content :global(img),
   .markdown-content :global(video) { max-width: 100%; height: auto; }
   .markdown-content :global(hr) { height: 1px; margin: 8px 0; border: 0; background: rgba(77, 104, 91, 0.12); }
-  @keyframes thinking-label-shimmer { to { background-position: -240% 0; } }
   .workflow-bridge-link { will-change: transform, opacity; }
   @keyframes reasoning-pulse { 50% { opacity: .55; transform: scale(.92); } }
   @container (max-width: 390px) {
@@ -4703,7 +4683,7 @@
   .empty-state { margin: 7px 0 10px !important; color: #909c96; font: var(--chat-small-font-size)/1.5 var(--lume-font-ui, Inter, sans-serif); }
   .changes-panel { margin-top: 9px; display: grid; gap: 7px; }
   .changes-panel > strong { color: #6a7c73; font: 760 var(--chat-small-font-size) var(--lume-font-ui, Inter, sans-serif); letter-spacing: 0.04em; text-transform: uppercase; }
-  .change-list { display: grid; gap: 4px; }
+  .change-list { display: grid; gap: 4px; font-size: var(--chat-small-font-size); }
   .change-list code { padding: 5px 6px; display: flex; align-items: flex-start; gap: 6px; border-radius: 6px; color: #4f6158; background: rgba(70, 101, 86, 0.045); font-size: var(--chat-small-font-size); overflow-wrap: anywhere; white-space: normal; }
   .change-list code .file-path { min-width: 0; flex: 1; color: inherit; overflow-wrap: anywhere; word-break: break-word; }
   .plan-panel { margin: 9px 0 10px; display: grid; gap: 9px; }

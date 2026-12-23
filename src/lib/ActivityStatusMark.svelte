@@ -24,7 +24,7 @@
   .mark { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
   .ring { stroke-width: 1.25; stroke-dasharray: 100 0; opacity: .34; transform-origin: 8px 8px; transition: stroke-dasharray 420ms cubic-bezier(.4, 0, .2, 1), opacity 420ms ease; }
   .running .ring { stroke-dasharray: 26 74; opacity: 1; }
-  .spinning .ring { animation: ring-turn 850ms linear infinite; }
+  .spinning .ring { animation: ring-turn 1.2s steps(8) infinite; }
   .check, .cross { stroke-width: 1.7; stroke-dasharray: 100; stroke-dashoffset: 100; transition: stroke-dashoffset 280ms cubic-bezier(.4, 0, .2, 1); }
   .completed .check, .failed .cross { stroke-dashoffset: 0; transition-delay: 170ms; }
   .dot { fill: currentColor; stroke: none; opacity: 0; transform-origin: 8px 8px; transform: scale(.4); transition: opacity 200ms ease, transform 240ms cubic-bezier(.16, 1, .3, 1); }

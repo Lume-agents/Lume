@@ -1,5 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { isTourDemoId } from "$lib/tourDemoSession";
+import { defaultLiveWallpaper } from "$lib/liveWallpaper/settings";
 
 /** Every request goes through here; the tour's example chat has no agent behind it, so asking about it fails like a closed session does. */
 function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -84,7 +85,9 @@ export const defaultPreferences: Preferences = {
   workspaceDarkBackgroundOpacity: 96,
   customDarkSurfaces: {},
   customLightSurfaces: {},
-  backdrop: { style: "solid", from: undefined, to: undefined, angle: 160, grain: 0, vignette: 0, glow: 0 },
+  backdrop: { style: "solid", from: undefined, to: undefined, angle: 160, grain: 0, vignette: 0, glow: 0, live: { ...defaultLiveWallpaper } },
+  panelStyle: "glass",
+  panelOpacity: 78,
   soundEnabled: true,
   soundVolume: 55,
   popupNotificationsEnabled: true,

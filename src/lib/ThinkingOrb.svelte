@@ -1,182 +1,107 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import {
-    MODE_FRAMES,
-    paintFrame,
-    resolvePreset,
-    type Dot,
-    type Line,
-    type OrbFrame,
-    type OrbSize,
-    type OrbState,
-  } from "thinking-orbs/engine";
+  import type { ActivityThinkingState } from "$lib/activityPresentation";
+  import { BOARD, CHANGE_SECONDS, dotBoard, hasLight } from "$lib/thinkingDots";
 
-  export type ThinkingOrbState = OrbState;
-
-  let {
-    state: orbState = "breathing",
-    size = 40,
-    speed = 1,
-    paused = false,
-    label = "Thinking",
-  } = $props<{
-    state?: ThinkingOrbState;
+  let { state: activity = "breathing", size = 40, paused = false, label = "Thinking", onframe } = $props<{
+    state?: ActivityThinkingState;
     size?: number;
-    speed?: number;
     paused?: boolean;
     label?: string;
+    /** Called with each picture, for what moves beside it: together they cost the window one redraw, not two. */
+    onframe?: (seconds: number) => void;
   }>();
 
-  let canvas = $state<HTMLCanvasElement | null>(null);
-  let requestedState: ThinkingOrbState = "breathing";
-  let renderedFrame: OrbFrame | null = null;
-  let transitionFrom: OrbFrame | null = null;
-  let transitionStartedAt = 0;
-  let syncAnimation: (() => void) | undefined;
+  /**
+   * Ten pictures a second. Each one makes the whole window be put together again for as long as an agent works, and
+   * lights that go on and off need no more.
+   */
+  const FRAME_MS = 100;
+  /** The picture of someone who prefers no motion. */
+  const STILL_SECONDS = 2;
 
-  function presetFor(renderSize: number): OrbSize {
-    return renderSize <= 24 ? 20 : 64;
-  }
-
-  function frameFor(state: ThinkingOrbState, presetSize: OrbSize, now: number): OrbFrame {
-    const preset = resolvePreset(state, presetSize);
-    return MODE_FRAMES[preset.mode](presetSize, now / 1_000 * preset.speed * speed, preset.opts);
-  }
-
-  function ease(value: number) {
-    const clamped = Math.max(0, Math.min(1, value));
-    return 1 - Math.pow(1 - clamped, 3);
-  }
-
-  function dotAt(dots: Dot[], index: number, length: number, center: number): Dot {
-    if (!dots.length) return { x: center, y: center, z: 0, r: 0, white: 0.5, a: 0 };
-    const sourceIndex = length <= 1 ? 0 : Math.round(index * (dots.length - 1) / (length - 1));
-    return dots[sourceIndex];
-  }
-
-  function lineAt(lines: Line[], index: number, length: number, center: number): Line {
-    if (!lines.length) return { x1: center, y1: center, x2: center, y2: center, white: 0.5, a: 0, w: 0 };
-    const sourceIndex = length <= 1 ? 0 : Math.round(index * (lines.length - 1) / (length - 1));
-    return lines[sourceIndex];
-  }
-
-  function interpolateFrame(from: OrbFrame, to: OrbFrame, amount: number, presetSize: number): OrbFrame {
-    const center = presetSize / 2;
-    const dotCount = Math.max(from.dots.length, to.dots.length);
-    const lineCount = Math.max(from.lines.length, to.lines.length);
-    const lerp = (start: number, end: number) => start + (end - start) * amount;
-    return {
-      dots: Array.from({ length: dotCount }, (_, index) => {
-        const source = dotAt(from.dots, index, dotCount, center);
-        const target = dotAt(to.dots, index, dotCount, center);
-        return {
-          x: lerp(source.x, target.x), y: lerp(source.y, target.y), z: lerp(source.z, target.z),
-          r: lerp(source.r, target.r), white: lerp(source.white, target.white),
-          a: lerp(source.a ?? 1, target.a ?? 1),
-        };
-      }),
-      lines: Array.from({ length: lineCount }, (_, index) => {
-        const source = lineAt(from.lines, index, lineCount, center);
-        const target = lineAt(to.lines, index, lineCount, center);
-        return {
-          x1: lerp(source.x1, target.x1), y1: lerp(source.y1, target.y1),
-          x2: lerp(source.x2, target.x2), y2: lerp(source.y2, target.y2),
-          white: lerp(source.white, target.white), a: lerp(source.a ?? 1, target.a ?? 1),
-          w: lerp(source.w, target.w),
-        };
-      }),
-    };
-  }
+  let canvas: HTMLCanvasElement;
+  let shown: ActivityThinkingState | undefined, before: ActivityThinkingState | undefined;
+  let changedAt = -Infinity;
+  let sync: (() => void) | undefined;
 
   $effect(() => {
-    const nextState = orbState;
-    if (nextState === requestedState) return;
-    transitionFrom = renderedFrame
-      ? { dots: renderedFrame.dots.map((dot) => ({ ...dot })), lines: renderedFrame.lines.map((line) => ({ ...line })) }
-      : null;
-    transitionStartedAt = typeof performance === "undefined" ? 0 : performance.now();
-    requestedState = nextState;
-    syncAnimation?.();
-  });
-
-  $effect(() => {
-    paused;
-    size;
-    speed;
-    syncAnimation?.();
+    if (activity !== shown) { before = shown; shown = activity; changedAt = performance.now(); }
+    void paused; void size;
+    sync?.();
   });
 
   onMount(() => {
-    if (!canvas) return;
     const context = canvas.getContext("2d");
     if (!context) return;
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let intersecting = true;
-    let frameId = 0;
-    let running = false;
+    const calmer = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let visible = true, timer = 0, frame = 0, picture: ImageData | null = null, light = [0, 0, 0], strong = light, colorAt = -Infinity, space = -1;
+
+    /** The colors around the drawing, read again now and then because the look can change. */
+    function readColors(now: number) {
+      if (now - colorAt < 1000) return;
+      colorAt = now;
+      const style = getComputedStyle(canvas);
+      [light, strong] = [style.color, style.outlineColor].map((color) => {
+        context!.clearRect(0, 0, 1, 1);
+        context!.fillStyle = color;
+        context!.fillRect(0, 0, 1, 1);
+        return [...context!.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+      });
+    }
 
     function draw(now: number) {
-      if (!canvas || !context) return;
-      const presetSize = presetFor(size);
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const pixelSize = Math.max(1, Math.round(size * dpr));
-      if (canvas.width !== pixelSize || canvas.height !== pixelSize) {
-        canvas.width = pixelSize;
-        canvas.height = pixelSize;
+      const ratio = window.devicePixelRatio || 1, cell = Math.max(2, Math.floor((size * ratio) / BOARD)), side = cell * BOARD;
+      const around = (size - side / ratio) / 2;
+      if (canvas.width !== side || around !== space) {
+        // Whole pixels for each light, and the drawing centered in the space it was given.
+        canvas.width = canvas.height = side; canvas.style.padding = `${around}px`;
+        space = around; picture = null; colorAt = -Infinity;
       }
-      const scale = size / presetSize;
-      context.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
-      context.clearRect(0, 0, presetSize, presetSize);
-
-      const target = frameFor(requestedState, presetSize, reducedMotion.matches ? 420 : now);
-      const progress = transitionFrom && !reducedMotion.matches
-        ? ease((now - transitionStartedAt) / 320)
-        : 1;
-      renderedFrame = transitionFrom && progress < 1
-        ? interpolateFrame(transitionFrom, target, progress, presetSize)
-        : target;
-      if (progress >= 1) transitionFrom = null;
-      paintFrame(context, renderedFrame, Boolean(canvas.closest(".dark")));
+      readColors(now);
+      picture ??= context!.createImageData(side, side);
+      const seconds = calmer.matches ? STILL_SECONDS : now / 1000, state = shown ?? activity;
+      const change = calmer.matches ? 1 : (now - changedAt) / 1000 / CHANGE_SECONDS;
+      const lights = dotBoard(state, seconds, before ?? state, change), { data } = picture, gap = Math.max(1, Math.round(cell / 5));
+      const radius = (cell - gap) / 2;
+      for (let y = 0; y < side; y++) {
+        for (let x = 0; x < side; x++) {
+          const column = Math.floor(x / cell), row = Math.floor(y / cell), at = (y * side + x) * 4;
+          // Small lights are square, as a circle of two pixels is; larger ones are round.
+          const inside = cell < 5 ? Number(x % cell < cell - gap && y % cell < cell - gap)
+            : Math.max(0, Math.min(1, radius + 0.5 - Math.hypot((x % cell) + 0.5 - radius, (y % cell) + 0.5 - radius)));
+          const lit = lights[row * BOARD + column], peak = Math.max(0, lit - 0.8) * 2.5;
+          for (let channel = 0; channel < 3; channel++) data[at + channel] = light[channel] + (strong[channel] - light[channel]) * peak;
+          data[at + 3] = hasLight(column, row) ? inside * 255 * (0.1 + 0.9 * lit) : 0;
+        }
+      }
+      context!.putImageData(picture, 0, 0);
+      onframe?.(seconds);
     }
 
-    function loop(now: number) {
+    const stop = () => { window.clearTimeout(timer); window.cancelAnimationFrame(frame); };
+    function next(now: number) {
       draw(now);
-      if (running) frameId = requestAnimationFrame(loop);
+      timer = window.setTimeout(() => { frame = window.requestAnimationFrame(next); }, FRAME_MS - 10);
     }
-
-    syncAnimation = () => {
-      const shouldRun = !paused && !reducedMotion.matches && intersecting && document.visibilityState !== "hidden";
-      if (shouldRun && !running) {
-        running = true;
-        frameId = requestAnimationFrame(loop);
-      } else if (!shouldRun && running) {
-        running = false;
-        cancelAnimationFrame(frameId);
-        draw(performance.now());
-      } else if (!shouldRun) {
-        draw(performance.now());
-      }
+    sync = () => {
+      stop();
+      if (!paused && !calmer.matches && visible && !document.hidden) frame = window.requestAnimationFrame(next);
+      else draw(performance.now());
     };
-
-    const observer = new IntersectionObserver(([entry]) => {
-      intersecting = entry.isIntersecting;
-      syncAnimation?.();
-    });
-    const onVisibilityChange = () => syncAnimation?.();
-    const onMotionChange = () => syncAnimation?.();
+    const observer = new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; sync?.(); });
+    const again = () => sync?.();
     observer.observe(canvas);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    reducedMotion.addEventListener("change", onMotionChange);
+    document.addEventListener("visibilitychange", again);
+    calmer.addEventListener("change", again);
     draw(performance.now());
-    syncAnimation();
 
     return () => {
-      running = false;
-      cancelAnimationFrame(frameId);
+      stop();
+      sync = undefined;
       observer.disconnect();
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-      reducedMotion.removeEventListener("change", onMotionChange);
-      syncAnimation = undefined;
+      document.removeEventListener("visibilitychange", again);
+      calmer.removeEventListener("change", again);
     };
   });
 </script>
@@ -185,6 +110,9 @@
 <canvas bind:this={canvas} aria-hidden="true" style:width={`${size}px`} style:height={`${size}px`}></canvas>
 
 <style>
-  canvas { display: block; flex: 0 0 auto; }
+  /* The lights take the color of the text around them; the strongest go toward the outline's, which draws no line. */
+  canvas { outline-color: var(--workspace-text, currentColor); }
+  /* A layer of its own, so a new picture does not paint the text around it again. */
+  canvas { display: block; flex: 0 0 auto; box-sizing: border-box; image-rendering: pixelated; will-change: transform; }
   .orb-accessibility { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 </style>

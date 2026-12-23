@@ -47,4 +47,16 @@ assert.equal(
   "the newest matching response should win",
 );
 
+// Each step of an agent compares all the answers of a long conversation with one another again. That has to be cheap,
+// or typing waits for it: at first it took a third of a second for every step.
+const answers = Array.from({ length: 90 }, (_, answer) =>
+  Array.from({ length: 260 }, (_, word) => `answer${answer}word${word}`).join(" "));
+const compareAll = () => {
+  const started = performance.now();
+  for (const left of answers) for (const right of answers) assert.equal(sameResponseText(left, right), left === right);
+  return performance.now() - started;
+};
+const [first, again] = [compareAll(), Math.min(compareAll(), compareAll())];
+assert.ok(again < 250, `comparing the same answers again took ${again.toFixed(0)} ms (${first.toFixed(0)} ms at first)`);
+
 console.log("response deduplication test suite passed");

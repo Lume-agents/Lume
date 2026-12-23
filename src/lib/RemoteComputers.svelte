@@ -540,16 +540,16 @@
 </div>
 
 <style>
-  .remote-computers { --ink: var(--lume-ink-light, #35423d); --muted: var(--lume-ink-muted-light, #89938f); --line: var(--lume-line-light, rgba(92, 111, 103, 0.14)); --surface: var(--lume-raised-light, rgba(255, 255, 255, 0.48)); display: grid; gap: 10px; color: var(--ink); font-size: 10px; }
+  .remote-computers { --ink: var(--lume-ink-light, #35423d); --muted: var(--lume-ink-muted-light, #89938f); --line: var(--lume-line-light, rgba(92, 111, 103, 0.14)); --surface: var(--lume-raised-light, rgba(255, 255, 255, 0.48)); display: grid; gap: 10px; color: var(--ink); font-size: var(--settings-small, 10px); }
   .dark { --ink: var(--lume-ink-dark, #dce6e0); --muted: var(--lume-ink-muted-dark, #8e9b94); --line: var(--lume-line-dark, rgba(190, 209, 200, 0.14)); --surface: var(--lume-raised-dark, #25312c); --desktop-windows: #75bce9; }
-  .block { padding: 10px 11px; display: grid; gap: 7px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--surface) 35%, transparent); }
+  .block { padding: var(--settings-pad, 10px 11px); display: grid; gap: 8px; border: 1px solid var(--line); border-radius: var(--settings-radius, 12px); background: var(--settings-card, color-mix(in srgb, var(--surface) 35%, transparent)); }
   .paired-devices { display: grid; gap: 7px; }
-  .device-card { min-width: 0; padding: 9px 11px; display: flex; align-items: center; gap: 9px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--surface) 35%, transparent); }
+  .device-card { min-width: 0; padding: var(--settings-pad, 9px 11px); display: flex; align-items: center; gap: 9px; border: 1px solid var(--line); border-radius: var(--settings-radius, 12px); background: var(--settings-card, color-mix(in srgb, var(--surface) 35%, transparent)); }
   .row { min-height: 28px; display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .title { flex: 1; min-width: 0; display: grid; gap: 1px; }
-  .title strong, .heading { overflow: hidden; font-size: 10.5px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+  .title { flex: 1; min-width: 0; display: grid; gap: 2px; }
+  .title strong, .heading { overflow: hidden; font-size: var(--settings-font, 10.5px); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
   .heading { flex: 1; }
-  .title small { overflow: hidden; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+  .title small { overflow: hidden; color: var(--muted); font-size: var(--settings-small, 10px); text-overflow: ellipsis; white-space: nowrap; }
   .state { display: inline-flex; align-items: center; gap: 5px; }
   .state i { width: 6px; height: 6px; border-radius: 50%; background: #8a9891; }
   .state.online i { background: #4daa77; }
@@ -558,9 +558,9 @@
   .computer { display: grid; gap: 6px; min-width: 0; }
   .remote-launcher { display: grid; gap: 6px; padding: 8px 9px; border: 1px solid var(--line); border-radius: 9px; background: color-mix(in srgb, var(--surface) 45%, transparent); }
   .remote-launcher-fields, .remote-launcher-actions { display: flex; gap: 6px; min-width: 0; }
-  .remote-launcher select { flex: 1; min-width: 0; height: 28px; padding: 0 7px; border: 1px solid var(--line); border-radius: 7px; color: inherit; background: transparent; font: inherit; }
+  .remote-launcher select { flex: 1; min-width: 0; height: 2.8em; padding: 0 7px; border: 1px solid var(--line); border-radius: 7px; color: inherit; background: transparent; font: inherit; }
   .remote-launcher-hint { color: var(--muted); line-height: 1.4; }
-  .otp-setting { padding-top: 4px; border-top: 1px solid var(--line); }
+  .otp-setting { padding-top: 9px; border-top: 1px solid var(--line); }
   .otp-setup { display: flex; align-items: start; gap: 10px; min-width: 0; padding-top: 5px; border-top: 1px solid var(--line); }
   .otp-copy, .otp-reconnect { min-width: 0; flex: 1; display: grid; gap: 5px; }
   .otp-copy small, .otp-confirm { color: var(--muted); line-height: 1.4; }
@@ -571,26 +571,27 @@
   .otp-warning { margin: 0; color: #c97d4e; line-height: 1.45; overflow-wrap: anywhere; }
   .otp-confirm { display: grid; gap: 6px; padding-top: 5px; border-top: 1px solid var(--line); }
   .otp-confirm div { display: flex; gap: 5px; }
-  button { min-height: 26px; padding: 0 9px; flex-shrink: 0; border: 1px solid var(--line); border-radius: 7px; color: var(--ink); background: transparent; font: inherit; font-size: 10px; cursor: pointer; }
+  button { min-height: 2.6em; padding: 0 .95em; flex-shrink: 0; border: 1px solid var(--line); border-radius: .75em; color: var(--ink); background: transparent; font: inherit; font-size: var(--settings-small, 10px); font-weight: 600; cursor: pointer; transition: border-color 140ms ease, background 140ms ease; }
+  button:not(.primary):hover:not(:disabled) { border-color: color-mix(in srgb, var(--lume-accent-strong, #397b5c) 45%, var(--line)); background: color-mix(in srgb, var(--lume-accent-strong, #397b5c) 8%, transparent); }
   button:disabled { opacity: .5; cursor: default; }
   button.primary { border-color: transparent; color: #fff; background: var(--lume-accent-strong, #397b5c); }
   button.wide { width: 100%; }
-  input:not([type="checkbox"]) { flex: 1; min-width: 0; height: 28px; padding: 0 9px; border: 1px solid var(--line); border-radius: 8px; color: inherit; background: transparent; font: inherit; }
+  input:not([type="checkbox"]) { flex: 1; min-width: 0; height: 2.8em; padding: 0 .9em; border: 1px solid var(--line); border-radius: .75em; color: inherit; background: transparent; font: inherit; }
   .switch-row { position: relative; cursor: pointer; }
   .switch-row > span:first-child { flex: 1; }
-  .switch-row.compact { min-height: 24px; }
+  .switch-row.compact { min-height: 26px; }
   .switch-row input { position: absolute; opacity: 0; pointer-events: none; }
-  .track { position: relative; width: 28px; height: 16px; flex: 0 0 auto; border-radius: 999px; background: color-mix(in srgb, var(--muted) 35%, transparent); transition: background 140ms ease; }
-  .track::after { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; content: ""; transition: transform 140ms ease; }
+  .track { position: relative; width: calc(var(--settings-switch, 16px) * 1.75); height: var(--settings-switch, 16px); flex: 0 0 auto; border-radius: 999px; background: color-mix(in srgb, var(--muted) 35%, transparent); transition: background 140ms ease; }
+  .track::after { position: absolute; top: 2px; left: 2px; width: calc(var(--settings-switch, 16px) - 4px); height: calc(var(--settings-switch, 16px) - 4px); border-radius: 50%; background: #fff; content: ""; transition: transform 140ms ease; }
   .switch-row input:checked + .track { background: var(--lume-accent-strong, #397b5c); }
-  .switch-row input:checked + .track::after { transform: translateX(12px); }
+  .switch-row input:checked + .track::after { transform: translateX(calc(var(--settings-switch, 16px) * .75)); }
   .switch-row input:focus-visible + .track { outline: 2px solid var(--lume-accent-strong, #397b5c); outline-offset: 2px; }
   .pairing { display: flex; gap: 10px; align-items: center; }
   .qr-box { width: 96px; height: 96px; flex: 0 0 auto; border-radius: 8px; background: #fff; }
   .pairing > div { min-width: 0; flex: 1; display: grid; gap: 6px; }
-  .pairing code { display: block; max-height: 48px; overflow: hidden; color: var(--muted); font-size: 10px; word-break: break-all; }
+  .pairing code { display: block; max-height: 4.8em; overflow: hidden; color: var(--muted); font-size: var(--settings-small, 10px); word-break: break-all; }
   .actions { display: flex; align-items: center; gap: 8px; }
   .actions small { color: var(--muted); }
   .code { letter-spacing: .12em; }
-  @media (prefers-reduced-motion: reduce) { .track, .track::after { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { button, .track, .track::after { transition: none; } }
 </style>

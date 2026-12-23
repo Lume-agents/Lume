@@ -168,7 +168,7 @@ export interface HubEventEnvelope {
   eventId: string;
   sequence: number;
   occurredAt: number;
-  type: "sessions_changed" | "workflows_changed" | "usage_reset" | "scheduled_task";
+  type: "sessions_changed" | "workflows_changed" | "automations_changed" | "notes_changed" | "usage_reset" | "scheduled_task";
   agent?: AgentKind;
   windowId?: string;
   windowLabel?: string;

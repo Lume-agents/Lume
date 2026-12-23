@@ -283,7 +283,7 @@
   .chevron.open { transform: rotate(180deg); opacity: 1; }
   .ref { max-width: 45%; flex: 0 1 auto; overflow: hidden; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 35%, transparent); border-radius: 999px; color: var(--workspace-accent); background: color-mix(in srgb, var(--workspace-accent) 9%, transparent); font-size: 10px; font-weight: 650; line-height: 1.6; text-overflow: ellipsis; white-space: nowrap; }
   .ref.tag { color: #d6a441; border-color: rgba(214, 164, 65, .4); background: rgba(214, 164, 65, .1); }
-  .ref.current { color: #fff; background: var(--workspace-accent); }
+  .ref.current { color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .detail { min-width: 0; padding: 2px 8px 12px 2px; display: grid; gap: 9px; }
   .committed { margin: 0; overflow: hidden; color: var(--workspace-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
   .committed b { color: var(--workspace-text); font-weight: 600; }

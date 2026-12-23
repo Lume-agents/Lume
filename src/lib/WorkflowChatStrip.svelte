@@ -94,13 +94,13 @@
   .strip-copy strong { color: var(--workspace-strong); font-size: 11px; font-weight: 720; }
   .strip-copy small { display: flex; align-items: center; gap: 5px; color: var(--workspace-muted); font-size: 10px; font-weight: 600; }
   .strip-copy small i { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: var(--strip-tone); }
-  .workflow-strip.tone-running .strip-copy small i { animation: strip-pulse 1.8s ease-out infinite; }
+  .workflow-strip.tone-running .strip-copy small i { animation: strip-pulse 1.8s steps(5) infinite; }
   .strip-copy .strip-warning { color: #b9852f; }
   .strip-copy .strip-error { color: #c86662; white-space: normal; }
   .strip-actions { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; }
   .strip-actions button { min-height: 26px; padding: 0 10px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-text); background: var(--workspace-raised); font: inherit; font-size: 11px; font-weight: 680; cursor: pointer; }
   .strip-actions button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--strip-tone) 45%, var(--workspace-line)); }
-  .strip-actions button.primary { border-color: transparent; color: var(--workspace-raised); background: var(--workspace-accent); }
+  .strip-actions button.primary { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .strip-actions button:disabled { opacity: .55; cursor: default; }
   .strip-actions .strip-open { width: 26px; padding: 0; justify-content: center; color: var(--workspace-muted); }
   @keyframes strip-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--strip-tone) 55%, transparent); } 100% { box-shadow: 0 0 0 6px transparent; } }

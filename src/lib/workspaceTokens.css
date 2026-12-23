@@ -13,6 +13,7 @@
     --workspace-muted: var(--lume-ink-muted-light);
     --workspace-faint: var(--lume-ink-faint-light);
     --workspace-accent: var(--lume-accent-strong);
+    --workspace-on-accent: var(--lume-on-accent-light);
     --workspace-accent-soft: var(--lume-accent-soft-light);
     --workspace-subtle: var(--lume-subtle-light);
     --workspace-message: var(--lume-message-light);
@@ -40,6 +41,7 @@
     --workspace-muted: var(--lume-ink-muted-dark);
     --workspace-faint: var(--lume-ink-faint-dark);
     --workspace-accent: var(--lume-accent);
+    --workspace-on-accent: var(--lume-on-accent-dark);
     --workspace-accent-soft: var(--lume-accent-soft-dark);
     --workspace-subtle: var(--lume-subtle-dark);
     --workspace-message: var(--lume-message-dark);

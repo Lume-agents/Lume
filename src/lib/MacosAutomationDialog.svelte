@@ -48,6 +48,6 @@
   small { display: block; margin-top: 9px; color: var(--workspace-muted, #a8b9ae); font-size: 11px; line-height: 1.4; }
   .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
   button { cursor: pointer; border: 0; border-radius: 7px; padding: 9px 16px; color: var(--workspace-strong, #e9f2eb); background: color-mix(in srgb, var(--workspace-strong, #e9f2eb) 10%, transparent); }
-  .primary { color: var(--workspace-pane, #18221f); background: var(--workspace-accent, #8acaab); font-weight: 700; }
+  .primary { color: var(--workspace-on-accent); background: var(--workspace-accent, #8acaab); font-weight: 700; }
   button:focus-visible { outline: 2px solid var(--workspace-accent, #8acaab); outline-offset: 2px; }
 </style>

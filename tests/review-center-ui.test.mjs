@@ -63,7 +63,7 @@ function fixture() {
       if (command === "list_workflow_history") return [{ run, group: { id: "wf-1", steps: [], connections: [{ id: "c1", fromStepId: "s1", toStepId: "s2" }] }, events: [], steps: [{ stepId: "s1", roleLabel: "Planejador" }, { stepId: "s2", roleLabel: "Implementador" }] }];
       if (command === "get_workflow_run") return run;
       if (command === "approve_workflow_handoff") return { ...run, status: "running", pendingConnectionId: undefined, handoffApproved: true };
-      if (command === "get_session_repository") return { root: "/fixture/lume", name: "lume", branch: "main", head: "abc", upstream: null, ahead: 0, behind: 0, staged: 0, modified: 1, untracked: 0, conflicts: 0, files: [{ path: "notes.txt", index: " ", worktree: "M", conflict: false, untracked: false }], commits: [], days: [], activityLimited: false, shallow: false, github: null, fetchedAt: 1 };
+      if (command === "get_session_repository") return { root: "/fixture/lume", name: "lume", branch: "main", head: "abc", upstream: null, ahead: 0, behind: 0, staged: 0, modified: 4, untracked: 0, conflicts: 0, files: ["notes.txt", "src/api/cart.ts", "docs/guide.md", "src/api/total.ts"].map((path) => ({ path, index: " ", worktree: "M", conflict: false, untracked: false })), commits: [], days: [], activityLimited: false, shallow: false, github: null, fetchedAt: 1 };
       if (command === "get_session_repository_diff") return { path: args.path, diff: "diff --git a/notes.txt b/notes.txt\n@@ -1,1 +1,2 @@\n keep\n+from git", binary: false, untracked: false };
       return [];
     },
@@ -192,6 +192,14 @@ try {
   await wait("document.querySelector('.diff-path strong')?.title === 'notes.txt'");
   await wait("Array.from(document.querySelectorAll('.split-cell.line-added')).some((line) => line.textContent.includes('from git'))");
   assert.ok(await evaluate("window.__calls.some(([command, args]) => command === 'get_session_repository_diff' && args.path === 'notes.txt')"));
+  // Files of the same folder are together under it, by name, and j follows the list as it is shown.
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.review-files .folder-name, .review-files .file-open > span:last-of-type')].map((item) => item.textContent.trim())"), ["notes.txt", "src/api", "cart.ts", "total.ts", "guide.md"]);
+  const visited = [];
+  for (let index = 0; index < 4; index += 1) {
+    await key("j");
+    visited.push(await evaluate("document.querySelector('.file-row.active .file-open').title"));
+  }
+  assert.deepEqual(visited, ["src/api/cart.ts", "src/api/total.ts", "docs/guide.md", "notes.txt"]);
   await screenshot("review-git");
   assert.ok(await evaluate("window.__calls.some(([command, args]) => command === 'set_review_decision' && args.decision === 'approved')"));
   await click(".close-review");

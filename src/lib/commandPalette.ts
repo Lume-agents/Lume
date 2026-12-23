@@ -28,6 +28,8 @@ export interface PaletteCommand {
   icon: LumeIconName;
   agent?: AgentKind;
   section?: string;
+  /** Only listed when searched for, so many of a kind do not crowd out the others. */
+  searchOnly?: boolean;
 }
 
 export interface PaletteItem {
@@ -295,6 +297,7 @@ export function buildPaletteItems(input: BuildPaletteInput): {
     const cmdLimit = category === "commands" ? 32 : term ? 8 : 8;
     const cmdItems: PaletteItem[] = [];
     for (const command of input.commands) {
+      if (command.searchOnly && !term) continue;
       const score = fuzzyScore(
         term,
         command.title,

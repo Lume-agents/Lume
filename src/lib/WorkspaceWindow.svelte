@@ -1,10 +1,8 @@
 <script lang="ts">
   import RemoteComputerBadge from "$lib/RemoteComputerBadge.svelte";
-  import SettingsIcon from "$lib/SettingsIcon.svelte";
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, type ComponentProps } from "svelte";
   import { fade, fly, slide } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
-  import { animatedDisclosure } from "$lib/animatedDisclosure";
   import { sessionLauncherTransition } from "$lib/sessionLauncherTransition";
   import { emit, listen } from "@tauri-apps/api/event";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -31,12 +29,22 @@
   import WorkspaceHeaderIcon from "$lib/WorkspaceHeaderIcon.svelte";
   import WorkspaceSidebarToggleIcon from "$lib/WorkspaceSidebarToggleIcon.svelte";
   import { copyResolvedColorTokens } from "$lib/floatingTheme";
-  import { codeFonts, ensureCustomFonts, importCustomFont, listCustomFonts, removeCustomFont, uiFonts, type CustomFont } from "$lib/fonts";
-  import { appearanceAttributes, appearanceThemes, backdropBackground, backdropEffects, normalizeBackdrop, workspaceCanvas } from "$lib/appearance";
+  import { ensureCustomFonts, importCustomFont, listCustomFonts, removeCustomFont, type CustomFont } from "$lib/fonts";
+  import { appearanceAttributes, appearanceThemes, backdropBackground, backdropColors, backdropEffects, normalizeBackdrop, normalizePanelOpacity, normalizePanelStyle, paintedBackdrop, workspaceCanvas } from "$lib/appearance";
+  import LiveWallpaper from "$lib/LiveWallpaper.svelte";
+  import LiveWallpaperPicker from "$lib/LiveWallpaperPicker.svelte";
+  import { normalizeMascot } from "$lib/effortMood";
   import AppearanceSettings from "$lib/AppearanceSettings.svelte";
+  import FontSettings from "$lib/FontSettings.svelte";
+  import LookHero from "$lib/LookHero.svelte";
+  import SettingSlider from "$lib/SettingSlider.svelte";
+  import WorkspaceSettings from "$lib/WorkspaceSettings.svelte";
+  import { appearanceLooks, keepOwnLook, lookPatch, plainLook } from "$lib/appearanceLooks";
+  import type { AppearanceTab } from "$lib/appearanceTabs";
+  import type { SettingsPage } from "$lib/settingsIndex";
   import ContextCompactionSettings from "$lib/ContextCompactionSettings.svelte";
   import { isContextCompactionCustomized, mirrorLegacyContextCompaction, normalizeContextCompaction, readLegacyContextCompaction } from "$lib/contextCompaction";
-  import { applyInterfaceScale, interfaceScaleOptions } from "$lib/interfaceScale";
+  import { applyInterfaceScale } from "$lib/interfaceScale";
   import LumeSelect from "$lib/LumeSelect.svelte";
   import RemoteComputers from "$lib/RemoteComputers.svelte";
   import { collectAgentAlerts } from "$lib/agentAlerts";
@@ -56,6 +64,7 @@
   import { boardTour, boardTourKey, workspaceTour, workspaceTourKey } from "$lib/tours";
   import { tourDemoSession } from "$lib/tourDemoSession";
   import ThreadAvatar from "$lib/ThreadAvatar.svelte";
+  import WorkspaceStart from "$lib/WorkspaceStart.svelte";
   import SessionEnvironmentMenu from "$lib/SessionEnvironmentMenu.svelte";
   import { sessionShells } from "$lib/sessionShells";
   import { hasOpenWorkspacePane, resolveLiveResumableSession, resolveWorkspaceSessionId, type WorkspaceSessionReference } from "$lib/sessionIdentity";
@@ -123,17 +132,6 @@
     type CliInstallPlan,
   } from "$lib/lume";
 
-  type SettingsSectionKey =
-    | "appearance"
-    | "preferences"
-    | "agents"
-    | "companions"
-    | "externalDetectors"
-    | "shortcuts"
-    | "projectProfiles"
-    | "remoteComputers"
-    | "mobileAccess"
-    | "reset";
   type SettingsDataResource =
     | "integrations"
     | "vscode"
@@ -142,7 +140,7 @@
     | "pairedDevices"
     | "monitors";
 
-  const settingsSectionResources: Record<SettingsSectionKey, SettingsDataResource[]> = {
+  const settingsPageResources: Record<SettingsPage, SettingsDataResource[]> = {
     appearance: [],
     preferences: ["monitors"],
     agents: ["integrations"],
@@ -152,7 +150,6 @@
     projectProfiles: ["integrations", "monitors"],
     remoteComputers: [],
     mobileAccess: ["mobileStatus", "pairedDevices"],
-    reset: [],
   };
 
   type WorkspaceDropIntent = {
@@ -192,7 +189,7 @@
   const appearanceKeys = [
     "language", "darkMode", "appearanceTheme", "accentColor", "accentOpacity", "darkBase", "lightBase", "uiFont", "codeFont", "interfaceScale",
     "workspaceBackgroundColor", "workspaceBackgroundOpacity", "workspaceLightBackgroundColor", "workspaceLightBackgroundOpacity",
-    "workspaceDarkBackgroundColor", "workspaceDarkBackgroundOpacity", "customDarkSurfaces", "customLightSurfaces", "backdrop",
+    "workspaceDarkBackgroundColor", "workspaceDarkBackgroundOpacity", "customDarkSurfaces", "customLightSurfaces", "backdrop", "panelStyle", "panelOpacity",
   ] as const satisfies readonly (keyof Preferences)[];
   function savedAppearance(): Partial<Preferences> {
     try {
@@ -210,14 +207,13 @@
   let systemDark = $state(typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches);
   let settingsOpen = $state(false);
   let settingsLoading = $state(false);
-  let settingsLoadingSections = $state<SettingsSectionKey[]>([]);
+  let settingsLoadingSections = $state<SettingsPage[]>([]);
+  /** The page open in the settings; without one they show their home. */
+  let settingsPage = $state<SettingsPage | null>(null);
+  let appearanceTab = $state<AppearanceTab>("looks");
   let settingsSaving = $state(false);
   let settingsError = $state("");
   let customFonts = $state<CustomFont[]>([]);
-  const fontOptions = (choices: typeof uiFonts) => [
-    ...choices.map((choice) => ({ value: choice.value, label: tr(choice.label, choice.labelPt) })),
-    ...customFonts.map((font) => ({ value: "custom:" + font.id, label: font.name })),
-  ];
   async function importFont(target: "uiFont" | "codeFont") {
     const selected = await withNativeDialog(() => openDialog({ multiple: false, directory: false, title: tr("Import a font", "Importar uma fonte"), filters: [{ name: tr("Fonts", "Fontes"), extensions: ["ttf", "otf", "woff", "woff2"] }] }));
     if (typeof selected !== "string") return;
@@ -236,24 +232,13 @@
     if (Object.keys(patch).length) await savePreferencePatch(patch);
   }
   onMount(() => { void listCustomFonts().then((fonts) => { customFonts = fonts; }).catch(() => undefined); });
-  let settingsSections = $state({
-    appearance: false,
-    preferences: false,
-    agents: false,
-    companions: false,
-    externalDetectors: false,
-    shortcuts: false,
-    projectProfiles: false,
-    remoteComputers: false,
-    mobileAccess: false,
-    reset: false,
-  });
   const settingsResourceLoadedAt = new Map<SettingsDataResource, number>();
   const settingsResourceRequests = new Map<SettingsDataResource, Promise<void>>();
-  const settingsSectionRequests = new Map<SettingsSectionKey, Promise<void>>();
+  const settingsPageRequests = new Map<SettingsPage, Promise<void>>();
   let settingsResourceLoadingCount = 0;
   let shortcutRegistrationError = $state<string | null>(null);
   let settingsMessage = $state("");
+  const wallpapers = { Picture: LiveWallpaper, Scenes: LiveWallpaperPicker };
   let integrations = $state<IntegrationStatus[]>([]);
   let cliPlans = $state<CliInstallPlan[]>([]);
   let installingPlan = $state<CliInstallPlan | null>(null);
@@ -309,6 +294,8 @@
   let streamMessages = $state(true);
   let showResponseTime = $state(false);
   let workspaceBackgroundImage = $state("");
+  // The picture stays saved while something else is behind the chats.
+  let workspaceBackgroundImageShown = $state(true);
   let workspaceBackgroundImageOpacity = $state(100);
   // Where the image sits when it is larger than the window: 0 is one edge, 100 the other.
   let workspaceBackgroundImageOffset = $state({ x: 50, y: 50 });
@@ -465,6 +452,7 @@
   const workspaceResponseTimeKey = "lume:workspace-response-time:v1";
   const workspaceBackgroundImageKey = "lume:workspace-background-image:v1";
   const workspaceBackgroundImageOpacityKey = "lume:workspace-background-image-opacity:v1";
+  const workspaceBackgroundImageHiddenKey = "lume:workspace-background-image-hidden:v1";
   const workspaceBackgroundImageOffsetKey = "lume:workspace-background-image-offset:v1";
   const agentMessageSurfaceKey = "lume:workspace-agent-message-surface:v1";
 
@@ -512,6 +500,7 @@
         workspaceBackgroundImage = dataUrl;
         // A new image starts with readable agent messages; the user can turn it off.
         setAgentMessageSurface(true);
+        showBackgroundImage();
         settingsMessage = tr("Workspace background updated.", "Fundo do Workspace atualizado.");
       } catch {
         settingsError = tr("This image could not be saved as a background.", "Não foi possível salvar esta imagem como fundo.");
@@ -526,6 +515,20 @@
       if (workspaceBackgroundInput) workspaceBackgroundInput.value = "";
     };
     image.src = source;
+  }
+
+  function setBackgroundImageShown(shown: boolean) {
+    workspaceBackgroundImageShown = shown;
+    try { if (shown) localStorage.removeItem(workspaceBackgroundImageHiddenKey); else localStorage.setItem(workspaceBackgroundImageHiddenKey, "true"); }
+    catch { /* Keep the choice for this window. */ }
+  }
+
+  /** Puts the user's picture behind the chats, in the place of a scene; without one yet, asks for it. */
+  function showBackgroundImage() {
+    if (!workspaceBackgroundImage) { workspaceBackgroundInput?.click(); return; }
+    setBackgroundImageShown(true);
+    const { live, ...paint } = normalizeBackdrop(preferences.backdrop);
+    if (live.scene !== "none") void savePreferencePatch({ backdrop: { ...paint, live: { ...live, scene: "none" } } });
   }
 
   function removeBackgroundImage() {
@@ -980,10 +983,19 @@
   );
   const canvas = $derived(workspaceCanvas(preferences, darkMode));
   const workspaceCanvasColor = $derived(canvas.color);
-  const backdrop = $derived(normalizeBackdrop(preferences.backdrop));
+  const backdrop = $derived(paintedBackdrop(preferences, darkMode));
   const backdropAccent = $derived(appearance.accent ?? selectedAppearanceTheme.accent);
-  const backdropPaint = $derived(backdropBackground(backdrop, canvas.color, backdropAccent));
+  const backdropPaint = $derived(backdropBackground(backdrop));
   const backdropLayers = $derived(backdropEffects(backdrop, backdropAccent));
+  // A live wallpaper takes the place of the background image, which stays saved for when the scene is turned off.
+  const liveWallpaper = $derived(backdrop.live.scene === "none" ? null : backdrop.live);
+  // Glass shows what is behind it; over a plain color there is nothing to show, so it stays solid.
+  const backgroundImage = $derived(workspaceBackgroundImageShown ? workspaceBackgroundImage : "");
+  const scenic = $derived(Boolean(backdropPaint || backdropLayers.glow || liveWallpaper || backgroundImage));
+  const chosenPanels = $derived(normalizePanelStyle(preferences.panelStyle));
+  const panelStyle = $derived(chosenPanels === "glass" && !scenic ? "solid" : chosenPanels);
+  const workingAgents = $derived(sessions.filter((session) => session.status === "running").length);
+  const agentAsking = $derived(sessions.some((session) => session.status === "permission_required" || session.pendingPermission || session.pendingQuestion));
   // A gradient shows through the chats, so their own canvas color steps aside.
   const workspaceCanvasOpacity = $derived(backdropPaint ? 0 : canvas.opacity);
   const detectedProjects = $derived.by(() => {
@@ -1007,7 +1019,7 @@
       root.dataset.appearance = appearance.theme;
       if (appearance.accentCss) {
         root.style.setProperty("--lume-accent", appearance.accentCss);
-        root.style.setProperty("--lume-accent-strong", appearance.accentCss);
+        root.style.setProperty("--lume-accent-strong", appearance.accentStrongCss ?? appearance.accentCss);
       } else {
         root.style.removeProperty("--lume-accent");
         root.style.removeProperty("--lume-accent-strong");
@@ -1154,6 +1166,14 @@
     if (maximizedPaneId) maximizedPaneId = session.id;
     persistWorkspaceLayout();
   }
+
+  // The start page offers the agents of this computer, so it looks for them once.
+  let integrationsRead = $state(false);
+  $effect(() => {
+    if (loading || primary || integrationsRead) return;
+    if (integrations.length) integrationsRead = true;
+    else void loadIntegrationStatuses().then((list) => { integrations = list; integrationsRead = true; }, () => { integrationsRead = true; });
+  });
 
   async function toggleLauncher() {
     launcherOpen = !launcherOpen;
@@ -2393,6 +2413,13 @@
         icon: "settings",
       },
       {
+        id: "open-appearance",
+        title: tr("Appearance", "Aparência"),
+        subtitle: tr("Looks, live scenes, colors, panels, text and mascot", "Visuais, cenários vivos, cores, painéis, texto e mascote"),
+        keywords: ["look", "theme", "visual", "tema", "wallpaper", "background", "papel", "parede", "fundo", "cenario", "cores", "colors", "font", "fonte", "mascot"],
+        icon: "image",
+      },
+      {
         id: "toggle-theme",
         title: darkMode ? tr("Switch to Light Mode", "Mudar para modo claro") : tr("Switch to Dark Mode", "Mudar para modo escuro"),
         subtitle: tr("Toggle Workspace appearance", "Alternar aparência do Workspace"),
@@ -2436,6 +2463,17 @@
         subtitle: `${sessionName(focusedSession)} · ${focusedSession.project}`,
         keywords: ["review", "revisao", "diff", "alteracoes"],
         icon: "diff",
+      });
+    }
+
+    for (const look of [...appearanceLooks, plainLook]) {
+      items.push({
+        id: `look:${look.id}`,
+        title: `${tr("Look", "Visual")}: ${tr(look.label, look.labelPt)}`,
+        subtitle: tr("Scene, colors and panels that go together", "Cenário, cores e painéis que combinam"),
+        keywords: [tr(look.label, look.labelPt), "look", "visual", "theme", "tema", "wallpaper"],
+        icon: "image",
+        searchOnly: true,
       });
     }
 
@@ -2511,7 +2549,15 @@
       void startSession(kind);
       return;
     }
+    if (commandId.startsWith("look:")) {
+      const look = [...appearanceLooks, plainLook].find(({ id }) => commandId === `look:${id}`);
+      if (!look) return;
+      keepOwnLook(preferences);
+      void savePreferencePatch(lookPatch(look, preferences));
+      return;
+    }
     switch (commandId) {
+      case "open-appearance": openSettingsPage("appearance"); break;
       case "open-automations": showAutomations(true); break;
       case "open-notes": showNotes(true); break;
       case "open-board": showWorkflowBoard(true); break;
@@ -2521,8 +2567,7 @@
         openReview();
         break;
       case "open-remote-computers":
-        openSettings();
-        setSettingsSectionOpen("remoteComputers", true);
+        openSettingsPage("remoteComputers");
         break;
       case "open-settings": openSettings(); break;
       case "toggle-theme": void updatePreference("darkMode", !darkMode); break;
@@ -2542,8 +2587,7 @@
       closeStageOverlays();
       selectSession(remoteSession);
     } else {
-      openSettings();
-      setSettingsSectionOpen("remoteComputers", true);
+      openSettingsPage("remoteComputers");
     }
   }
 
@@ -2781,47 +2825,67 @@
     }
   }
 
-  async function loadSettingsSectionData(section: SettingsSectionKey) {
-    const inFlight = settingsSectionRequests.get(section);
+  async function loadSettingsPageData(page: SettingsPage) {
+    const inFlight = settingsPageRequests.get(page);
     if (inFlight) return inFlight;
-    const resources = settingsSectionResources[section];
+    const resources = settingsPageResources[page];
     if (!resources.length) return;
 
-    settingsLoadingSections = [...settingsLoadingSections, section];
+    settingsLoadingSections = [...settingsLoadingSections, page];
     const request = Promise.all(resources.map(loadSettingsResource)).then(() => undefined);
-    settingsSectionRequests.set(section, request);
+    settingsPageRequests.set(page, request);
     try {
       await request;
     } finally {
-      settingsLoadingSections = settingsLoadingSections.filter((item) => item !== section);
-      if (settingsSectionRequests.get(section) === request) settingsSectionRequests.delete(section);
+      settingsLoadingSections = settingsLoadingSections.filter((item) => item !== page);
+      if (settingsPageRequests.get(page) === request) settingsPageRequests.delete(page);
     }
   }
 
   function closeSettings() {
     settingsOpen = false;
-    settingsSections = {
-      appearance: false,
-      preferences: false,
-      agents: false,
-      companions: false,
-      externalDetectors: false,
-      shortcuts: false,
-      projectProfiles: false,
-      remoteComputers: false,
-      mobileAccess: false,
-      reset: false,
-    };
+    resetConfirming = false;
   }
 
-  function setSettingsSectionOpen(section: SettingsSectionKey, open: boolean) {
-    settingsSections[section] = open;
-    if (open) void loadSettingsSectionData(section);
-  }
-
-  function openSettings() {
+  /** Opens the settings on one page, or on their home without one. */
+  function openSettingsPage(page: SettingsPage | null, tab?: AppearanceTab) {
     settingsOpen = true;
+    settingsPage = page;
+    if (tab) appearanceTab = tab;
+    if (page) { void loadSettingsPageData(page); return; }
+    // The home only shows how things are: what has to start a program to answer is asked once.
+    for (const resource of ["mobileStatus", "pairedDevices", "externalPlugins"] as const) void loadSettingsResource(resource);
+    if (!integrations.length) void loadSettingsResource("integrations");
   }
+
+  const openSettings = () => openSettingsPage(null);
+
+  /** The rows of the settings' home, each with how it is set now. */
+  const settingsGroups = $derived.by(() => {
+    const some = (names: string[]) => names.length > 2 ? `${names.slice(0, 2).join(", ")} ${tr("and", "e")} ${tr(`${names.length - 2} more`, `mais ${names.length - 2}`)}` : names.join(tr(" and ", " e "));
+    const connected = integrations.filter((integration) => integration.configured).map((integration) => integration.label);
+    const remotes = [...new Set(sessions.map((session) => session.remote?.computer).filter((name): name is string => Boolean(name)))];
+    const startup = { ask: tr("asks how to open", "pergunta como abrir"), orb: tr("opens as the Orb", "abre no Orb"), workspace: tr("opens the Workspace", "abre no Workspace") }[preferences.startupMode];
+    const phones = pairedDevices.length;
+    return [
+      { title: tr("General", "Geral"), rows: [
+        { id: "preferences", icon: "preferences", title: tr("Preferences", "Preferências"), status: `${language === "pt-BR" ? "Português" : "English"} · ${startup}` },
+        { id: "shortcuts", icon: "shortcuts", title: tr("Keyboard shortcuts", "Atalhos de teclado"), status: `${preferences.openShortcut} ${tr("opens Lume", "abre o Lume")}` },
+        { id: "projectProfiles", icon: "profiles", title: tr("Project profiles", "Perfis por projeto"), status: detectedProjects.length ? some(detectedProjects.map((project) => project.label)) : tr("Sounds, screen and permissions per project", "Sons, tela e permissões de cada projeto") },
+      ] },
+      { title: tr("Agents", "Agentes"), rows: [
+        { id: "agents", icon: "agents", title: tr("Agents", "Agentes"), status: connected.length ? some(connected) : tr("Install and connect each CLI", "Instale e conecte cada CLI") },
+        { id: "companions", icon: "companions", title: tr("Companions", "Companions"), status: tr("VS Code and browsers", "VS Code e navegadores") },
+        { id: "externalDetectors", icon: "detectors", title: tr("External detectors", "Detectores externos"), status: externalPlugins.length ? some(externalPlugins.map((plugin) => plugin.name)) : tr("Watch other CLIs", "Acompanhe outras CLIs") },
+      ] },
+      { title: tr("Connections", "Conexões"), rows: [
+        { id: "mobileAccess", icon: "mobile", title: tr("Mobile access", "Acesso mobile"), status: phones
+          ? `${tr(`${phones} paired ${phones === 1 ? "phone" : "phones"}`, `${phones} ${phones === 1 ? "celular pareado" : "celulares pareados"}`)} · Relay ${mobileStatus?.relayEnabled ? tr("on", "ligado") : tr("off", "desligado")}`
+          : tr("Follow the agents from your phone", "Acompanhe os agentes pelo celular") },
+        { id: "remoteComputers", icon: "remote", title: tr("Remote computers", "Computadores remotos"), status: remotes.length ? some(remotes) : tr("Use the agents of another computer", "Use os agentes de outro computador") },
+      ] },
+    ] satisfies ComponentProps<typeof WorkspaceSettings>["groups"];
+  });
 
   async function toggleIntegration(integration: IntegrationStatus) {
     if (!integration.installed || !integration.canConfigure) return;
@@ -3165,7 +3229,7 @@
     catch { /* Use the default when local storage is unavailable. */ }
     try { showResponseTime = localStorage.getItem(workspaceResponseTimeKey) === "true"; }
     catch { /* Use the default when local storage is unavailable. */ }
-    try { workspaceBackgroundImage = localStorage.getItem(workspaceBackgroundImageKey) ?? ""; }
+    try { workspaceBackgroundImage = localStorage.getItem(workspaceBackgroundImageKey) ?? ""; workspaceBackgroundImageShown = localStorage.getItem(workspaceBackgroundImageHiddenKey) !== "true"; }
     catch { /* Keep the theme background when local storage is unavailable. */ }
     try { agentMessageSurface = localStorage.getItem(agentMessageSurfaceKey) !== "false"; }
     catch { /* Agent messages keep their surface by default. */ }
@@ -3504,6 +3568,29 @@
   });
 </script>
 
+<!-- The background and its layers: behind the chats only, or behind the whole window when the panels let it through. -->
+{#snippet scenery()}
+  {#if backdropPaint}<div class="workspace-backdrop" style:background={backdropPaint} aria-hidden="true"></div>{/if}
+  {#if backdropLayers.glow}<div class="workspace-backdrop" style:background={backdropLayers.glow} aria-hidden="true"></div>{/if}
+  {#if backdropLayers.vignette}<div class="workspace-backdrop over" style:background={backdropLayers.vignette} aria-hidden="true"></div>{/if}
+  {#if backdropLayers.grain}<div class="workspace-backdrop over grain" style:background-image={backdropLayers.grain} style:opacity={backdropLayers.grainOpacity} aria-hidden="true"></div>{/if}
+  {#if liveWallpaper}
+    <div class="workspace-wallpaper">
+      <LiveWallpaper settings={liveWallpaper} mascot={normalizeMascot(preferences.mascot)} backdrop={backdropColors(backdrop, canvas.color, backdropAccent)}
+        look={`${darkMode} ${appearance.theme} ${appearance.accentCss ?? ""} ${appearance.baseCss}`} agents={workingAgents} asking={agentAsking} paused={panelStyle === "solid" && (stageTakeover || (reviewWide && reviewOpen))}
+        reading={() => document.querySelectorAll("[data-reading-area]")} beside={() => document.querySelector(".sidebar")} />
+    </div>
+  {:else if backgroundImage}
+    <div
+      class="workspace-wallpaper"
+      style:background-image={`url("${backgroundImage}")`}
+      style:opacity={`${workspaceBackgroundImageOpacity / 100}`}
+      style:background-position={`${workspaceBackgroundImageOffset.x}% ${workspaceBackgroundImageOffset.y}%`}
+      aria-hidden="true"
+    ></div>
+  {/if}
+{/snippet}
+
 <main
   class:dark={darkMode}
   class:sidebar-collapsed={sidebarCollapsed}
@@ -3511,15 +3598,19 @@
   class:searching={searchOpen}
   class:selecting={headerControl !== null}
   class="workspace terminal-window"
-  class:agent-message-surface={Boolean(workspaceBackgroundImage) && agentMessageSurface}
+  class:agent-message-surface={!liveWallpaper && Boolean(backgroundImage) && agentMessageSurface}
   data-appearance={appearance.theme}
   style={appearance.baseCss}
   style:--lume-accent={appearance.accentCss}
-  style:--lume-accent-strong={appearance.accentCss}
+  style:--lume-accent-strong={appearance.accentStrongCss}
   style:--workspace-background-color={workspaceCanvasColor}
   style:--workspace-background-opacity={`${workspaceCanvasOpacity}%`}
-  style:background={stageTakeover ? "var(--workspace-bg)" : `${backdropPaint || "linear-gradient(var(--workspace-chat-background), var(--workspace-chat-background))"}, var(--workspace-bg)`}
+  style:--panel-fill={`${normalizePanelOpacity(preferences.panelOpacity)}%`}
+  data-panels={panelStyle}
+  data-scenic={scenic ? "" : undefined}
+  style:background={stageTakeover && panelStyle === "solid" ? "var(--workspace-bg)" : `${backdropPaint || "linear-gradient(var(--workspace-chat-background), var(--workspace-chat-background))"}, var(--workspace-bg)`}
 >
+  {#if panelStyle !== "solid"}<div class="workspace-scenery">{@render scenery()}</div>{/if}
   {#if renameTakeoverSession}
     <CodexTakeoverDialog session={renameTakeoverSession} language={preferences.language} onClose={() => (renameTakeoverSession = null)} onTaken={() => { renameTakeoverSession = null; sessionContextMenu = null; void refreshSessionsAfterContextAction(); }} />
   {/if}
@@ -3916,82 +4007,39 @@
   {/if}
 
   {#if settingsOpen}
-    <div
-      class="settings-scrim"
-      role="presentation"
-      in:fade={{ duration: motionDuration(180) }}
-      out:fade={{ duration: motionDuration(120) }}
-      onclick={(event) => {
-        if (event.target === event.currentTarget) closeSettings();
-      }}
-    >
-      <aside class="workspace-settings" aria-label={tr("Lume settings", "Ajustes do Lume")} aria-busy={settingsLoading} in:fly={{ x: 22, duration: motionDuration(210), easing: cubicOut }} out:fly={{ x: 14, duration: motionDuration(140), easing: cubicOut }}>
-        <header>
-          <span>
-            <strong>{tr("Settings", "Ajustes")}</strong>
-          </span>
-          <button type="button" aria-label={tr("Close settings", "Fechar ajustes")} onclick={closeSettings}>
-            <LumeIcon name="close" size={16} />
-          </button>
-        </header>
-
-        <div class="settings-content">
-          <details class="settings-group" open={settingsSections.appearance} use:animatedDisclosure={(open) => setSettingsSectionOpen("appearance", open)}>
-            <summary><SettingsIcon name="appearance" />{tr("Appearance", "Aparência")}</summary>
-            <div class="settings-section-content">
-            {#if settingsSections.appearance}
-            <AppearanceSettings {preferences} {language} dark={darkMode} disabled={settingsSaving} onpatch={savePreferencePatch}>
-              {#snippet typography()}
-            <div class="workspace-setting-row font-setting">
-              <span><strong>{tr("Interface size", "Tamanho da interface")}</strong></span>
-              <LumeSelect ariaLabel={tr("Interface size", "Tamanho da interface")} value={String(preferences.interfaceScale ?? 100)} minWidth={150} options={interfaceScaleOptions(language)} onValueChange={(value) => void savePreferencePatch({ interfaceScale: Number(value) })} />
-            </div>
-            <div class="workspace-setting-row font-setting">
-              <span><strong>{tr("Interface font", "Fonte da interface")}</strong></span>
-              <LumeSelect ariaLabel={tr("Interface font", "Fonte da interface")} value={preferences.uiFont} minWidth={150} options={fontOptions(uiFonts)} onValueChange={(value) => void savePreferencePatch({ uiFont: value })} />
-              <button class="font-import" type="button" onclick={() => void importFont("uiFont")}><LumeIcon name="plus" size={14} />{tr("Import", "Importar")}</button>
-            </div>
-            <div class="workspace-setting-row font-setting">
-              <span><strong>{tr("Code and terminal font", "Fonte de código e terminal")}</strong></span>
-              <LumeSelect ariaLabel={tr("Code and terminal font", "Fonte de código e terminal")} value={preferences.codeFont} minWidth={150} options={fontOptions(codeFonts)} onValueChange={(value) => void savePreferencePatch({ codeFont: value })} />
-              <button class="font-import" type="button" onclick={() => void importFont("codeFont")}><LumeIcon name="plus" size={14} />{tr("Import", "Importar")}</button>
-            </div>
-            {#each customFonts as font (font.id)}
-              <div class="workspace-setting-row font-setting imported-font">
-                <span><strong>{font.name}</strong></span>
-                <button class="font-import" type="button" onclick={() => void deleteFont(font)}><LumeIcon name="trash" size={14} />{tr("Remove", "Remover")}</button>
+    <WorkspaceSettings {language} page={settingsPage} groups={settingsGroups} busy={settingsLoading} onopen={openSettingsPage} onclose={closeSettings}>
+      {#snippet hero()}
+        <LookHero {preferences} {language} dark={darkMode} {wallpapers} image={backgroundImage} onopen={() => openSettingsPage("appearance")} onmode={(dark) => void updatePreference("darkMode", dark)} />
+      {/snippet}
+      {#snippet footer()}
+        <UpdateBanner state={$appUpdates} language={preferences.language} dark={darkMode} />
+        <div class="reset-control">
+          {#if resetConfirming}<span>{tr("Restore every Lume setting?", "Restaurar todos os ajustes do Lume?")}</span><button type="button" onclick={() => resetConfirming = false}>{tr("Cancel", "Cancelar")}</button>{/if}
+          <button class:danger={resetConfirming} type="button" onclick={() => void resetSettings()}>{resetConfirming ? tr("Confirm reset", "Confirmar redefinição") : tr("Reset settings", "Redefinir ajustes")}</button>
+        </div>
+      {/snippet}
+      {#snippet body(page)}
+        {#if page === "appearance"}
+          <AppearanceSettings {preferences} {language} dark={darkMode} onpatch={savePreferencePatch} {wallpapers} preview={false} bind:tab={appearanceTab}
+            image={{ url: workspaceBackgroundImage, shown: workspaceBackgroundImageShown, show: showBackgroundImage, hide: () => setBackgroundImageShown(false) }}>
+            {#snippet typography()}
+              <FontSettings {preferences} {language} fonts={customFonts} sizes onpatch={savePreferencePatch} onimport={importFont} onremove={deleteFont} />
+            {/snippet}
+            {#snippet backdropImage()}
+              <div class="workspace-setting-row">
+                <span><strong>{tr("Background image", "Imagem de fundo")}</strong><small>{tr("Stored only on this computer", "Fica salva só neste computador")}</small></span>
+                <button class="setting-action" type="button" onclick={() => workspaceBackgroundInput?.click()}>{tr("Change", "Trocar")}</button>
+                <button class="setting-action" type="button" onclick={removeBackgroundImage}>{tr("Remove", "Remover")}</button>
               </div>
-            {/each}
-              {/snippet}
-              {#snippet backdropImage()}
-            <div class="workspace-setting-row wallpaper-setting" data-tooltip={workspaceBackgroundImage ? tr("Stored locally on this device", "Salva localmente neste dispositivo") : tr("Add your own workspace backdrop", "Adicione um plano de fundo ao Workspace")}>
-              <span><strong>{tr("Background image", "Imagem de fundo")}</strong></span>
-              {#if workspaceBackgroundImage}<i class="wallpaper-preview" style:background-image={`url("${workspaceBackgroundImage}")`} aria-hidden="true"></i>{/if}
-              <div class="wallpaper-actions">
-                <button type="button" title={workspaceBackgroundImage ? tr("Change background image", "Trocar imagem de fundo") : tr("Choose background image", "Escolher imagem de fundo")} aria-label={workspaceBackgroundImage ? tr("Change background image", "Trocar imagem de fundo") : tr("Choose background image", "Escolher imagem de fundo")} onclick={() => workspaceBackgroundInput?.click()}><LumeIcon name="image" size={14} /></button>
-                {#if workspaceBackgroundImage}<button type="button" aria-label={tr("Remove background image", "Remover imagem de fundo")} onclick={removeBackgroundImage}><LumeIcon name="close" size={12} /></button>{/if}
-              </div>
-              <input bind:this={workspaceBackgroundInput} class="wallpaper-input" type="file" accept="image/png,image/jpeg,image/webp" onchange={(event) => { const file = event.currentTarget.files?.[0]; if (file) loadBackgroundImage(file); }} />
-            </div>
-            {#if workspaceBackgroundImage}
               <label class="workspace-setting-row wallpaper-opacity-setting">
                 <span><strong>{tr("Image opacity", "Transparência da imagem")}</strong><small>{workspaceBackgroundImageOpacity}%</small></span>
-                <input
-                  class="settings-range"
-                  aria-label={tr("Background image opacity", "Transparência da imagem de fundo")}
-                  type="range"
-                  min="0"
-                  max="100"
-                  step="5"
-                  value={workspaceBackgroundImageOpacity}
-                  oninput={(event) => setBackgroundImageOpacity(Number(event.currentTarget.value))}
-                />
+                <SettingSlider value={workspaceBackgroundImageOpacity} label={tr("Background image opacity", "Transparência da imagem de fundo")} oninput={setBackgroundImageOpacity} />
               </label>
               <div class="workspace-setting-row wallpaper-offset-setting" data-tooltip={tr("Moves the image when it is larger than the window", "Move a imagem quando ela é maior que a janela")}>
                 <span><strong>{tr("Image position", "Posição da imagem")}</strong><small>{workspaceBackgroundImageOffset.x}% · {workspaceBackgroundImageOffset.y}%</small></span>
                 <div class="wallpaper-offset-controls">
-                  <input class="settings-range" type="range" min="0" max="100" step="1" aria-label={tr("Horizontal position of the background image", "Posição horizontal da imagem de fundo")} value={workspaceBackgroundImageOffset.x} oninput={(event) => setBackgroundImageOffset("x", Number(event.currentTarget.value))} />
-                  <input class="settings-range" type="range" min="0" max="100" step="1" aria-label={tr("Vertical position of the background image", "Posição vertical da imagem de fundo")} value={workspaceBackgroundImageOffset.y} oninput={(event) => setBackgroundImageOffset("y", Number(event.currentTarget.value))} />
+                  <SettingSlider step={1} value={workspaceBackgroundImageOffset.x} label={tr("Horizontal position of the background image", "Posição horizontal da imagem de fundo")} oninput={(value) => setBackgroundImageOffset("x", value)} />
+                  <SettingSlider step={1} value={workspaceBackgroundImageOffset.y} label={tr("Vertical position of the background image", "Posição vertical da imagem de fundo")} oninput={(value) => setBackgroundImageOffset("y", value)} />
                 </div>
                 <button type="button" class="wallpaper-center" disabled={workspaceBackgroundImageOffset.x === 50 && workspaceBackgroundImageOffset.y === 50} onclick={resetBackgroundImageOffset}>{tr("Center", "Centralizar")}</button>
               </div>
@@ -3999,188 +4047,194 @@
                 <span><strong>{tr("Agent message background", "Fundo nas mensagens do agente")}</strong></span>
                 <input class="workspace-switch" type="checkbox" checked={agentMessageSurface} onchange={(event) => setAgentMessageSurface(event.currentTarget.checked)} />
               </label>
-            {/if}
-              {/snippet}
-            </AppearanceSettings>
-            {/if}
+            {/snippet}
+          </AppearanceSettings>
+        {:else if page === "preferences"}
+          {#if settingsLoadingSections.includes("preferences")}<p class="settings-loading-hint" role="status">{tr("Loading display information…", "Carregando informações de tela…")}</p>{/if}
+          <section class="settings-group">
+            <h3>{tr("General", "Geral")}</h3>
+            <div class="settings-card">
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Language", "Idioma")}</strong><small>{tr("Used across Lume", "Usado em todo o Lume")}</small></span>
+                <LumeSelect
+                  ariaLabel={tr("Language", "Idioma")}
+                  value={preferences.language}
+                  options={[{ value: "en", label: "English" }, { value: "pt-BR", label: "Português" }]}
+                  minWidth={118}
+                  onValueChange={(value) => void updatePreference("language", value as Preferences["language"])}
+                />
+              </label>
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Open Lume as", "Abrir o Lume como")}</strong><small>{tr("Default view for the next launch", "Visualização padrão da próxima abertura")}</small></span>
+                <LumeSelect
+                  ariaLabel={tr("Default startup view", "Visualização inicial padrão")}
+                  value={preferences.startupMode}
+                  options={[
+                    { value: "ask", label: tr("Always ask", "Perguntar sempre") },
+                    { value: "orb", label: "Orb" },
+                    { value: "workspace", label: "Workspace" },
+                  ]}
+                  minWidth={126}
+                  onValueChange={(value) => void updatePreference("startupMode", value as Preferences["startupMode"])}
+                />
+              </label>
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Open sessions in", "Abrir sessões em")}</strong><small>{tr("Default launch target", "Destino padrão")}</small></span>
+                <LumeSelect ariaLabel={tr("Session destination", "Destino das sessões")} value={preferences.launchTarget} options={[{ value: "auto", label: "Auto" }, { value: "terminal", label: "Terminal" }, { value: "vscode", label: "VS Code" }]} minWidth={112} onValueChange={(value) => void updatePreference("launchTarget", value as Preferences["launchTarget"])} />
+              </label>
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Start with the system", "Iniciar com o sistema")}</strong><small>{tr("Keep Lume available", "Mantenha o Lume disponível")}</small></span>
+                <input class="workspace-switch" type="checkbox" checked={preferences.autostart} disabled={settingsSaving} onchange={(event) => void updatePreference("autostart", event.currentTarget.checked)} />
+              </label>
             </div>
-          </details>
-
-          <details class="settings-group compact-settings" open={settingsSections.preferences} use:animatedDisclosure={(open) => setSettingsSectionOpen("preferences", open)}>
-            <summary><SettingsIcon name="preferences" />{tr("Preferences", "Preferências")}</summary>
-            <div class="settings-section-content">
-            {#if settingsSections.preferences}
-            {#if settingsLoadingSections.includes("preferences")}<p class="settings-loading-hint" role="status">{tr("Loading display information…", "Carregando informações de tela…")}</p>{/if}
-            <label class="workspace-setting-row" data-tooltip={tr("Used across Lume", "Usado em todo o Lume")}>
-              <span><strong>{tr("Language", "Idioma")}</strong></span>
-              <LumeSelect
-                ariaLabel={tr("Language", "Idioma")}
-                value={preferences.language}
-                options={[{ value: "en", label: "English" }, { value: "pt-BR", label: "Português" }]}
-                minWidth={118}
-                onValueChange={(value) => void updatePreference("language", value as Preferences["language"])}
-              />
-            </label>
-            <label class="workspace-setting-row" data-tooltip={tr("Default view for the next launch", "Visualização padrão da próxima abertura")}>
-              <span><strong>{tr("Open Lume as", "Abrir o Lume como")}</strong></span>
-              <LumeSelect
-                ariaLabel={tr("Default startup view", "Visualização inicial padrão")}
-                value={preferences.startupMode}
-                options={[
-                  { value: "ask", label: tr("Always ask", "Perguntar sempre") },
-                  { value: "orb", label: "Orb" },
-                  { value: "workspace", label: "Workspace" },
-                ]}
-                minWidth={126}
-                onValueChange={(value) => void updatePreference("startupMode", value as Preferences["startupMode"])}
-              />
-            </label>
-            <label class="workspace-setting-row" data-tooltip={tr("Alerts outside Lume", "Alertas fora do Lume")}>
-              <span><strong>{tr("Desktop notifications", "Notificações no desktop")}</strong></span>
-              <input class="workspace-switch" type="checkbox" checked={preferences.popupNotificationsEnabled} disabled={settingsSaving} onchange={(event) => void updatePreference("popupNotificationsEnabled", event.currentTarget.checked)} />
-            </label>
-            <label class="workspace-setting-row" data-tooltip={tr("Reveal new replies as they arrive", "Mostra novas respostas à medida que chegam")}>
-              <span><strong>{tr("Stream agent messages", "Mensagens em Stream")}</strong></span>
-              <input class="workspace-switch" type="checkbox" checked={streamMessages} onchange={(event) => setStreamMessages(event.currentTarget.checked)} />
-            </label>
-            <label class="workspace-setting-row" data-tooltip={tr("Show when the final reply arrived", "Mostra a hora em que a resposta final chegou")}>
-              <span><strong>{tr("Always show reply time", "Sempre mostrar o horário da resposta")}</strong></span>
-              <input class="workspace-switch" type="checkbox" checked={showResponseTime} onchange={(event) => setShowResponseTime(event.currentTarget.checked)} />
-            </label>
-            <label class="workspace-setting-row" data-tooltip={tr("Keep Lume available", "Mantenha o Lume disponível")}>
-              <span><strong>{tr("Start with the system", "Iniciar com o sistema")}</strong></span>
-              <input class="workspace-switch" type="checkbox" checked={preferences.autostart} disabled={settingsSaving} onchange={(event) => void updatePreference("autostart", event.currentTarget.checked)} />
-            </label>
-            <label class="workspace-setting-row" data-tooltip={tr("Task and permission feedback", "Retorno de tarefas e permissões")}>
-              <span><strong>{tr("Subtle sounds", "Sons sutis")}</strong></span>
-              <input class="workspace-switch" type="checkbox" checked={preferences.soundEnabled} disabled={settingsSaving} onchange={(event) => void updatePreference("soundEnabled", event.currentTarget.checked)} />
-            </label>
-            <label class="workspace-setting-row">
-              <span><strong>{tr("Sound volume", "Volume dos sons")}</strong><small>{preferences.soundVolume}%</small></span>
-              <input class="settings-range" aria-label={tr("Sound volume", "Volume dos sons")} type="range" min="0" max="100" step="5" disabled={!preferences.soundEnabled} value={preferences.soundVolume} onchange={(event) => void updatePreference("soundVolume", Number(event.currentTarget.value))} />
-            </label>
-            <label class="workspace-setting-row" data-tooltip={tr("Keep Lume above fullscreen apps", "Mantém o Lume sobre apps em tela cheia")}>
-              <span><strong>{tr("Show over fullscreen", "Sobre tela cheia")}</strong></span>
-              <input class="workspace-switch" type="checkbox" checked={preferences.showOverFullscreen} disabled={settingsSaving} onchange={(event) => void updatePreference("showOverFullscreen", event.currentTarget.checked)} />
-            </label>
-            <label class="workspace-setting-row" data-tooltip={tr("Primary display by default", "Tela principal por padrão")}>
-              <span><strong>{tr("Monitor", "Monitor")}</strong></span>
-              <LumeSelect ariaLabel={tr("Monitor", "Monitor")} value={preferences.monitorId ?? ""} options={[{ value: "", label: tr("Primary", "Principal") }, ...monitors.map((monitor) => ({ value: monitor.id, label: monitor.label }))]} minWidth={128} onValueChange={(value) => void updatePreference("monitorId", value || undefined)} />
-            </label>
-            <label class="workspace-setting-row" data-tooltip={tr("Local retention", "Retenção local")}>
-              <span><strong>{tr("History", "Histórico")}</strong></span>
-              <LumeSelect ariaLabel={tr("History retention", "Retenção do histórico")} value={String(preferences.historyRetentionDays)} options={[{ value: "7", label: tr("7 days", "7 dias") }, { value: "30", label: tr("30 days", "30 dias") }, { value: "90", label: tr("90 days", "90 dias") }]} minWidth={112} onValueChange={(value) => void updatePreference("historyRetentionDays", Number(value))} />
-            </label>
-            <label class="workspace-setting-row" data-tooltip={tr("Default launch target", "Destino padrão")}>
-              <span><strong>{tr("Open sessions in", "Abrir sessões em")}</strong></span>
-              <LumeSelect ariaLabel={tr("Session destination", "Destino das sessões")} value={preferences.launchTarget} options={[{ value: "auto", label: "Auto" }, { value: "terminal", label: "Terminal" }, { value: "vscode", label: "VS Code" }]} minWidth={112} onValueChange={(value) => void updatePreference("launchTarget", value as Preferences["launchTarget"])} />
-            </label>
-            <div class="workspace-setting-row">
-              <span><strong>{tr("Workspace tour", "Tour do Workspace")}</strong><small>{tr("Where things are, in a minute", "Onde fica cada coisa, em um minuto")}</small></span>
-              <button class="setting-action" type="button" onclick={() => startTour("workspace")}>{tr("Show again", "Ver de novo")}</button>
-            </div>
-            <div class="workspace-setting-row">
-              <span><strong>{tr("Workflow tour", "Tour do workflow")}</strong><small>{tr("Building a workflow on the board", "Como montar um workflow no board")}</small></span>
-              <button class="setting-action" type="button" onclick={() => startTour("board")}>{tr("Show again", "Ver de novo")}</button>
-            </div>
-            <div class="workspace-setting-row composer-triggers-setting">
-              <span>
-                <strong>{tr("Composer triggers", "Gatilhos do composer")}</strong>
-                <small>{tr("Customize the symbols for chats, files and commands", "Personalize os símbolos para chats, arquivos e comandos")}</small>
-              </span>
-              {#if composerTriggersCustomized}
-                <button class="setting-action" type="button" disabled={settingsSaving} onclick={() => void resetComposerTriggers()}>{tr("Reset", "Padrão")}</button>
-              {/if}
-            </div>
-            <div class="composer-triggers-grid">
-              {#each [
-                ["chats", tr("Mention chats", "Marcar chats")],
-                ["files", tr("Files & folders", "Arquivos e pastas")],
-                ["commands", tr("Commands", "Comandos")],
-              ] as [triggerKey, label] (triggerKey)}
-                <label class="composer-trigger-field">
-                  <span>{label}</span>
-                  <input
-                    type="text"
-                    maxlength="2"
-                    autocomplete="off"
-                    spellcheck="false"
-                    aria-label={label}
-                    value={resolvedComposerTriggers[triggerKey as ComposerTriggerKey]}
-                    disabled={settingsSaving}
-                    oninput={(event) => {
-                      const input = event.currentTarget;
-                      void updateComposerTrigger(triggerKey as ComposerTriggerKey, input.value);
-                    }}
-                  />
-                </label>
-              {/each}
-            </div>
-            {#if composerTriggerError}
-              <p class="settings-trigger-error" role="alert">{composerTriggerError}</p>
-            {/if}
-            <label class="workspace-setting-row" data-tooltip={tr("Ask for confirmation before dispatching automatic @chat handoffs", "Pedir confirmação antes de disparar handoffs automáticos de @chat")}>
-              <span><strong>{tr("Confirm chat handoffs", "Confirmar handoffs entre chats")}</strong><small>{tr("Review delegated tasks before sending to another chat", "Revisar tarefas delegadas antes de enviar ao outro chat")}</small></span>
-              <input class="workspace-switch" type="checkbox" checked={preferences.confirmChatHandoffs} disabled={settingsSaving} onchange={(event) => void updatePreference("confirmChatHandoffs", event.currentTarget.checked)} />
-            </label>
-            <ContextCompactionSettings
-              settings={resolvedContextCompaction}
-              {language}
-              dark={darkMode}
-              disabled={settingsSaving}
-              onChange={updateContextCompaction}
-            />
-            {/if}
-            </div>
-          </details>
-
-          <details class="settings-group" open={settingsSections.agents} use:animatedDisclosure={(open) => setSettingsSectionOpen("agents", open)}>
-            <summary><SettingsIcon name="agents" />{tr("Agents", "Agentes")}</summary>
-            <div class="settings-section-content">
-            {#if settingsSections.agents}
-            {#if settingsLoadingSections.includes("agents") && !integrations.length}
-              <div class="settings-skel-list" role="status" aria-busy="true" aria-label={tr("Loading agent integrations…", "Carregando integrações de agentes…")}>
-                {#each [0, 1, 2] as idx (idx)}
-                  <div class="settings-skel-row" style={`--skel-delay: ${idx * 60}ms`}>
-                    <span class="lume-skel lume-skel-circle" style="width: 26px; height: 26px;"></span>
-                    <span class="settings-skel-copy">
-                      <span class="lume-skel" style={`width: ${56 + idx * 10}%; height: 10px;`}></span>
-                      <span class="lume-skel" style="width: 78%; height: 8px;"></span>
-                    </span>
-                    <span class="lume-skel lume-skel-pill" style="width: 58px; height: 24px;"></span>
-                  </div>
+          </section>
+          <section class="settings-group">
+            <h3>{tr("Chats", "Conversas")}</h3>
+            <div class="settings-card">
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Stream agent messages", "Mensagens em Stream")}</strong><small>{tr("Reveal new replies as they arrive", "Mostra novas respostas à medida que chegam")}</small></span>
+                <input class="workspace-switch" type="checkbox" checked={streamMessages} onchange={(event) => setStreamMessages(event.currentTarget.checked)} />
+              </label>
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Always show reply time", "Sempre mostrar o horário da resposta")}</strong><small>{tr("Show when the final reply arrived", "Mostra a hora em que a resposta final chegou")}</small></span>
+                <input class="workspace-switch" type="checkbox" checked={showResponseTime} onchange={(event) => setShowResponseTime(event.currentTarget.checked)} />
+              </label>
+              <label class="workspace-setting-row" data-tooltip={tr("Ask for confirmation before dispatching automatic @chat handoffs", "Pedir confirmação antes de disparar handoffs automáticos de @chat")}>
+                <span><strong>{tr("Confirm chat handoffs", "Confirmar handoffs entre chats")}</strong><small>{tr("Review delegated tasks before sending to another chat", "Revisar tarefas delegadas antes de enviar ao outro chat")}</small></span>
+                <input class="workspace-switch" type="checkbox" checked={preferences.confirmChatHandoffs} disabled={settingsSaving} onchange={(event) => void updatePreference("confirmChatHandoffs", event.currentTarget.checked)} />
+              </label>
+              <label class="workspace-setting-row">
+                <span><strong>{tr("History", "Histórico")}</strong><small>{tr("Local retention", "Retenção local")}</small></span>
+                <LumeSelect ariaLabel={tr("History retention", "Retenção do histórico")} value={String(preferences.historyRetentionDays)} options={[{ value: "7", label: tr("7 days", "7 dias") }, { value: "30", label: tr("30 days", "30 dias") }, { value: "90", label: tr("90 days", "90 dias") }]} minWidth={112} onValueChange={(value) => void updatePreference("historyRetentionDays", Number(value))} />
+              </label>
+              <div class="workspace-setting-row composer-triggers-setting">
+                <span>
+                  <strong>{tr("Composer triggers", "Gatilhos do composer")}</strong>
+                  <small>{tr("Customize the symbols for chats, files and commands", "Personalize os símbolos para chats, arquivos e comandos")}</small>
+                </span>
+                {#if composerTriggersCustomized}
+                  <button class="setting-action" type="button" disabled={settingsSaving} onclick={() => void resetComposerTriggers()}>{tr("Reset", "Padrão")}</button>
+                {/if}
+              </div>
+              <div class="composer-triggers-grid">
+                {#each [
+                  ["chats", tr("Mention chats", "Marcar chats")],
+                  ["files", tr("Files & folders", "Arquivos e pastas")],
+                  ["commands", tr("Commands", "Comandos")],
+                ] as [triggerKey, label] (triggerKey)}
+                  <label class="composer-trigger-field">
+                    <span>{label}</span>
+                    <input
+                      type="text"
+                      maxlength="2"
+                      autocomplete="off"
+                      spellcheck="false"
+                      aria-label={label}
+                      value={resolvedComposerTriggers[triggerKey as ComposerTriggerKey]}
+                      disabled={settingsSaving}
+                      oninput={(event) => {
+                        const input = event.currentTarget;
+                        void updateComposerTrigger(triggerKey as ComposerTriggerKey, input.value);
+                      }}
+                    />
+                  </label>
                 {/each}
               </div>
-            {:else}
-            {#if settingsLoadingSections.includes("agents")}<p class="settings-loading-hint" role="status">{tr("Loading agent integrations…", "Carregando integrações de agentes…")}</p>{/if}
-            <div class="agent-setup-host">
-              <AgentSetupCards
-                {language}
-                {integrations}
-                plans={cliPlans}
-                diagnostics={integrationDiagnostics}
-                configuring={configuringIntegration}
-                diagnosing={diagnosingIntegration}
-                onInstall={(plan) => (installingPlan = plan)}
-                onConnect={(integration) => void toggleIntegration(integration)}
-                onDisconnect={(integration) => void setIntegrationConfigured(integration, false)}
-                onTest={(integration) => void runIntegrationDiagnostic(integration)}
-              />
+              {#if composerTriggerError}
+                <p class="settings-trigger-error" role="alert">{composerTriggerError}</p>
+              {/if}
             </div>
-            {/if}
+          </section>
+          <ContextCompactionSettings
+            settings={resolvedContextCompaction}
+            {language}
+            dark={darkMode}
+            disabled={settingsSaving}
+            onChange={updateContextCompaction}
+          />
+          <section class="settings-group">
+            <h3>{tr("Alerts and sounds", "Avisos e sons")}</h3>
+            <div class="settings-card">
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Desktop notifications", "Notificações no desktop")}</strong><small>{tr("Alerts outside Lume", "Alertas fora do Lume")}</small></span>
+                <input class="workspace-switch" type="checkbox" checked={preferences.popupNotificationsEnabled} disabled={settingsSaving} onchange={(event) => void updatePreference("popupNotificationsEnabled", event.currentTarget.checked)} />
+              </label>
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Subtle sounds", "Sons sutis")}</strong><small>{tr("Task and permission feedback", "Retorno de tarefas e permissões")}</small></span>
+                <input class="workspace-switch" type="checkbox" checked={preferences.soundEnabled} disabled={settingsSaving} onchange={(event) => void updatePreference("soundEnabled", event.currentTarget.checked)} />
+              </label>
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Sound volume", "Volume dos sons")}</strong><small>{preferences.soundVolume}%</small></span>
+                <SettingSlider value={preferences.soundVolume} label={tr("Sound volume", "Volume dos sons")} disabled={!preferences.soundEnabled} onchange={(value) => void updatePreference("soundVolume", value)} />
+              </label>
+            </div>
+          </section>
+          <section class="settings-group">
+            <h3>{tr("Orb window", "Janela do Orb")}</h3>
+            <div class="settings-card">
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Show over fullscreen", "Sobre tela cheia")}</strong><small>{tr("Keep Lume above fullscreen apps", "Mantém o Lume sobre apps em tela cheia")}</small></span>
+                <input class="workspace-switch" type="checkbox" checked={preferences.showOverFullscreen} disabled={settingsSaving} onchange={(event) => void updatePreference("showOverFullscreen", event.currentTarget.checked)} />
+              </label>
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Monitor", "Monitor")}</strong><small>{tr("Primary display by default", "Tela principal por padrão")}</small></span>
+                <LumeSelect ariaLabel={tr("Monitor", "Monitor")} value={preferences.monitorId ?? ""} options={[{ value: "", label: tr("Primary", "Principal") }, ...monitors.map((monitor) => ({ value: monitor.id, label: monitor.label }))]} minWidth={128} onValueChange={(value) => void updatePreference("monitorId", value || undefined)} />
+              </label>
+            </div>
+          </section>
+          <section class="settings-group">
+            <h3>{tr("Guides", "Guias")}</h3>
+            <div class="settings-card">
+              <div class="workspace-setting-row">
+                <span><strong>{tr("Workspace tour", "Tour do Workspace")}</strong><small>{tr("Where things are, in a minute", "Onde fica cada coisa, em um minuto")}</small></span>
+                <button class="setting-action" type="button" onclick={() => startTour("workspace")}>{tr("Show again", "Ver de novo")}</button>
+              </div>
+              <div class="workspace-setting-row">
+                <span><strong>{tr("Workflow tour", "Tour do workflow")}</strong><small>{tr("Building a workflow on the board", "Como montar um workflow no board")}</small></span>
+                <button class="setting-action" type="button" onclick={() => startTour("board")}>{tr("Show again", "Ver de novo")}</button>
+              </div>
+            </div>
+          </section>
+        {:else if page === "agents"}
+          {#if settingsLoadingSections.includes("agents") && !integrations.length}
+            <div class="settings-skel-list" role="status" aria-busy="true" aria-label={tr("Loading agent integrations…", "Carregando integrações de agentes…")}>
+              {#each [0, 1, 2] as idx (idx)}
+                <div class="settings-skel-row" style={`--skel-delay: ${idx * 60}ms`}>
+                  <span class="lume-skel lume-skel-circle" style="width: 26px; height: 26px;"></span>
+                  <span class="settings-skel-copy">
+                    <span class="lume-skel" style={`width: ${56 + idx * 10}%; height: 10px;`}></span>
+                    <span class="lume-skel" style="width: 78%; height: 8px;"></span>
+                  </span>
+                  <span class="lume-skel lume-skel-pill" style="width: 58px; height: 24px;"></span>
+                </div>
+              {/each}
+            </div>
+          {:else}
+          {#if settingsLoadingSections.includes("agents")}<p class="settings-loading-hint" role="status">{tr("Loading agent integrations…", "Carregando integrações de agentes…")}</p>{/if}
+          <div class="agent-setup-host">
+            <AgentSetupCards
+              {language}
+              {integrations}
+              plans={cliPlans}
+              diagnostics={integrationDiagnostics}
+              configuring={configuringIntegration}
+              diagnosing={diagnosingIntegration}
+              onInstall={(plan) => (installingPlan = plan)}
+              onConnect={(integration) => void toggleIntegration(integration)}
+              onDisconnect={(integration) => void setIntegrationConfigured(integration, false)}
+              onTest={(integration) => void runIntegrationDiagnostic(integration)}
+            />
+          </div>
+          {/if}
+          <div class="settings-card">
             <label class="workspace-setting-row" data-tooltip={tr("Close idle, completed Lume-controlled omp sessions after this interval. Use 0 to keep them open.", "Fecha sessões omp controladas pelo Lume que estejam concluídas e inativas após este intervalo. Use 0 para mantê-las abertas.")}>
               <span><strong>{tr("Oh My Pi idle timeout", "Tempo limite de inatividade do Oh My Pi")}</strong><small>{preferences.ompIdleTimeoutMinutes === 0 ? tr("Never close", "Nunca fechar") : tr(`${preferences.ompIdleTimeoutMinutes} minutes`, `${preferences.ompIdleTimeoutMinutes} minutos`)}</small></span>
               <LumeSelect ariaLabel={tr("Oh My Pi idle timeout", "Tempo limite de inatividade do Oh My Pi")} value={String(preferences.ompIdleTimeoutMinutes)} disabled={settingsSaving} options={[0, 5, 10, 15, 30, 60].map((minutes) => ({ value: String(minutes), label: minutes === 0 ? tr("Never", "Nunca") : `${minutes} ${tr("min", "min")}` }))} minWidth={104} onValueChange={(value) => void updatePreference("ompIdleTimeoutMinutes", Number(value))} />
             </label>
-            {/if}
-            </div>
-          </details>
-
-          <details class="settings-group" open={settingsSections.companions} use:animatedDisclosure={(open) => setSettingsSectionOpen("companions", open)}>
-            <summary><SettingsIcon name="companions" />{tr("Companions", "Companions")}</summary>
-            <div class="settings-section-content">
-            {#if settingsSections.companions}
-            {#if settingsLoadingSections.includes("companions")}<p class="settings-loading-hint" role="status">{tr("Loading companions…", "Carregando companions…")}</p>{/if}
+          </div>
+        {:else if page === "companions"}
+          {#if settingsLoadingSections.includes("companions")}<p class="settings-loading-hint" role="status">{tr("Loading companions…", "Carregando companions…")}</p>{/if}
+          <div class="settings-card">
             <div class="integration-row">
               <span class="integration-icon"><BrandIcon name="vscode" size={18} /></span>
               <span><strong>VS Code Companion</strong><small>{vscodeStatus.detail}</small><small>{tr("Does not control Antigravity IDE or Gemini Code Assist chats.", "Não controla chats da IDE Antigravity nem do Gemini Code Assist.")}</small></span>
@@ -4191,36 +4245,28 @@
               <span><strong>{tr("Browsers", "Navegadores")}</strong><small>{tr("Browser companion extension", "Extensão companion do navegador")}</small></span>
               <button type="button" onclick={() => void revealBrowserCompanion()}>{tr("Open", "Abrir")}</button>
             </div>
-            {/if}
+          </div>
+        {:else if page === "externalDetectors"}
+          {#if settingsLoadingSections.includes("externalDetectors")}<p class="settings-loading-hint" role="status">{tr("Loading external detectors…", "Carregando detectores externos…")}</p>{/if}
+          {#if externalPlugins.length}
+            <div class="settings-card">
+              {#each externalPlugins as plugin (plugin.id)}
+                <div class="integration-row">
+                  <span class="integration-icon"><BrandIcon name="unknown" size={17} /></span>
+                  <span><strong>{plugin.name}</strong><small>{plugin.executable}</small></span>
+                  <button type="button" onclick={() => void uninstallExternalPlugin(plugin.id)}>{tr("Remove", "Remover")}</button>
+                </div>
+              {/each}
             </div>
-          </details>
-
-          <details class="settings-group" data-external-detectors open={settingsSections.externalDetectors} use:animatedDisclosure={(open) => setSettingsSectionOpen("externalDetectors", open)}>
-            <summary><SettingsIcon name="detectors" />{tr("External detectors", "Detectores externos")}</summary>
-            <div class="settings-section-content">
-            {#if settingsSections.externalDetectors}
-            {#if settingsLoadingSections.includes("externalDetectors")}<p class="settings-loading-hint" role="status">{tr("Loading external detectors…", "Carregando detectores externos…")}</p>{/if}
-            {#each externalPlugins as plugin (plugin.id)}
-              <div class="integration-row">
-                <span class="integration-icon"><BrandIcon name="unknown" size={17} /></span>
-                <span><strong>{plugin.name}</strong><small>{plugin.executable}</small></span>
-                <button type="button" onclick={() => void uninstallExternalPlugin(plugin.id)}>{tr("Remove", "Remover")}</button>
-              </div>
-            {:else}
-              <p class="settings-hint">{tr("Install a JSON manifest to monitor another CLI. Detectors do not launch agents or change their tools.", "Instale um manifesto JSON para monitorar outra CLI. Detectores não iniciam agentes nem alteram suas ferramentas.")}</p>
-            {/each}
-            <div class="inline-actions">
-              <button type="button" disabled={installingPlugin} onclick={() => void addExternalPlugin()}>{installingPlugin ? "…" : tr("Install manifest", "Instalar manifesto")}</button>
-              <button type="button" onclick={() => void revealPluginDirectory()}>{tr("Open detector folder", "Abrir pasta dos detectores")}</button>
-            </div>
-            {/if}
-            </div>
-          </details>
-
-          <details class="settings-group compact-settings" open={settingsSections.shortcuts} use:animatedDisclosure={(open) => setSettingsSectionOpen("shortcuts", open)}>
-            <summary><SettingsIcon name="shortcuts" />{tr("Keyboard shortcuts", "Atalhos de teclado")}</summary>
-            <div class="settings-section-content">
-            {#if settingsSections.shortcuts}
+          {:else}
+            <p class="settings-hint">{tr("Install a JSON manifest to monitor another CLI. Detectors do not launch agents or change their tools.", "Instale um manifesto JSON para monitorar outra CLI. Detectores não iniciam agentes nem alteram suas ferramentas.")}</p>
+          {/if}
+          <div class="inline-actions">
+            <button type="button" disabled={installingPlugin} onclick={() => void addExternalPlugin()}>{installingPlugin ? "…" : tr("Install manifest", "Instalar manifesto")}</button>
+            <button type="button" onclick={() => void revealPluginDirectory()}>{tr("Open detector folder", "Abrir pasta dos detectores")}</button>
+          </div>
+        {:else if page === "shortcuts"}
+          <div class="settings-card">
             {#each [
               ["openShortcut", tr("Open Lume", "Abrir o Lume")],
               ["globalShortcut", tr("Command palette", "Paleta de comandos")],
@@ -4233,16 +4279,11 @@
                 <button class="shortcut-button" type="button" onclick={() => void openShortcutEditor(shortcut[0] as Exclude<typeof shortcutEditorKey, null>)}>{preferences[shortcut[0] as Exclude<typeof shortcutEditorKey, null>]}</button>
               </div>
             {/each}
-            {/if}
-            </div>
-          </details>
-
-          <details class="settings-group compact-settings" open={settingsSections.projectProfiles} use:animatedDisclosure={(open) => setSettingsSectionOpen("projectProfiles", open)}>
-            <summary><SettingsIcon name="profiles" />{tr("Project profiles", "Perfis por projeto")}</summary>
-            <div class="settings-section-content">
-            {#if settingsSections.projectProfiles}
-            {#if settingsLoadingSections.includes("projectProfiles")}<p class="settings-loading-hint" role="status">{tr("Loading project options…", "Carregando opções do projeto…")}</p>{/if}
-            {#if detectedProjects.length}
+          </div>
+        {:else if page === "projectProfiles"}
+          {#if settingsLoadingSections.includes("projectProfiles")}<p class="settings-loading-hint" role="status">{tr("Loading project options…", "Carregando opções do projeto…")}</p>{/if}
+          {#if detectedProjects.length}
+            <div class="settings-card">
               <label class="workspace-setting-row">
                 <span><strong>{tr("Project", "Projeto")}</strong></span>
                 <LumeSelect ariaLabel={tr("Project", "Projeto")} value={selectedProfileKey ?? ""} options={detectedProjects.map((project) => ({ value: project.key, label: project.label }))} minWidth={150} onValueChange={(value) => selectedProfileKey = value} />
@@ -4271,43 +4312,33 @@
                 <span><strong>Whiteboard</strong></span>
                 <LumeSelect ariaLabel="Whiteboard" value={selectedProjectProfile?.whiteboardLayoutId ?? ""} options={[{ value: "", label: tr("No layout", "Sem layout") }, ...preferences.whiteboardLayouts.map((layout) => ({ value: layout.id, label: layout.name }))]} minWidth={130} onValueChange={(value) => void updateProjectProfile({ whiteboardLayoutId: value || undefined })} />
               </label>
-              <div class="preferred-agents">
-                <strong>{tr("Preferred agents", "Agentes preferidos")}</strong>
-                <span>{#each integrations.filter((integration) => integration.canLaunch) as integration (integration.kind)}<button class:active={(selectedProjectProfile?.preferredAgents ?? []).includes(integrationAgentKind(integration.kind))} type="button" onclick={() => void togglePreferredAgent(integrationAgentKind(integration.kind))}><BrandIcon name={integrationAgentKind(integration.kind)} size={13} />{integration.label}</button>{/each}</span>
-              </div>
-              <div class="inline-actions"><button type="button" onclick={() => void captureProfilePosition()}>{tr("Use current position", "Usar posição atual")}</button><button class="primary" type="button" onclick={() => void applyProjectProfile()}>{tr("Apply profile", "Aplicar perfil")}</button></div>
-            {:else}
-              <p class="settings-empty">{tr("Profiles appear after a project is detected.", "Os perfis aparecem quando um projeto é detectado.")}</p>
-            {/if}
-            {/if}
             </div>
-          </details>
-
-          <details class="settings-group" data-remote-nodes-section open={settingsSections.remoteComputers} use:animatedDisclosure={(open) => setSettingsSectionOpen("remoteComputers", open)}>
-            <summary><SettingsIcon name="remote" />{tr("Remote computers", "Computadores remotos")}</summary>
-            <div class="settings-section-content">
-              {#if settingsSections.remoteComputers}<RemoteComputers language={preferences.language} dark={darkMode} />{/if}
+            <div class="preferred-agents">
+              <strong>{tr("Preferred agents", "Agentes preferidos")}</strong>
+              <span>{#each integrations.filter((integration) => integration.canLaunch) as integration (integration.kind)}<button class:active={(selectedProjectProfile?.preferredAgents ?? []).includes(integrationAgentKind(integration.kind))} type="button" onclick={() => void togglePreferredAgent(integrationAgentKind(integration.kind))}><BrandIcon name={integrationAgentKind(integration.kind)} size={13} />{integration.label}</button>{/each}</span>
             </div>
-          </details>
-
-          <details class="settings-group compact-settings" open={settingsSections.mobileAccess} use:animatedDisclosure={(open) => setSettingsSectionOpen("mobileAccess", open)}>
-            <summary><SettingsIcon name="mobile" />{tr("Mobile access", "Acesso mobile")}</summary>
-            <div class="settings-section-content">
-            {#if settingsSections.mobileAccess}
-            {#if settingsLoadingSections.includes("mobileAccess") && !mobileStatus}
-              <div class="settings-skel-list" role="status" aria-busy="true" aria-label={tr("Checking mobile access…", "Verificando acesso mobile…")}>
-                {#each [0, 1] as idx (idx)}
-                  <div class="settings-skel-row" style={`--skel-delay: ${idx * 70}ms`}>
-                    <span class="settings-skel-copy">
-                      <span class="lume-skel" style={`width: ${62 + idx * 14}%; height: 10px;`}></span>
-                      <span class="lume-skel" style="width: 82%; height: 8px;"></span>
-                    </span>
-                    <span class="lume-skel lume-skel-pill" style="width: 36px; height: 20px;"></span>
-                  </div>
-                {/each}
-              </div>
-            {:else}
-            {#if settingsLoadingSections.includes("mobileAccess")}<p class="settings-loading-hint" role="status">{tr("Checking mobile access…", "Verificando acesso mobile…")}</p>{/if}
+            <div class="inline-actions"><button type="button" onclick={() => void captureProfilePosition()}>{tr("Use current position", "Usar posição atual")}</button><button class="primary" type="button" onclick={() => void applyProjectProfile()}>{tr("Apply profile", "Aplicar perfil")}</button></div>
+          {:else}
+            <p class="settings-empty">{tr("Profiles appear after a project is detected.", "Os perfis aparecem quando um projeto é detectado.")}</p>
+          {/if}
+        {:else if page === "remoteComputers"}
+          <RemoteComputers language={preferences.language} dark={darkMode} />
+        {:else if page === "mobileAccess"}
+          {#if settingsLoadingSections.includes("mobileAccess") && !mobileStatus}
+            <div class="settings-skel-list" role="status" aria-busy="true" aria-label={tr("Checking mobile access…", "Verificando acesso mobile…")}>
+              {#each [0, 1] as idx (idx)}
+                <div class="settings-skel-row" style={`--skel-delay: ${idx * 70}ms`}>
+                  <span class="settings-skel-copy">
+                    <span class="lume-skel" style={`width: ${62 + idx * 14}%; height: 10px;`}></span>
+                    <span class="lume-skel" style="width: 82%; height: 8px;"></span>
+                  </span>
+                  <span class="lume-skel lume-skel-pill" style="width: 36px; height: 20px;"></span>
+                </div>
+              {/each}
+            </div>
+          {:else}
+          {#if settingsLoadingSections.includes("mobileAccess")}<p class="settings-loading-hint" role="status">{tr("Checking mobile access…", "Verificando acesso mobile…")}</p>{/if}
+          <div class="settings-card">
             <label class="workspace-setting-row">
               <span><strong>{tr("Local network access", "Acesso na rede local")}</strong><small>{mobileStatus?.address || tr("Paired devices only", "Apenas dispositivos pareados")}</small></span>
               <input class="workspace-switch" type="checkbox" checked={mobileStatus?.networkReachable ?? false} disabled={mobileBusy} onchange={() => void toggleMobileAccess()} />
@@ -4316,39 +4347,24 @@
               <span><strong>{tr("Access outside local network (Relay)", "Acesso fora da rede local (Relay)")}</strong><small>{mobileRelayStatusText(mobileStatus)}</small></span>
               <input class="workspace-switch" type="checkbox" checked={mobileStatus?.relayEnabled ?? false} disabled={mobileBusy} onchange={() => void toggleMobileRelay()} />
             </label>
-            {#if mobileStatus?.networkReachable || mobileStatus?.relayEnabled}
-              <div class="mobile-pairing-action"><button type="button" onclick={() => void createMobilePairing()}>{pairingOffer ? tr("New QR code", "Novo QR Code") : tr("Pair device", "Parear dispositivo")}</button></div>
-              {#if pairingQr && pairingOffer}<div class="pairing-qr"><QrCode src={pairingQr} alt={tr("Pairing QR code", "QR Code de pareamento")} label={pairingOffer.code} /><span><strong>{pairingOffer.code}</strong><small>{mobileStatus?.relayEnabled ? tr("Wi-Fi or mobile data (Relay)", "Wi-Fi ou dados móveis (Relay)") : tr("Same local network", "Mesma rede local")}</small></span></div>{/if}
-            {/if}
-            {#each pairedDevices as device (device.id)}
-              <div class="device-card">
-                <header><DevicePlatformIcon name={device.name} size={24} /><span><strong>{device.name}</strong><small>{device.lastSeenAt ? new Date(device.lastSeenAt).toLocaleString() : tr("Not used yet", "Ainda não utilizado")}</small></span><button type="button" onclick={() => void removePairedDevice(device.id)}>{tr("Revoke", "Revogar")}</button></header>
-                {#each [["prompt", tr("Send prompts", "Enviar prompts")], ["approve", tr("Manage approvals", "Gerenciar aprovações")], ["terminate", tr("Stop agents", "Encerrar agentes")]] as permission}
-                  <label class="workspace-setting-row"><span><strong>{permission[1]}</strong></span><input class="workspace-switch" type="checkbox" checked={device.scopes.includes(permission[0] as MobileScope)} onchange={() => void toggleDeviceScope(device, permission[0] as MobileScope)} /></label>
-                {/each}
-              </div>
-            {/each}
-            {/if}
-            {/if}
+          </div>
+          {#if mobileStatus?.networkReachable || mobileStatus?.relayEnabled}
+            <div class="mobile-pairing-action"><button type="button" onclick={() => void createMobilePairing()}>{pairingOffer ? tr("New QR code", "Novo QR Code") : tr("Pair device", "Parear dispositivo")}</button></div>
+            {#if pairingQr && pairingOffer}<div class="pairing-qr"><QrCode src={pairingQr} alt={tr("Pairing QR code", "QR Code de pareamento")} label={pairingOffer.code} /><span><strong>{pairingOffer.code}</strong><small>{mobileStatus?.relayEnabled ? tr("Wi-Fi or mobile data (Relay)", "Wi-Fi ou dados móveis (Relay)") : tr("Same local network", "Mesma rede local")}</small></span></div>{/if}
+          {/if}
+          {#each pairedDevices as device (device.id)}
+            <div class="device-card">
+              <header><DevicePlatformIcon name={device.name} size={24} /><span><strong>{device.name}</strong><small>{device.lastSeenAt ? new Date(device.lastSeenAt).toLocaleString(language, { dateStyle: "medium", timeStyle: "short" }) : tr("Not used yet", "Ainda não utilizado")}</small></span><button type="button" onclick={() => void removePairedDevice(device.id)}>{tr("Revoke", "Revogar")}</button></header>
+              {#each [["prompt", tr("Send prompts", "Enviar prompts")], ["approve", tr("Manage approvals", "Gerenciar aprovações")], ["terminate", tr("Stop agents", "Encerrar agentes")]] as permission}
+                <label class="workspace-setting-row"><span><strong>{permission[1]}</strong></span><input class="workspace-switch" type="checkbox" checked={device.scopes.includes(permission[0] as MobileScope)} onchange={() => void toggleDeviceScope(device, permission[0] as MobileScope)} /></label>
+              {/each}
             </div>
-          </details>
-
-          <details class="settings-group reset-group" open={settingsSections.reset} use:animatedDisclosure={(open) => setSettingsSectionOpen("reset", open)}>
-            <summary><SettingsIcon name="reset" />{tr("Reset", "Redefinir")}</summary>
-            <div class="settings-section-content">
-            {#if settingsSections.reset}
-            <div class="reset-control">
-              {#if resetConfirming}<span>{tr("Restore every Lume setting?", "Restaurar todos os ajustes do Lume?")}</span><button type="button" onclick={() => resetConfirming = false}>{tr("Cancel", "Cancelar")}</button>{/if}
-              <button class:danger={resetConfirming} type="button" onclick={() => void resetSettings()}>{resetConfirming ? tr("Confirm reset", "Confirmar redefinição") : tr("Reset settings", "Redefinir ajustes")}</button>
-            </div>
-            {/if}
-            </div>
-          </details>
-
-          <UpdateBanner state={$appUpdates} language={preferences.language} dark={darkMode} />
-        </div>
-      </aside>
-    </div>
+          {/each}
+          {/if}
+        {/if}
+      {/snippet}
+    </WorkspaceSettings>
+    <input bind:this={workspaceBackgroundInput} class="wallpaper-input" type="file" accept="image/png,image/jpeg,image/webp" aria-hidden="true" tabindex="-1" onchange={(event) => { const file = event.currentTarget.files?.[0]; if (file) loadBackgroundImage(file); }} />
   {/if}
 
   <AppUpdateNotice language={preferences.language} dark={darkMode} ready={!loading} noticeVisible={!settingsOpen} />
@@ -4396,19 +4412,7 @@
       ondrop={dropSessionInWorkspace}
     >
     <div class:covered={stageTakeover} class="board-chat-layer" inert={stageTakeover} aria-hidden={stageTakeover}>
-    {#if backdropPaint}<div class="workspace-backdrop" style:background={backdropPaint} aria-hidden="true"></div>{/if}
-    {#if backdropLayers.glow}<div class="workspace-backdrop" style:background={backdropLayers.glow} aria-hidden="true"></div>{/if}
-    {#if backdropLayers.vignette}<div class="workspace-backdrop over" style:background={backdropLayers.vignette} aria-hidden="true"></div>{/if}
-    {#if backdropLayers.grain}<div class="workspace-backdrop over grain" style:background-image={backdropLayers.grain} style:opacity={backdropLayers.grainOpacity} aria-hidden="true"></div>{/if}
-    {#if workspaceBackgroundImage}
-      <div
-        class="workspace-wallpaper"
-        style:background-image={`url("${workspaceBackgroundImage}")`}
-        style:opacity={`${workspaceBackgroundImageOpacity / 100}`}
-        style:background-position={`${workspaceBackgroundImageOffset.x}% ${workspaceBackgroundImageOffset.y}%`}
-        aria-hidden="true"
-      ></div>
-    {/if}
+    {#if panelStyle === "solid"}{@render scenery()}{/if}
     {#if maximizedSession}
       {#key maximizedSession.id}
         <WorkspaceSessionPane
@@ -4598,11 +4602,8 @@
         </div>
       </div>
     {:else}
-      <div class="workspace-empty">
-        <span class="empty-mark"><BrandIcon name="lume" size={34} /></span>
-        <strong>{tr("Your agents, in one workspace", "Seus agentes, em um workspace")}</strong>
-        <p>{tr("Open an agent to follow its conversation and work side by side.", "Abra um agente para acompanhar a conversa e trabalhar lado a lado.")}</p>
-      </div>
+      <WorkspaceStart {language} integrations={integrationsRead || integrations.length ? integrations : null} scenic={Boolean(liveWallpaper)} {launching} onstart={(agent) => void startSession(agent)}
+        onresume={(agent) => { launcherOpen = true; if (resumeAgent !== agent) void toggleResumeSessions(agent); }} onsetup={() => openSettingsPage("agents")} onpalette={openPalette} />
     {/if}
       {#if error && !orderedSessions.length}<p class="workspace-error">{error}</p>{/if}
       {#if !stageTakeover && draggingSessionId && workspaceDropIntent && !dragOverComposer}
@@ -4735,6 +4736,7 @@
     --workspace-muted: var(--lume-ink-muted-light);
     --workspace-faint: var(--lume-ink-faint-light);
     --workspace-accent: var(--lume-accent-strong);
+    --workspace-on-accent: var(--lume-on-accent-light);
     --workspace-accent-soft: var(--lume-accent-soft-light);
     --workspace-subtle: var(--lume-subtle-light);
     --workspace-message: var(--lume-message-light);
@@ -4746,6 +4748,7 @@
     --file-monochrome-opacity: .78;
     --chat-small-font-size: 10px;
     --chat-tiny-font-size: 10px;
+    --workspace-lift: 0 10px 30px rgba(16, 28, 34, .1);
     width: 100%;
     max-width: 100vw;
     min-width: 0;
@@ -4773,6 +4776,7 @@
     --workspace-muted: var(--lume-ink-muted-dark);
     --workspace-faint: var(--lume-ink-faint-dark);
     --workspace-accent: var(--lume-accent);
+    --workspace-on-accent: var(--lume-on-accent-dark);
     --workspace-accent-soft: var(--lume-accent-soft-dark);
     --workspace-subtle: var(--lume-subtle-dark);
     --workspace-message: var(--lume-message-dark);
@@ -4782,7 +4786,24 @@
     --workspace-scroll-thumb: var(--lume-scroll-dark);
     --file-monochrome-filter: grayscale(1) brightness(0) invert(.94) contrast(.9);
     --file-monochrome-opacity: .88;
+    --workspace-lift: 0 12px 34px rgba(0, 0, 0, .28);
   }
+  /* Translucent panels: the same background runs behind the whole window, and bars, heads and full pages let it through. */
+  .workspace:not([data-panels="solid"]) {
+    --workspace-bar: color-mix(in srgb, var(--workspace-sidebar) var(--panel-fill), transparent);
+    --workspace-head: color-mix(in srgb, var(--workspace-background-color) var(--panel-fill), transparent);
+    --workspace-page: color-mix(in srgb, var(--workspace-bg) calc(80% + var(--panel-fill) * .15), transparent);
+    position: relative;
+    isolation: isolate;
+  }
+  .workspace[data-panels="floating"] { --workspace-page-radius: 18px; --workspace-page-edge: 1px solid var(--workspace-line); padding: 10px; column-gap: 10px; }
+  .workspace[data-panels="floating"] .sidebar { border: 1px solid var(--workspace-line); border-radius: 18px; box-shadow: var(--workspace-lift); }
+  .workspace[data-panels="floating"] .sidebar > * { width: calc(var(--sidebar-open) - 2px); }
+  .workspace[data-panels="floating"].sidebar-collapsed .sidebar > * { width: 54px; }
+  .workspace[data-panels="floating"] .inspector-shell { border-radius: 18px; }
+  .workspace[data-panels="floating"] .workspace-stage { overflow: visible; }
+  .workspace[data-panels="floating"] .workspace-stage.inspector-open { grid-template-columns: minmax(0, 1fr) clamp(270px, 23vw, 350px) 0px; }
+  .workspace-scenery { position: absolute; z-index: -1; inset: 0; overflow: hidden; pointer-events: none; }
   ::selection { color: var(--workspace-strong); background: var(--workspace-accent-soft); }
   button, input { font: inherit; }
   button:focus-visible, input:focus-visible { outline: 2px solid color-mix(in srgb, var(--workspace-accent) 70%, white); outline-offset: 2px; }
@@ -4792,7 +4813,7 @@
   .edge-northeast, .edge-northwest, .edge-southeast, .edge-southwest { width: 9px; height: 9px; }
   .edge-northeast { top: 0; right: 0; cursor: nesw-resize; }.edge-northwest { top: 0; left: 0; cursor: nwse-resize; }
   .edge-southeast { right: 0; bottom: 0; cursor: nwse-resize; }.edge-southwest { bottom: 0; left: 0; cursor: nesw-resize; }
-  .sidebar { min-width: 0; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); overflow: hidden; border-right: 1px solid var(--workspace-line); border-radius: 0 14px 14px 0; background: var(--workspace-sidebar); }
+  .sidebar { min-width: 0; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); overflow: hidden; border-right: 1px solid var(--workspace-line); border-radius: 0 14px 14px 0; background: var(--workspace-bar, var(--workspace-sidebar)); }
   .brand-header { position: relative; z-index: 24; min-width: 0; padding: 0 13px 11px; display: grid; gap: 1px; border-bottom: 1px solid var(--workspace-line); user-select: none; }
   .brand-top { min-width: 0; height: 52px; display: flex; align-items: center; gap: 10px; cursor: grab; }
   .brand-top:active { cursor: grabbing; }
@@ -4805,101 +4826,92 @@
   .compact-mode, .settings-button, .inspector-button { width: 29px; height: 29px; padding: 0; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 8px; color: color-mix(in srgb, var(--workspace-text) 82%, var(--workspace-muted)); background: transparent; cursor: pointer; transition: color 140ms ease, background 140ms ease; }
   .compact-mode:hover, .settings-button:hover, .settings-button.active { color: var(--workspace-accent); background: var(--workspace-subtle); }
   .inspector-button:hover, .inspector-button.active { color: var(--workspace-accent); background: var(--workspace-subtle); }
-  .settings-scrim { position: fixed; z-index: 30; inset: 0; display: flex; justify-content: flex-end; background: rgba(8, 17, 13, .36); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
-  .workspace-settings { width: min(430px, calc(100vw - 72px)); height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); color: var(--workspace-text); background: color-mix(in srgb, var(--workspace-raised) 94%, transparent); backdrop-filter: blur(22px) saturate(155%); -webkit-backdrop-filter: blur(22px) saturate(155%); box-shadow: -20px 0 56px rgba(9, 23, 16, .18); }
-  .workspace-settings > header { min-height: 72px; padding: 14px 16px 13px 19px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--workspace-line); }
-  .workspace-settings > header > span { min-width: 0; flex: 1; display: grid; gap: 3px; }
-  .workspace-settings > header strong { color: var(--workspace-strong); font-size: 14px; letter-spacing: -.02em; }
-  .workspace-settings > header small { color: var(--workspace-muted); font-size: 10px; }
-  .workspace-settings > header button { width: 31px; height: 31px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 9px; color: var(--workspace-muted); background: transparent; cursor: pointer; }
-  .workspace-settings > header button:hover { color: var(--workspace-strong); background: var(--workspace-subtle); }
-  .settings-content { min-height: 0; padding: 4px 19px 20px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--workspace-scroll-thumb) transparent; }
-  .settings-content::-webkit-scrollbar { width: 7px; }.settings-content::-webkit-scrollbar-track { background: transparent; }.settings-content::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 7px; background: var(--workspace-scroll-thumb); background-clip: content-box; }
-  .settings-group { padding: 16px 0; border-bottom: 1px solid var(--workspace-line); }
-  details.settings-group { padding: 0; }
-  .settings-group > summary { min-height: 48px; display: flex; align-items: center; gap: 8px; color: var(--workspace-strong); font-size: 10px; font-weight: 780; letter-spacing: -.01em; list-style: none; cursor: pointer; }
-  .settings-group > summary::-webkit-details-marker { display: none; }
-  .settings-group > summary::after { width: 7px; height: 7px; margin-left: auto; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; content: ""; opacity: .55; transform: rotate(45deg) translate(-2px, 2px); transition: transform 180ms cubic-bezier(.16, 1, .3, 1); }
-  .settings-group[open] > summary::after { transform: rotate(225deg) translate(-1px, 0); }
-  .settings-section-content { padding-bottom: 18px; }
-  .settings-loading-hint { margin: 3px 0 9px; color: var(--workspace-muted); font-size: 10px; line-height: 1.4; }
+  /* The settings pages. */
+  .settings-group { min-width: 0; display: grid; gap: 9px; }
+  .settings-group > h3 { margin: 0 2px; color: var(--workspace-muted); font-size: 12px; font-weight: 650; }
+  .settings-card { min-width: 0; overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 16px; background: var(--settings-card); }
+  .settings-loading-hint { margin: 0 2px; color: var(--workspace-muted); font-size: 11.5px; line-height: 1.4; }
   .settings-skel-list { display: grid; gap: 6px; padding: 4px 0 8px; }
   .settings-skel-row { min-height: 48px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid color-mix(in srgb, var(--workspace-line) 55%, transparent); }
   .settings-skel-row:last-child { border-bottom: 0; }
   .settings-skel-row .lume-skel { animation-delay: var(--skel-delay, 0ms); }
   .settings-skel-copy { flex: 1; min-width: 0; display: grid; gap: 6px; }
-  .settings-hint { margin: 2px 0 10px; color: var(--workspace-muted); font-size: 10px; line-height: 1.5; }
-  .accent-setting { margin-top: 7px; }
-  .wallpaper-setting { position: relative; max-width: 100%; overflow: hidden; }
+  .settings-hint { margin: 0 2px; color: var(--workspace-muted); font-size: 12px; line-height: 1.55; }
   .wallpaper-input { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; pointer-events: none; }
-  .wallpaper-preview { width: 38px; height: 29px; flex: 0 0 auto; border-radius: 7px; background-position: center; background-size: cover; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--workspace-strong) 15%, transparent); }
   .wallpaper-offset-setting { flex-wrap: wrap; }
-  .wallpaper-offset-controls { min-width: 0; flex: 1 1 140px; display: grid; gap: 6px; }
-  .wallpaper-center { height: 26px; padding: 0 9px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-muted); background: transparent; font: inherit; font-size: 10px; font-weight: 700; cursor: pointer; }
+  .wallpaper-offset-controls { min-width: 0; flex: 1 1 140px; display: grid; gap: 4px; }
+  .wallpaper-offset-controls :global(.setting-slider) { width: 100%; }
+  .wallpaper-center { height: 30px; padding: 0 11px; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-muted); background: transparent; font: inherit; font-size: 11.5px; font-weight: 650; cursor: pointer; }
   .wallpaper-center:hover:not(:disabled) { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 38%, var(--workspace-line)); }
   .wallpaper-center:disabled { opacity: .4; cursor: default; }
-  .wallpaper-actions { min-width: 0; display: flex; gap: 4px; flex: 0 1 auto; }
-  .wallpaper-actions button { width: 28px; min-height: 28px; padding: 0; display: grid; place-items: center; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-muted); background: transparent; cursor: pointer; transition: color 140ms ease, border-color 140ms ease, background 140ms ease; }
-  .wallpaper-actions button:hover { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 38%, var(--workspace-line)); background: var(--workspace-subtle); }
-  .compact-settings { display: grid; }
-  .workspace-setting-row { width: 100%; max-width: 100%; min-width: 0; min-height: 53px; display: flex; align-items: center; gap: 14px; overflow: hidden; border-bottom: 1px solid color-mix(in srgb, var(--workspace-line) 62%, transparent); }
-  .workspace-setting-row:last-child { border-bottom: 0; }
-  .setting-action { height: 26px; padding: 0 10px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-strong); background: var(--workspace-raised); font: 650 10px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
+  .workspace-setting-row { position: relative; width: 100%; box-sizing: border-box; min-width: 0; min-height: 54px; padding: 9px 13px; display: flex; align-items: center; gap: 12px; }
+  .settings-card > .workspace-setting-row + .workspace-setting-row, .settings-card > .integration-row + .integration-row, .device-card .workspace-setting-row { border-top: 1px solid var(--workspace-line); }
+  .setting-action { height: 30px; padding: 0 12px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-strong); background: var(--workspace-raised); font: 650 12px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; transition: color 140ms ease, border-color 140ms ease; }
   .setting-action:hover { border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); color: var(--workspace-accent); }
-  .composer-triggers-setting { border-bottom: 0; min-height: 44px; }
-  .composer-triggers-grid { padding: 2px 0 10px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; border-bottom: 1px solid color-mix(in srgb, var(--workspace-line) 62%, transparent); }
-  .composer-trigger-field { min-width: 0; padding: 7px 8px; display: grid; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 9px; background: var(--workspace-subtle); }
-  .composer-trigger-field > span { overflow: hidden; color: var(--workspace-muted); font-size: 9.5px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+  .composer-triggers-setting { padding-bottom: 5px; }
+  .composer-triggers-grid { padding: 2px 13px 13px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .composer-trigger-field { min-width: 0; padding: 8px 9px 9px; display: grid; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 11px; }
+  .composer-trigger-field > span { overflow: hidden; color: var(--workspace-muted); font-size: 11px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
   .composer-trigger-field > input { width: 100%; min-width: 0; height: 28px; padding: 0 6px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-accent); background: var(--workspace-raised); font: 780 13px/1 var(--lume-font-code, ui-monospace, monospace); text-align: center; }
   .composer-trigger-field > input:focus-visible { outline: 2px solid color-mix(in srgb, var(--workspace-accent) 65%, transparent); outline-offset: 1px; }
-  .settings-trigger-error { margin: 6px 0 2px; color: #d85c64; font-size: 10px; line-height: 1.4; }
+  .settings-trigger-error { margin: 0 13px 12px; color: #d85c64; font-size: 11.5px; line-height: 1.4; }
   .workspace-setting-row > span { min-width: 0; flex: 1; display: grid; gap: 2px; }
-  .workspace-setting-row > span strong { color: var(--workspace-strong); font-size: 10px; font-weight: 730; }.workspace-setting-row > span small { color: var(--workspace-muted); font-size: 10px; line-height: 1.35; }
-  .workspace-switch { position: relative; width: 36px; height: 21px; flex: 0 0 auto; appearance: none; border: 1px solid var(--workspace-line); border-radius: 999px; background: var(--workspace-subtle); cursor: pointer; transition: border-color 180ms ease, background-color 220ms var(--lume-ease-apple); }
-  .workspace-switch::after { position: absolute; top: 2px; left: 2px; width: 15px; height: 15px; border-radius: 999px; background: #fff; box-shadow: 0 1px 4px rgba(10, 22, 16, .24); content: ""; transition: transform 260ms var(--lume-ease-spring), width 160ms var(--lume-ease-apple), background-color 160ms ease; }
-  .workspace-switch:active:not(:disabled)::after { width: 18px; }
-  .workspace-switch:checked { border-color: transparent; background: var(--workspace-accent); }
-  .workspace-switch:checked::after { background: #fff; transform: translateX(15px); }
-  .workspace-switch:checked:active:not(:disabled)::after { transform: translateX(12px); }
+  .workspace-setting-row > span strong { color: var(--workspace-strong); font-size: 12.5px; font-weight: 650; }.workspace-setting-row > span small { color: var(--workspace-muted); font-size: 11.5px; line-height: 1.35; }
+  .workspace-switch { position: relative; width: 38px; height: 22px; flex: 0 0 auto; margin: 0; appearance: none; border: 0; border-radius: 999px; background: color-mix(in srgb, var(--workspace-strong) 20%, transparent); cursor: pointer; transition: background-color 220ms var(--lume-ease-apple); }
+  .workspace-switch::after { position: absolute; top: 2.5px; left: 2.5px; width: 17px; height: 17px; border-radius: 999px; background: #fff; box-shadow: 0 1px 4px rgba(10, 22, 16, .24); content: ""; transition: transform 260ms var(--lume-ease-spring), width 160ms var(--lume-ease-apple), background-color 160ms ease; }
+  .workspace-switch:active:not(:disabled)::after { width: 20px; }
+  .workspace-switch:checked { background: var(--workspace-accent); }
+  .workspace-switch:checked::after { background: #fff; transform: translateX(16px); }
+  .workspace-switch:checked:active:not(:disabled)::after { transform: translateX(13px); }
   .workspace-switch:disabled { cursor: wait; opacity: .58; }
-  .settings-range { width: 120px; accent-color: var(--workspace-accent); }
   .group-label { display: block; margin: 8px 0 5px; color: var(--workspace-faint); font-size: 10px; font-weight: 780; letter-spacing: .07em; text-transform: uppercase; }
-  .agent-setup-host { --agent-setup-font: 10px; padding: 2px 0 6px; color: var(--workspace-text); }
-  .integration-row { min-height: 49px; display: flex; align-items: center; gap: 7px; border-bottom: 1px solid color-mix(in srgb, var(--workspace-line) 65%, transparent); }
+  .agent-setup-host { color: var(--workspace-text); }
+  .integration-row { min-height: 58px; padding: 9px 13px; display: flex; align-items: center; gap: 10px; }
   .integration-row > span:nth-child(2) { min-width: 0; display: grid; gap: 2px; flex: 1; }
-  .integration-row strong, .preferred-agents > strong, .device-card strong { color: var(--workspace-strong); font-size: 10px; }
-  .integration-row small, .device-card small { overflow: hidden; color: var(--workspace-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-  .integration-icon { width: 28px; height: 28px; display: grid; place-items: center; flex: 0 0 auto; color: var(--workspace-accent); }
-  .integration-row button, .inline-actions button, .mobile-pairing-action button, .reset-control button { min-height: 27px; padding: 0 8px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-muted); background: transparent; font-size: 10px; font-weight: 720; cursor: pointer; }
+  .integration-row strong, .preferred-agents > strong, .device-card strong { color: var(--workspace-strong); font-size: 12.5px; font-weight: 650; }
+  .integration-row small, .device-card small { overflow: hidden; color: var(--workspace-muted); font-size: 11.5px; line-height: 1.35; text-overflow: ellipsis; }
+  .integration-icon { width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 10px; color: var(--workspace-accent); background: color-mix(in srgb, var(--workspace-strong) 6%, transparent); }
+  .integration-row button, .inline-actions button, .mobile-pairing-action button, .reset-control button { min-height: 32px; padding: 0 13px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-text); background: transparent; font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; transition: color 140ms ease, border-color 140ms ease, background 140ms ease; }
   .integration-row button:hover, .integration-row button.active, .inline-actions button:hover, .mobile-pairing-action button:hover { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 35%, var(--workspace-line)); background: var(--workspace-subtle); }
-  button.primary { color: var(--workspace-raised); border-color: transparent; background: var(--workspace-accent); }
+  button.primary { color: var(--workspace-on-accent); border-color: transparent; background: var(--workspace-accent); }
   .diagnostic-list { padding: 6px 0 8px 35px; display: grid; gap: 5px; }
-  .diagnostic-list > span { display: grid; grid-template-columns: 6px auto 1fr; align-items: center; gap: 5px; color: var(--workspace-muted); font-size: 10px; }
+  .diagnostic-list > span { display: grid; grid-template-columns: 6px auto 1fr; align-items: center; gap: 5px; color: var(--workspace-muted); font-size: 11.5px; }
   .diagnostic-list i { width: 5px; height: 5px; border-radius: 50%; background: #c38b3e; }
   .diagnostic-list b { color: var(--workspace-text); font-weight: 700; }
-  .inline-actions { padding-top: 10px; display: flex; justify-content: flex-end; gap: 6px; }
-  .font-setting { align-items: center; }
-  .font-import { min-height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-text); background: var(--workspace-subtle); font-size: 10px; cursor: pointer; }
-  .font-import:hover { border-color: var(--workspace-accent); color: var(--workspace-accent); }
-  .shortcut-button { padding: 6px 8px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-accent); background: var(--workspace-subtle); font: 700 10px/1.2 var(--lume-font-code, ui-monospace, monospace); cursor: pointer; }
-  .preferred-agents { padding: 10px 0; display: grid; gap: 7px; }
-  .preferred-agents > span { display: flex; flex-wrap: wrap; gap: 5px; }
-  .preferred-agents button { padding: 5px 7px; display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-muted); background: transparent; font-size: 10px; cursor: pointer; }
+  .inline-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+  .shortcut-button { padding: 7px 10px; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-accent); background: var(--workspace-subtle); font: 700 11.5px/1.2 var(--lume-font-code, ui-monospace, monospace); cursor: pointer; transition: border-color 140ms ease; }
+  .shortcut-button:hover { border-color: var(--workspace-accent); }
+  .preferred-agents { padding: 0 2px; display: grid; gap: 9px; }
+  .preferred-agents > span { display: flex; flex-wrap: wrap; gap: 7px; }
+  .preferred-agents button { min-height: 32px; padding: 0 11px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-muted); background: transparent; font: inherit; font-size: 12px; cursor: pointer; }
   .preferred-agents button.active { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 40%, transparent); background: var(--workspace-accent-soft); }
-  .settings-empty { margin: 4px 0 0; color: var(--workspace-muted); font-size: 10px; line-height: 1.45; }
-  .mobile-pairing-action { padding: 10px 0 3px; }
-  .pairing-qr { padding: 10px; display: flex; align-items: center; gap: 12px; border: 1px solid var(--workspace-line); border-radius: 10px; background: var(--workspace-subtle); }.pairing-qr :global(.qr) { width: 96px; height: 96px; border-radius: 7px; }.pairing-qr span { display: grid; gap: 3px; }.pairing-qr strong { color: var(--workspace-strong); font: 750 12px var(--lume-font-code, ui-monospace, monospace); }.pairing-qr small { color: var(--workspace-muted); font-size: 10px; }
-  .device-card { margin-top: 9px; padding: 9px 10px 3px; border: 1px solid var(--workspace-line); border-radius: 10px; background: var(--workspace-subtle); }.device-card header { display: flex; align-items: center; gap: 8px; }.device-card header span { min-width: 0; display: grid; gap: 2px; flex: 1; }.device-card header button { border: 0; color: #b7605c; background: transparent; font-size: 10px; cursor: pointer; }
-  .reset-control { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }.reset-control > span { margin-right: auto; color: var(--workspace-muted); font-size: 10px; }.reset-control .danger { color: #b65d59; border-color: rgba(182, 93, 89, .28); }
+  .settings-empty { margin: 0 2px; color: var(--workspace-muted); font-size: 12px; line-height: 1.5; }
+  .mobile-pairing-action { display: grid; }
+  .mobile-pairing-action button { min-height: 38px; border-color: transparent; border-radius: 12px; color: var(--workspace-on-accent); background: var(--workspace-accent); font-size: 12.5px; }
+  .mobile-pairing-action button:hover { color: var(--workspace-raised); background: color-mix(in srgb, var(--workspace-accent) 88%, var(--workspace-strong)); }
+  .pairing-qr { padding: 13px; display: flex; align-items: center; gap: 15px; border: 1px solid var(--workspace-line); border-radius: 16px; background: var(--settings-card); }
+  .pairing-qr :global(.qr) { width: 112px; height: 112px; border-radius: 10px; }
+  .pairing-qr span { display: grid; gap: 4px; }
+  .pairing-qr strong { color: var(--workspace-strong); font: 750 15px var(--lume-font-code, ui-monospace, monospace); letter-spacing: .04em; }
+  .pairing-qr small { color: var(--workspace-muted); font-size: 11.5px; }
+  .device-card { overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 16px; background: var(--settings-card); }
+  .device-card header { padding: 11px 13px; display: flex; align-items: center; gap: 10px; }
+  .device-card header span { min-width: 0; display: grid; gap: 2px; flex: 1; }
+  .device-card header button { padding: 6px 4px; border: 0; color: #c56a66; background: transparent; font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
+  .reset-control { min-height: 32px; display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .reset-control > span { margin-right: auto; color: var(--workspace-muted); font-size: 12px; }
+  .reset-control button { border-color: transparent; color: var(--workspace-muted); }
+  .reset-control button:hover { color: var(--workspace-strong); background: var(--settings-card); }
+  .reset-control .danger, .reset-control .danger:hover { color: #d0625d; border-color: rgba(208, 98, 93, .4); }
   .shortcut-scrim { position: fixed; z-index: 60; inset: 0; display: grid; place-items: center; background: rgba(5, 11, 8, .45); backdrop-filter: blur(4px); }
-  .shortcut-dialog { width: min(310px, calc(100vw - 36px)); padding: 20px; display: grid; justify-items: center; gap: 15px; border: 1px solid var(--workspace-line); border-radius: 15px; outline: none; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 20px 60px rgba(0, 0, 0, .25); }.shortcut-dialog > strong { color: var(--workspace-strong); font-size: 12px; }.shortcut-dialog > kbd { min-width: 160px; padding: 10px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-accent); background: var(--workspace-subtle); font: 750 10px var(--lume-font-code, ui-monospace, monospace); text-align: center; }.shortcut-dialog > span { display: flex; gap: 7px; }.shortcut-dialog button { min-height: 30px; padding: 0 11px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-muted); background: transparent; font-size: 10px; font-weight: 730; cursor: pointer; }.shortcut-dialog button.primary { color: var(--workspace-raised); background: var(--workspace-accent); }
+  .shortcut-dialog { width: min(310px, calc(100vw - 36px)); padding: 20px; display: grid; justify-items: center; gap: 15px; border: 1px solid var(--workspace-line); border-radius: 15px; outline: none; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 20px 60px rgba(0, 0, 0, .25); }.shortcut-dialog > strong { color: var(--workspace-strong); font-size: 12px; }.shortcut-dialog > kbd { min-width: 160px; padding: 10px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-accent); background: var(--workspace-subtle); font: 750 10px var(--lume-font-code, ui-monospace, monospace); text-align: center; }.shortcut-dialog > span { display: flex; gap: 7px; }.shortcut-dialog button { min-height: 30px; padding: 0 11px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-muted); background: transparent; font-size: 10px; font-weight: 730; cursor: pointer; }.shortcut-dialog button.primary { color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .integration-warning-dialog { width: min(440px, calc(100vw - 36px)); padding: 22px; display: grid; justify-items: start; gap: 12px; border: 1px solid var(--workspace-line); border-radius: 16px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 20px 60px rgba(0, 0, 0, .28); }
   .integration-warning-icon { width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-accent); background: var(--workspace-subtle); }
   .integration-warning-dialog > strong { color: var(--workspace-strong); font-size: 14px; }
   .integration-warning-dialog > p { margin: 0; color: var(--workspace-muted); font-size: 11px; line-height: 1.55; }
   .integration-warning-dialog > span { width: 100%; display: flex; justify-content: flex-end; gap: 7px; padding-top: 4px; }
   .integration-warning-dialog button { min-height: 32px; padding: 0 12px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-muted); background: transparent; font-size: 10px; font-weight: 730; cursor: pointer; }
-  .integration-warning-dialog button.primary { border-color: transparent; color: var(--workspace-raised); background: var(--workspace-accent); }
+  .integration-warning-dialog button.primary { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .header-selectors { min-width: 0; display: flex; align-items: center; gap: 5px; }
   .header-selectors.expanded { flex-wrap: wrap; }
   .header-utilities { margin-left: auto; display: flex; align-items: center; gap: 5px; }
@@ -5035,12 +5047,12 @@
   .workflow-avatar { position: absolute; top: 4px; left: calc(var(--stack) * 13px); z-index: calc(4 - var(--stack)); width: 26px; height: 26px; display: grid; place-items: center; border-radius: 27%; box-shadow: 0 0 0 2px var(--workspace-sidebar); }
   .workflow-avatar-more { top: auto; bottom: -1px; left: auto; right: -3px; z-index: 5; width: auto; min-width: 16px; height: 14px; padding: 0 3px; box-sizing: border-box; border-radius: 999px; color: var(--workspace-strong); background: var(--workspace-raised); font-size: 8px; font-weight: 750; line-height: 1; font-variant-numeric: tabular-nums; }
   .workflow-row-dot { position: absolute; top: 1px; left: -3px; z-index: 6; width: 9px; height: 9px; box-sizing: border-box; border: 2px solid var(--workspace-sidebar); border-radius: 50%; background: #8a9891; }
-  .workflow-row-dot.tone-running, .workflow-row-state.tone-running i { background: #4d99cc; animation: live-pulse 1.8s ease-out infinite; }
+  .workflow-row-dot.tone-running, .workflow-row-state.tone-running i { background: #4d99cc; animation: live-pulse 1.8s steps(3) infinite; }
   .workflow-row-dot.tone-approval, .workflow-row-state.tone-approval i, .workflow-row-dot.tone-paused, .workflow-row-state.tone-paused i, .session-workflow-dot.tone-approval, .session-workflow-dot.tone-paused { background: #d6a441; }
   .workflow-row-dot.tone-ready, .workflow-row-state.tone-ready i, .session-workflow-dot.tone-ready { background: var(--workspace-accent); }
   .workflow-row-dot.tone-failed, .workflow-row-state.tone-failed i, .session-workflow-dot.tone-failed { background: #c86662; }
   .workflow-row-dot.tone-done, .workflow-row-state.tone-done i, .session-workflow-dot.tone-done { background: #4daa77; }
-  .session-workflow-dot.tone-running { background: #4d99cc; animation: live-pulse 1.8s ease-out infinite; }
+  .session-workflow-dot.tone-running { background: #4d99cc; animation: live-pulse 1.8s steps(3) infinite; }
   .workflow-row-state.tone-idle i, .workflow-row-dot.tone-idle { display: none; }
   .workflow-row-actions { display: flex; align-items: center; gap: 1px; padding-right: 5px; }
   .workflow-row-actions button { width: 24px; height: 24px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; cursor: pointer; }
@@ -5077,7 +5089,7 @@
   .session-copy em { display: flex; align-items: center; gap: 5px; color: var(--workspace-muted); font-size: 10px; font-style: normal; font-weight: 650; }
   .session-copy em i { width: 5px; height: 5px; border-radius: 50%; background: #8a9891; }
   .session-copy em.status-running i { background: #4d99cc; }.session-copy em.status-completed i { background: #4daa77; }.session-copy em.status-permission_required i { background: #d6a441; }.session-copy em.status-failed i { background: #c86662; }
-  .session-copy em.status-running i { animation: live-pulse 1.8s ease-out infinite; }
+  .session-copy em.status-running i { animation: live-pulse 1.8s steps(3) infinite; }
   .session-copy em.status-subagents i { background: var(--workspace-accent); }
   .subagent-toggle { min-width: 22px; margin: auto 1px auto auto; display: flex; align-items: center; justify-content: center; gap: 2px; flex: 0 0 auto; color: var(--workspace-muted); font-size: 10px; font-weight: 750; pointer-events: none; }
   .session-select:hover .subagent-toggle, .subagent-toggle.open { color: var(--workspace-accent); }
@@ -5122,7 +5134,7 @@
   .session-context-actions button { flex: 1; }
   .session-context-actions .danger { color: #b45c58; background: color-mix(in srgb, #b45c58 12%, var(--workspace-raised)); }
   .session-context-actions .danger:hover { background: color-mix(in srgb, #b45c58 20%, var(--workspace-raised)); }
-  .session-context-actions .primary { color: var(--workspace-raised); background: var(--workspace-accent); }
+  .session-context-actions .primary { color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .session-context-actions .primary:hover { color: var(--workspace-raised); background: color-mix(in srgb, var(--workspace-accent) 84%, var(--workspace-strong)); }
   .session-context-actions button:disabled { opacity: .55; cursor: wait; }
   .workspace-stage { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 0px 0px; grid-template-rows: minmax(0, 1fr); overflow: hidden; background: transparent; transition: grid-template-columns 230ms var(--lume-ease-apple); }
@@ -5175,7 +5187,6 @@
   .workspace-empty { margin: auto; display: grid; justify-items: center; gap: 10px; color: var(--workspace-muted); text-align: center; }
   .empty-mark { width: 58px; height: 58px; display: grid; place-items: center; color: var(--workspace-accent); }
   .workspace-empty strong { color: var(--workspace-strong); font-size: 17px; letter-spacing: -.03em; }
-  .workspace-empty p { max-width: 360px; margin: 0; font-size: 11px; line-height: 1.6; }
   .workspace-loading .empty-mark { animation: loading-breathe 1.4s ease-in-out infinite alternate; }
   .workspace-loading-bar { width: 96px; height: 3px; overflow: hidden; border-radius: 2px; background: var(--workspace-line); }
   .workspace-loading-bar::after { display: block; width: 40%; height: 100%; border-radius: inherit; background: var(--workspace-accent); content: ""; animation: loading-slide 1.1s ease-in-out infinite; }
@@ -5183,7 +5194,9 @@
   @keyframes loading-breathe { from { opacity: .45; transform: scale(.96); } to { opacity: 1; transform: scale(1); } }
   @keyframes loading-slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
   .workspace-error { position: fixed; right: 18px; bottom: 18px; max-width: 420px; margin: 0; padding: 10px 12px; border: 1px solid rgba(198, 102, 98, .28); border-radius: 10px; color: #b45c58; background: var(--workspace-pane); font-size: 10px; }
-  @keyframes live-pulse { 0%, 45% { box-shadow: 0 0 0 0 rgba(77, 153, 204, .28); } 80%, 100% { box-shadow: 0 0 0 4px rgba(77, 153, 204, 0); } }
+  /* Steps, here and in whatever else moves for as long as an agent works: a smooth pulse of a dot this small has the
+     whole window drawn again 60 times a second, which costs more than everything else on the screen. */
+  @keyframes live-pulse { 50% { box-shadow: 0 0 0 4px rgba(77, 153, 204, .24); } }
   @keyframes session-menu-in { from { opacity: 0; transform: translateY(-4px); } }
   @keyframes subagent-enter { from { opacity: 0; transform: translateY(3px); } }
   @keyframes subagent-rail-grow { from { transform: scaleY(0); } }

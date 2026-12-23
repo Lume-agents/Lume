@@ -1,6 +1,6 @@
 /* Base palette for every Lume surface. Presets only set pigments; components consume roles.
-   A neutral base (see appearance.ts) overrides the surface pigments and the ink seeds inline. */
-:root {
+   A base (see appearance.ts) overrides the surface pigments, the raised ones and the inks' seed and shade inline. */
+:root, [data-appearance="lume"] {
   --lume-accent: #43b47d;
   --lume-accent-strong: #267a57;
   --lume-canvas-light: #e9eee8;
@@ -11,6 +11,11 @@
   --lume-sidebar-dark: #0e1915;
 }
 
+:root {
+  --lume-on-accent-light: #fff;
+  --lume-on-accent-dark: #fff;
+}
+
 :root, [data-appearance] {
   --lume-accent-soft: color-mix(in srgb, var(--lume-accent) 16%, transparent);
   --lume-accent-soft-light: color-mix(in srgb, var(--lume-accent) 17%, transparent);
@@ -18,15 +23,15 @@
   --lume-subtle-light: color-mix(in srgb, var(--lume-accent) 7%, transparent);
   --lume-subtle-dark: color-mix(in srgb, var(--lume-accent) 6%, transparent);
   --lume-raised-light: color-mix(in srgb, var(--lume-surface-light) 92%, white);
-  --lume-raised-dark: color-mix(in srgb, var(--lume-surface-dark) 88%, white);
+  --lume-raised-dark: #1e2c26;
   --lume-ink-strong-light: color-mix(in srgb, var(--lume-ink-seed-light, var(--lume-canvas-dark)) 88%, black);
-  --lume-ink-light: color-mix(in srgb, var(--lume-ink-seed-light, var(--lume-canvas-dark)) 74%, #6b766f);
-  --lume-ink-muted-light: color-mix(in srgb, var(--lume-ink-seed-light, var(--lume-canvas-dark)) 48%, #a0aba3);
-  --lume-ink-faint-light: color-mix(in srgb, var(--lume-ink-seed-light, var(--lume-canvas-dark)) 35%, #aab6ad);
+  --lume-ink-light: color-mix(in srgb, var(--lume-ink-seed-light, var(--lume-canvas-dark)) 74%, var(--lume-ink-shade-light, #6b766f));
+  --lume-ink-muted-light: color-mix(in srgb, var(--lume-ink-seed-light, var(--lume-canvas-dark)) 48%, var(--lume-ink-shade-light, #a0aba3));
+  --lume-ink-faint-light: color-mix(in srgb, var(--lume-ink-seed-light, var(--lume-canvas-dark)) 35%, var(--lume-ink-shade-light, #aab6ad));
   --lume-ink-strong-dark: color-mix(in srgb, var(--lume-ink-seed-dark, var(--lume-surface-light)) 92%, white);
-  --lume-ink-dark: color-mix(in srgb, var(--lume-ink-seed-dark, var(--lume-surface-light)) 78%, #8e9c94);
-  --lume-ink-muted-dark: color-mix(in srgb, var(--lume-ink-seed-dark, var(--lume-surface-light)) 53%, #6d7f73);
-  --lume-ink-faint-dark: color-mix(in srgb, var(--lume-ink-seed-dark, var(--lume-surface-light)) 30%, #51665a);
+  --lume-ink-dark: color-mix(in srgb, var(--lume-ink-seed-dark, var(--lume-surface-light)) 78%, var(--lume-ink-shade-dark, #8e9c94));
+  --lume-ink-muted-dark: color-mix(in srgb, var(--lume-ink-seed-dark, var(--lume-surface-light)) 53%, var(--lume-ink-shade-dark, #6d7f73));
+  --lume-ink-faint-dark: color-mix(in srgb, var(--lume-ink-seed-dark, var(--lume-surface-light)) 30%, var(--lume-ink-shade-dark, #51665a));
   --lume-line-light: color-mix(in srgb, var(--lume-ink-seed-light, var(--lume-canvas-dark)) 13%, transparent);
   --lume-line-dark: color-mix(in srgb, var(--lume-ink-seed-dark, var(--lume-surface-light)) 11%, transparent);
   --lume-message-light: color-mix(in srgb, var(--lume-surface-light) 96%, white);
@@ -50,6 +55,7 @@
   --lume-canvas-dark: #10170d;
   --lume-surface-dark: #182116;
   --lume-sidebar-dark: #131c11;
+  --lume-raised-dark: #242f22;
 }
 
 [data-appearance="ocean"] {
@@ -61,6 +67,7 @@
   --lume-canvas-dark: #09151b;
   --lume-surface-dark: #101f28;
   --lume-sidebar-dark: #0c1920;
+  --lume-raised-dark: #1c2d37;
 }
 
 [data-appearance="violet"] {
@@ -72,6 +79,7 @@
   --lume-canvas-dark: #100d18;
   --lume-surface-dark: #1b1726;
   --lume-sidebar-dark: #15111e;
+  --lume-raised-dark: #282435;
 }
 
 [data-appearance="ember"] {
@@ -83,4 +91,5 @@
   --lume-canvas-dark: #17100c;
   --lume-surface-dark: #261a13;
   --lume-sidebar-dark: #1d140f;
+  --lume-raised-dark: #35271f;
 }

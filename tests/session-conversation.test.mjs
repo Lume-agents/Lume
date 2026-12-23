@@ -16,6 +16,7 @@ registerHooks({
 
 const { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand } =
   await import("../src/lib/sessionConversation.ts");
+const { parsePeerMessage, peerMessageSummary } = await import("../src/lib/peerMessages.ts");
 
 const activity = (id, kind, createdAt, detail = id, overrides = {}) => ({
   id, kind, createdAt, detail, title: kind, status: "completed", files: [],
@@ -40,6 +41,34 @@ test("Claude limit notices never become tools or synthetic replies, even without
   assert.equal(buildConversationFeed(entriesFor([explained])).length, 1, "ordinary discussion of a usage error remains visible");
   const failedCommand = activity("failed-test", "command", 10, "Assertion failed: expected 'You've hit your session limit'", { title: "npm run test", status: "failed" });
   assert.equal(buildConversationFeed(entriesFor([failedCommand]))[0].kind, "trace", "real tool output mentioning a limit remains in the timeline");
+});
+
+test("a message from another Claude session is never one of your prompts", () => {
+  const sent = '<cross-session-message from="uds:/run/user/1000/cc-socks/217471.sock" from-name="src-f2" from-mode="bypass">\n**Agreed:** I have stopped.\n\nNothing is committed.\n</cross-session-message>';
+  const feed = buildConversationFeed(entriesFor([
+    activity("prompt", "prompt", 10, "Corrija o login"),
+    activity("read", "command", 20),
+    // Sorted out by this Lume, and as an older one (or its history) keeps it.
+    activity("peer-new", "peer_message", 30, "Posso assumir?", { title: "src-25" }),
+    activity("peer-old", "prompt", 40, sent),
+    activity("wrapped", "prompt", 50, `<system-reminder id="a9">\nAnother Claude session sent a message while you were working:\n${sent}\n\nThis came from another Claude session.\n</system-reminder id="a9">`),
+    activity("reminder", "prompt", 60, '<system-reminder id="b1">\nContext\n</system-reminder id="b1">'),
+    activity("quoted", "prompt", 70, `por que isto aparece como minha mensagem?\n${sent}`),
+  ], { agent: "claude_code" }));
+  assert.deepEqual(feed.map((item) => item.kind === "trace" ? "trace" : [item.entry.activity.id, item.entry.activity.kind, item.entry.activity.title]), [
+    ["prompt", "prompt", "prompt"],
+    "trace",
+    ["peer-new", "peer_message", "src-25"],
+    ["peer-old", "peer_message", "src-f2"],
+    ["wrapped", "peer_message", "src-f2"],
+    ["quoted", "prompt", "prompt"],
+  ]);
+  const text = feed[3].entry.activity.detail;
+  assert.equal(text, "**Agreed:** I have stopped.\n\nNothing is committed.");
+  assert.equal(peerMessageSummary(text), "Agreed: I have stopped.");
+  assert.deepEqual(parsePeerMessage('<cross-session-message from="uds:/x">oi'), { sender: "", text: "oi" });
+  assert.deepEqual(parsePeerMessage('<cross-session-message from-name="a &amp; b">oi</cross-session-message>'), { sender: "a & b", text: "oi" });
+  assert.equal(parsePeerMessage("<cross-session-messages>"), null);
 });
 
 test("messages interrupt tool groups in the provider's timeline", () => {
@@ -451,6 +480,22 @@ test("a file named relative to another folder joins the absolute path of its edi
   const twoOwners = [{ path: "/w/a/src/x.ts", added: 1, removed: 0 }, { path: "/w/b/src/x.ts", added: 2, removed: 0 }];
   mergeFileChanges(twoOwners, [{ path: "src/x.ts", added: 0, removed: 0 }]);
   assert.equal(twoOwners.length, 3, "a relative path two folders could own stays on its own");
+});
+
+test("files of the same folder are listed under it by name, and a file alone keeps its path", async () => {
+  const { groupFilesByFolder } = await import("../src/lib/fileChanges.ts");
+  const list = (paths, roots) => groupFilesByFolder(paths, (path) => path, roots).map(({ folder, files }) => [folder, ...files.map((entry) => entry.name)]);
+  // The agent runs in src-tauri/src and edits files of the project above it too.
+  const roots = ["/home/me/Projects/Lume/src-tauri/src"];
+  assert.deepEqual(list([
+    "/home/me/Projects/Lume/mobile/src/relay.ts", "state.rs", "/home/me/Projects/Lume/docs/A.md", "/home/me/Projects/Lume/mobile/src/native.ts",
+    "bridge/a.rs", "/home/me/Projects/Lume/src-tauri/src/bridge/b.rs", "lib.rs", "/home/me/site/index.html", "/home/me/site/style.css",
+  ], roots), [
+    ["/mobile/src", "relay.ts", "native.ts"], [null, "state.rs"], [null, "/docs/A.md"], ["bridge", "a.rs", "b.rs"], [null, "lib.rs"],
+    ["/home/me/site", "index.html", "style.css"],
+  ]);
+  assert.deepEqual(list(["C:\\Users\\me\\app\\src\\a.ts", "c:/users/me/app/src/b.ts", "C:\\Users\\me\\app\\c.ts"], ["C:\\Users\\me\\app"]), [["src", "a.ts", "b.ts"], [null, "c.ts"]]);
+  assert.deepEqual(list([], roots), []);
 });
 
 test("a message sent while the agent works is marked, for Claude's queue and for a Codex turn", async () => {

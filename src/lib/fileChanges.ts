@@ -24,6 +24,47 @@ export function displayFileChangePath(path: string, roots: string[] = []): strin
   return normalized.split(/[\\/]/).pop() || normalized;
 }
 
+export interface FolderGroup<T> {
+  key: string;
+  /** The folder its files are listed under; null for a file listed on its own. */
+  folder: string | null;
+  files: Array<{ file: T; name: string }>;
+}
+
+/**
+ * Two or more files of the same folder go together under it, each by its own name, where the first one was. A file
+ * alone in its folder keeps `displayFileChangePath`, and so do those at the root of the project.
+ */
+export function groupFilesByFolder<T>(files: readonly T[], pathOf: (file: T) => string, roots: string[] = []): FolderGroup<T>[] {
+  const folders = files.map((file) => displayFolder(pathOf(file), roots));
+  const counts = new Map<string, number>();
+  for (const folder of folders) counts.set(folder, (counts.get(folder) ?? 0) + 1);
+  const groups = new Map<string, FolderGroup<T>>();
+  files.forEach((file, index) => {
+    const path = pathOf(file);
+    const folder = folders[index];
+    const shared = Boolean(folder) && counts.get(folder)! > 1;
+    const key = shared ? `${folder}/` : path;
+    const entry = { file, name: shared ? path.trim().split(/[\\/]/).pop() || path : displayFileChangePath(path, roots) };
+    const group = groups.get(key);
+    if (group) group.files.push(entry);
+    else groups.set(key, { key, folder: shared ? folder : null, files: [entry] });
+  });
+  return [...groups.values()];
+}
+
+/** The folder of a file: relative inside the agent's folder, otherwise as `displayFileChangePath` names it. */
+function displayFolder(path: string, roots: string[]): string {
+  let flat = path.trim().replace(/\\/g, "/");
+  if (/^(?:[a-z]:\/|\/)/i.test(flat)) {
+    const root = roots[0]?.replace(/\\/g, "/").replace(/\/+$/, "");
+    flat = root && flat.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+      ? flat.slice(root.length + 1)
+      : pathFromSharedFolder(flat, roots) ?? flat;
+  }
+  return flat.slice(0, Math.max(0, flat.lastIndexOf("/")));
+}
+
 /** Folders deep enough to name a project: below a user's home ("/home/me", "/Users/me", "C:/Users/me"). */
 function homeDepth(segments: string[]): number {
   const [first = "", second = ""] = segments;

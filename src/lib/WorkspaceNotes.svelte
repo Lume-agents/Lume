@@ -421,7 +421,7 @@
 </section>
 
 <style>
-  .notes { position: absolute; z-index: 31; inset: 0; display: grid; grid-template-columns: minmax(250px, 320px) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); overflow: hidden; color: var(--workspace-text); background: var(--workspace-bg); isolation: isolate; }
+  .notes { position: absolute; z-index: 31; inset: 0; display: grid; grid-template-columns: minmax(250px, 320px) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); overflow: hidden; color: var(--workspace-text); border-radius: var(--workspace-page-radius, 0); outline: var(--workspace-page-edge, none); outline-offset: -1px; background: var(--workspace-page, var(--workspace-bg)); isolation: isolate; }
   .notes-bar { grid-column: 1 / -1; min-width: 0; height: 56px; padding: 0 14px 0 18px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--workspace-line); }
   .notes-title { display: flex; align-items: center; gap: 9px; color: var(--workspace-strong); }
   .notes-title strong { font-size: 14px; font-weight: 720; letter-spacing: -.01em; }
@@ -434,7 +434,7 @@
   .notes-search:focus-within { border-color: color-mix(in srgb, var(--workspace-accent) 55%, var(--workspace-line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 12%, transparent); }
   .notes-search input { min-width: 0; flex: 1; border: 0; outline: 0; color: var(--workspace-strong); background: transparent; font: 12px var(--lume-font-ui, Inter, sans-serif); }
   .new-note, .primary { height: 30px; padding: 0 11px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 30%, var(--workspace-line)); border-radius: 8px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font: 700 11px/1 var(--lume-font-ui, Inter, sans-serif); cursor: pointer; }
-  .primary { margin-left: auto; color: var(--workspace-pane); background: var(--workspace-accent); border-color: transparent; }
+  .primary { margin-left: auto; color: var(--workspace-on-accent); background: var(--workspace-accent); border-color: transparent; }
   .primary:disabled { opacity: .45; cursor: default; }
   .bar-icon { width: 30px; height: 30px; padding: 0; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 8px; color: var(--workspace-muted); background: transparent; cursor: pointer; }
   .bar-icon:hover { color: var(--workspace-accent); background: var(--workspace-subtle); }

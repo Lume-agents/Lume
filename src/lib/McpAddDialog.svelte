@@ -756,7 +756,7 @@
     cursor: default;
   }
   .mcp-btn.primary {
-    color: #fff;
+    color: var(--workspace-on-accent);
     background: var(--workspace-accent, #3f9b69);
   }
   .mcp-btn.primary:hover:not(:disabled) {

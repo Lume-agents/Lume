@@ -190,7 +190,7 @@
   header { display: grid; gap: 4px; }
   header strong { overflow: hidden; color: var(--workspace-strong); font-size: 14px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
   header span { display: flex; align-items: center; gap: 6px; color: var(--workspace-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
-  header span.live i { width: 7px; height: 7px; border-radius: 50%; background: var(--workspace-accent); box-shadow: 0 0 0 0 color-mix(in srgb, var(--workspace-accent) 50%, transparent); animation: live-pulse 1.6s ease-out infinite; }
+  header span.live i { width: 7px; height: 7px; border-radius: 50%; background: var(--workspace-accent); box-shadow: 0 0 0 0 color-mix(in srgb, var(--workspace-accent) 50%, transparent); animation: live-pulse 1.6s steps(4) infinite; }
   .grid { display: grid; grid-template-columns: var(--label) minmax(0, 1fr); }
   .labels { margin: 0; padding: 0; list-style: none; }
   .labels li { height: var(--row); display: flex; align-items: center; }
@@ -216,7 +216,7 @@
   .kind-tool { background: var(--c); }
   .kind-waiting { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--workspace-muted) 26%, transparent) 0 3px, transparent 3px 7px); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--workspace-muted) 30%, transparent); }
   .span.open { border-top-right-radius: 1px; border-bottom-right-radius: 1px; overflow: hidden; }
-  .span.open::after { position: absolute; inset: 0; content: ""; background: linear-gradient(90deg, transparent 0 60%, rgba(255, 255, 255, .35) 85%, transparent); animation: span-shine 1.8s ease-in-out infinite; }
+  .span.open::after { position: absolute; inset: 0; content: ""; background: linear-gradient(90deg, transparent 0 60%, rgba(255, 255, 255, .35) 85%, transparent); animation: span-shine 1.8s steps(16) infinite; }
   .span.failed { background: color-mix(in srgb, #d9645c 22%, var(--workspace-raised)); box-shadow: inset 0 0 0 1px #d9645c; color: #d9645c; }
   .handoff { position: absolute; z-index: 1; top: calc(var(--from) * var(--row) + var(--row) / 2 + 9px); height: calc((var(--to) - var(--from)) * var(--row) - 18px); width: 0; border-left: 1.5px solid color-mix(in srgb, var(--c) 75%, transparent); pointer-events: auto; }
   .handoff.pending { border-left-style: dashed; }

@@ -18,17 +18,17 @@ const luminance = (hex) => { const [r, g, b] = channel(hex); return r * .2126 + 
 const contrast = (a, b) => (Math.max(luminance(a), luminance(b)) + .05) / (Math.min(luminance(a), luminance(b)) + .05);
 
 test("the theme base adds nothing and unknown values fall back to it", () => {
-  assert.equal(appearanceBaseCss("theme", "theme"), "");
-  assert.equal(appearanceBaseCss(undefined, "nope"), "");
+  assert.equal(appearanceBaseCss({ darkBase: "theme", lightBase: "theme" }), "");
+  assert.equal(appearanceBaseCss({ lightBase: "nope" }), "");
   assert.equal(normalizeDarkBase("white"), "theme");
   assert.equal(normalizeLightBase("graphite"), "theme");
 });
 
 test("a neutral base overrides only its own mode", () => {
-  const dark = appearanceBaseCss("graphite", "theme");
+  const dark = appearanceBaseCss({ darkBase: "graphite", lightBase: "theme" });
   assert.match(dark, /--lume-surface-dark:#1a1c1e/);
   assert.doesNotMatch(dark, /-light:/);
-  const light = appearanceBaseCss("theme", "beige");
+  const light = appearanceBaseCss({ darkBase: "theme", lightBase: "beige" });
   assert.match(light, /--lume-surface-light:#faf6ee/);
   assert.doesNotMatch(light, /-dark:/);
 });

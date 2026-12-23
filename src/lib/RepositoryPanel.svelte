@@ -399,7 +399,7 @@
   .select-bar { margin: 0 0 4px; display: flex; align-items: center; justify-content: space-between; color: var(--workspace-muted); font-size: 10px; }
   .commit-box textarea { box-sizing: border-box; width: 100%; padding: 7px 9px; resize: vertical; border: 1px solid var(--workspace-line); border-radius: 8px; outline: 0; color: var(--workspace-strong); background: var(--workspace-raised); font: inherit; font-size: 11px; line-height: 1.45; }
   .commit-box textarea:focus { border-color: var(--workspace-accent); }
-  .commit-button { height: 30px; display: flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 8px; color: #fff; background: var(--workspace-accent); font: inherit; font-size: 11px; font-weight: 700; cursor: pointer; }
+  .commit-button { height: 30px; display: flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 8px; color: var(--workspace-on-accent); background: var(--workspace-accent); font: inherit; font-size: 11px; font-weight: 700; cursor: pointer; }
   .commit-button:disabled { opacity: .4; cursor: default; }
   .commit-error { margin: 0; color: #c0554f; font-size: 10px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
   .commit-done { margin: 0; color: var(--workspace-text); font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }

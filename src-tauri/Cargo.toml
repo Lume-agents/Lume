@@ -71,3 +71,20 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 lto = true
 codegen-units = 1
 strip = true
+
+# `tauri dev` is an app people work in all day, so it is built to run: without this, putting together the list of
+# conversations takes ten times longer. Changing a file still builds in well under a minute.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+# The tests build once and run once.
+[profile.test]
+opt-level = 0
+
+[profile.test.package."*"]
+opt-level = 0

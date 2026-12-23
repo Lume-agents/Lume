@@ -85,7 +85,7 @@ function fixture() {
 
 const server = createServer((request, response) => {
   const path = new URL(request.url, "http://localhost").pathname;
-  if (path === "/") { response.setHeader("content-type", "text/html"); response.end('<html><head><link rel="stylesheet" href="/app.css"></head><body style="margin:0"><div id="app" style="width:420px;padding:16px;background:var(--lume-canvas-dark);color:var(--lume-ink-dark);font-family:var(--lume-font-ui, sans-serif)"></div><script type="module" src="/app.js"></script></body></html>'); return; }
+  if (path === "/") { response.setHeader("content-type", "text/html"); response.end('<html><head><link rel="stylesheet" href="/app.css"></head><body style="margin:0"><main data-appearance="lume"><div id="app" style="width:420px;backdrop-filter:blur(22px);padding:16px;background:var(--lume-canvas-dark);color:var(--lume-ink-dark);font-family:var(--lume-font-ui, sans-serif)"></div></main><script type="module" src="/app.js"></script></body></html>'); return; }
   const file = join(output, path.slice(1));
   if (!file.startsWith(output + sep) || !existsSync(file)) { response.writeHead(404).end(); return; }
   response.setHeader("content-type", { ".css": "text/css", ".js": "text/javascript" }[extname(file)] || "application/octet-stream");
@@ -171,13 +171,18 @@ try {
   await evaluate("Array.from(document.querySelectorAll('button')).find((button) => /Link de pareamento/.test(button.textContent)).click()");
   await wait("document.querySelector('.pairing .qr img')");
   assert.match(await evaluate("document.querySelector('.pairing code').textContent"), /^lume:\/\/pair-relay/);
-  // A click opens the QR code larger; Escape closes it.
-  await evaluate("document.querySelector('.pairing .qr').click()");
+  // A click opens the QR code larger, over the whole window: the blurred panel of Settings would keep it inside.
+  await evaluate("window.__escapes = 0; window.addEventListener('keydown', (event) => { if (event.key === 'Escape') window.__escapes += 1; })");
+  await evaluate("document.querySelector('.pairing .qr').focus(); document.querySelector('.pairing .qr').click()");
   await wait("document.querySelector('.qr-zoom img')");
   assert.ok(await evaluate("document.querySelector('.qr-zoom img').getBoundingClientRect().width > 300"), "the large QR code is readable from a distance");
+  assert.deepEqual(await evaluate("(() => { const { left, top, width, height } = document.querySelector('.qr-zoom').getBoundingClientRect(); return [left, top, width, height]; })()"), [0, 0, 460, 700]);
   await screenshot("qr-zoom");
-  await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))");
+  // Escape closes only it, not the Settings behind, and the focus goes back to the QR code.
+  await evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
   await wait("!document.querySelector('.qr-zoom')");
+  assert.equal(await evaluate("window.__escapes"), 0);
+  assert.equal(await evaluate("document.activeElement === document.querySelector('.pairing .qr')"), true);
   // A device that asks to pair by code, then the owner's switches and the paired devices.
   await wait("document.querySelector('.request')");
   assert.match(await evaluate("document.querySelector('.request').textContent"), /Celular da Ana[\s\S]*120045/);

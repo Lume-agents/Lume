@@ -30,7 +30,8 @@
   import { cubicOut } from "svelte/easing";
   import ThreadAvatar from "$lib/ThreadAvatar.svelte";
   import { transientScrollbar } from "$lib/transientScrollbar";
-  import { displayFileChangePath } from "$lib/fileChanges";
+  import { groupFilesByFolder } from "$lib/fileChanges";
+  import FileFolder from "$lib/FileFolder.svelte";
   import type { AgentSession, SessionActivity } from "$lib/domain";
   import type { Language } from "$lib/i18n";
   import { displayText } from "$lib/i18n";
@@ -465,20 +466,24 @@
             {#if onOpenReview}<button type="button" onclick={() => onOpenReview?.()}><LumeIcon name="diff" size={13} /><span>{tr("Review", "Revisar")}</span></button>{/if}
           </div>
           <div class="inspector-files">
-            {#each visibleChanges as file (file.path)}
-              {#if onOpenReview}
-                <button type="button" title={file.path} onclick={() => onOpenReview?.(file.path)}>
-                  <FileTypeIcon path={file.path} size={15} />
-                  <span>{displayFileChangePath(file.path, session.workingDirectory ? [session.workingDirectory] : [])}</span>
-                  <small><b>+{file.added}</b><i>−{file.removed}</i></small>
-                </button>
-              {:else}
-                <div class="inspector-file-entry" title={file.path}>
-                  <FileTypeIcon path={file.path} size={15} />
-                  <span>{displayFileChangePath(file.path, session.workingDirectory ? [session.workingDirectory] : [])}</span>
-                  <small><b>+{file.added}</b><i>−{file.removed}</i></small>
-                </div>
-              {/if}
+            {#each groupFilesByFolder(visibleChanges, (file) => file.path, session.workingDirectory ? [session.workingDirectory] : []) as group (group.key)}
+              <FileFolder label={group.folder}>
+                {#each group.files as { file, name } (file.path)}
+                  {#if onOpenReview}
+                    <button type="button" title={file.path} onclick={() => onOpenReview?.(file.path)}>
+                      <FileTypeIcon path={file.path} size={15} />
+                      <span>{name}</span>
+                      <small><b>+{file.added}</b><i>−{file.removed}</i></small>
+                    </button>
+                  {:else}
+                    <div class="inspector-file-entry" title={file.path}>
+                      <FileTypeIcon path={file.path} size={15} />
+                      <span>{name}</span>
+                      <small><b>+{file.added}</b><i>−{file.removed}</i></small>
+                    </div>
+                  {/if}
+                {/each}
+              </FileFolder>
             {/each}
           </div>
           {#if changes.length > visibleChanges.length && onOpenReview}<button class="review-more" type="button" onclick={() => onOpenReview?.()}>{tr(`View all ${changes.length} files`, `Ver todos os ${changes.length} arquivos`)}</button>{/if}
@@ -520,7 +525,8 @@
 {/if}
 
 <style>
-  .workspace-inspector { min-width: 0; height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; border-left: 1px solid var(--workspace-line); color: var(--workspace-text); background: var(--workspace-sidebar); }
+  .workspace-inspector { min-width: 0; height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; border-left: 1px solid var(--workspace-line); color: var(--workspace-text); background: var(--workspace-bar, var(--workspace-sidebar)); }
+  :global([data-panels="floating"]) .workspace-inspector { border: 1px solid var(--workspace-line); border-radius: 18px; }
   .workspace-inspector.has-session { grid-template-rows: auto auto minmax(0, 1fr); }
   .inspector-tabs { display: flex; gap: 3px; margin: 12px 12px 0; padding: 3px; border-radius: 9px; background: var(--workspace-subtle); }
   .inspector-tabs > button { min-width: 0; flex: 1; min-height: 31px; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 5px; border: 0; border-radius: 7px; color: var(--workspace-muted); background: transparent; font: inherit; font-size: 11px; cursor: pointer; transition: color 150ms ease, background-color 180ms var(--lume-ease-apple), box-shadow 180ms ease, scale 140ms var(--lume-ease-spring); }
@@ -562,7 +568,7 @@
   :global(.inspector-section) { border-bottom: 1px solid var(--workspace-line); }:global(.inspector-section > summary) { min-height: 40px; display: flex; align-items: center; gap: 7px; color: var(--workspace-strong); font-size: 11px; font-weight: 600; list-style: none; cursor: pointer; }:global(.inspector-section > summary::-webkit-details-marker) { display: none; }:global(.inspector-section > summary::after) { width: 6px; height: 6px; margin-left: auto; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; content: ""; opacity: .5; transform: rotate(45deg); transition: transform 160ms ease; }:global(.inspector-section[open] > summary::after) { transform: rotate(225deg); }:global(.inspector-section > summary em) { min-width: 19px; height: 19px; display: grid; place-items: center; border-radius: 6px; color: var(--workspace-muted); background: var(--workspace-subtle); font-size: 10px; font-style: normal; }:global(.inspector-section[open]) { padding-bottom: 13px; }
   .subagent-list { display: grid; gap: 3px; }.subagent-list > div { min-width: 0; min-height: 36px; padding: 4px 5px; display: flex; align-items: center; gap: 8px; border-radius: 8px; }.subagent-list > div:hover { background: var(--workspace-subtle); }.subagent-list > div > span { min-width: 0; display: grid; gap: 2px; }.subagent-list strong { overflow: hidden; color: var(--workspace-text); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }.subagent-list small { color: var(--workspace-faint); font-size: 10px; }.subagent-list small.status-running { color: #4e98ca; }.subagent-list small.status-failed { color: #c66762; }.subagent-list small.status-completed { color: #50aa79; }
   .files-toolbar { min-height: 40px; margin-bottom: 4px; padding-bottom: 8px; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid color-mix(in srgb, var(--workspace-line) 65%, transparent); }.files-toolbar > span { min-width: 0; display: grid; gap: 2px; flex: 1; }.files-toolbar > span > strong { color: var(--workspace-text); font-size: 10px; }.files-toolbar > span small { display: flex; gap: 5px; font-size: 10px; }.files-toolbar b, .inspector-files b { color: #43a873; }.files-toolbar i, .inspector-files i { color: #c16660; font-style: normal; }.files-toolbar button { min-height: 28px; padding: 0 8px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 28%, var(--workspace-line)); border-radius: 7px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font-size: 10px; font-weight: 740; cursor: pointer; }.files-toolbar button:hover { border-color: color-mix(in srgb, var(--workspace-accent) 52%, var(--workspace-line)); }
-  .inspector-files { display: grid; gap: 1px; }.inspector-files > button, .inspector-files > .inspector-file-entry { width: 100%; min-width: 0; min-height: 31px; padding: 0 5px; display: flex; align-items: center; gap: 7px; border: 0; border-radius: 7px; color: var(--workspace-text); background: transparent; font-size: 10px; text-align: left; }.inspector-files > button { cursor: pointer; }.inspector-files > button:hover { background: var(--workspace-subtle); }.inspector-files > button > span, .inspector-file-entry > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.inspector-files > button > small, .inspector-file-entry > small { display: flex; gap: 4px; flex: 0 0 auto; font-size: 10px; }.review-more { margin: 5px 0 0 4px; padding: 3px 0; border: 0; color: var(--workspace-accent); background: transparent; font-size: 10px; font-weight: 720; cursor: pointer; }
+  .inspector-files { display: grid; gap: 1px; font-size: 10px; }.inspector-files button, .inspector-files .inspector-file-entry { width: 100%; min-width: 0; min-height: 31px; padding: 0 5px; display: flex; align-items: center; gap: 7px; border: 0; border-radius: 7px; color: var(--workspace-text); background: transparent; font-size: 10px; text-align: left; }.inspector-files button { cursor: pointer; }.inspector-files button:hover { background: var(--workspace-subtle); }.inspector-files button > span, .inspector-file-entry > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.inspector-files button > small, .inspector-file-entry > small { display: flex; gap: 4px; flex: 0 0 auto; font-size: 10px; }.review-more { margin: 5px 0 0 4px; padding: 3px 0; border: 0; color: var(--workspace-accent); background: transparent; font-size: 10px; font-weight: 720; cursor: pointer; }
   .mcp-auth-pill { padding: 2px 6px; border-radius: 999px; color: #b57e1a; background: color-mix(in srgb, #d0a142 16%, transparent); font-size: 9.5px; font-weight: 740; line-height: 1.2; }
   :global(.workspace.dark) .mcp-auth-pill { color: #e8be63; }
   .mcp-section-bar { margin: -1px 0 4px; display: flex; align-items: center; gap: 8px; }

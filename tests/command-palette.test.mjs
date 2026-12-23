@@ -182,3 +182,16 @@ test("buildPaletteItems unifies chats, messages, notes, files, commands and remo
   assert.equal(cmdOnly.items.length, 1);
   assert.equal(cmdOnly.items[0].command?.id, "open-settings");
 });
+
+test("commands of a large family only show when searched for", () => {
+  const list = (rawQuery) => buildPaletteItems({
+    rawQuery, activeCategory: "commands", sessions: [], sessionNameOf: () => "", statusLabelOf: () => "", archivedMessages: [], notes: [], files: [], lanNodes: [], relayNodes: [], pt: true,
+    commands: [
+      { id: "open-appearance", title: "Aparência", icon: "image", keywords: ["tema"] },
+      { id: "look:midnight", title: "Visual: Meia-noite", icon: "image", keywords: ["Meia-noite", "tema"], searchOnly: true },
+    ],
+  }).items.map(({ command }) => command?.id);
+  assert.deepEqual(list(""), ["open-appearance"]);
+  assert.deepEqual(list("meia-noite"), ["look:midnight"]);
+  assert.deepEqual(list("tema").sort(), ["look:midnight", "open-appearance"]);
+});

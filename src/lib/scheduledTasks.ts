@@ -70,6 +70,50 @@ export const AUTOMATION_PRESETS: AutomationPreset[] = [
   },
 ];
 
+export const INTERVAL_PRESETS = [15, 30, 60, 120, 360];
+export const TIME_PRESETS = ["08:00", "09:00", "12:00", "18:00"];
+export const SCHEDULE_KINDS: { id: ScheduleKind; en: string; pt: string }[] = [
+  { id: "daily", en: "Every day", pt: "Todo dia" },
+  { id: "weekly", en: "Some days", pt: "Alguns dias" },
+  { id: "interval", en: "Repeat", pt: "Repetir" },
+  { id: "once", en: "Once", pt: "Uma vez" },
+];
+
+/** What the person edits in an automation; the rest is kept by the computer. */
+const EDITABLE_KEYS = [
+  "name", "prompt", "targetKind", "agent", "workingDirectory", "sessionId", "scheduleKind",
+  "intervalMinutes", "timeOfDay", "weekdays", "runAt", "notifyMobile", "notifyDesktop",
+] as const;
+
+export function automationDiffers(left: ScheduledTask, right: ScheduledTask): boolean {
+  return EDITABLE_KEYS.some((key) => JSON.stringify(left[key] ?? null) !== JSON.stringify(right[key] ?? null));
+}
+
+/** The automation as the computer has it now, with what was edited in `draft`: a run or a pause meanwhile is kept. */
+export function withEdits(current: ScheduledTask, draft: ScheduledTask): ScheduledTask {
+  return { ...current, ...Object.fromEntries(EDITABLE_KEYS.map((key) => [key, draft[key]])) };
+}
+
+/** The days with `day` turned on or off; the last one stays on. */
+export function toggledWeekdays(weekdays: number[], day: number): number[] {
+  const days = new Set(weekdays);
+  if (!days.has(day)) days.add(day);
+  else if (days.size > 1) days.delete(day);
+  return [...days].sort((left, right) => left - right);
+}
+
+export function nameFromPrompt(prompt: string): string {
+  const words = prompt.trim().split(/\s+/).slice(0, 6).join(" ");
+  return words.length < prompt.trim().length ? `${words}…` : words;
+}
+
+export function intervalLabel(minutes: number, language: Language): string {
+  if (minutes % 60) return `${minutes} min`;
+  const hours = minutes / 60;
+  if (language === "pt-BR") return `${hours} ${hours === 1 ? "hora" : "horas"}`;
+  return `${hours} ${hours === 1 ? "hour" : "hours"}`;
+}
+
 const WEEKDAY_LABELS_PT: Record<number, string> = {
   1: "Seg",
   2: "Ter",

@@ -3,6 +3,7 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { loadReleaseHistory, type PublishedRelease } from "$lib/appUpdateRuntime";
   import { dialogFocus } from "$lib/dialogFocus";
+  import { windowPortal } from "$lib/portal";
   import OrbResponse from "$lib/OrbResponse.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
   import type { Language } from "$lib/i18n";
@@ -31,7 +32,7 @@
   }
 </script>
 
-<div class="release-history-backdrop" class:dark transition:fade={{ duration: 160 }}>
+<div class="release-history-backdrop" class:dark use:windowPortal transition:fade={{ duration: 160 }}>
   <div class="release-history" role="dialog" aria-modal="true" aria-labelledby="release-history-title" tabindex="-1" use:dialogFocus={{ onDismiss: onClose }}>
     <header>
       <h2 id="release-history-title">{pt ? "Notas das versões" : "Release notes"}</h2>

@@ -379,7 +379,7 @@
   }
   .chat-handoff-card > footer button.primary {
     border-color: transparent;
-    color: #f5fbf7;
+    color: var(--workspace-on-accent);
     background: var(--workspace-accent);
   }
   .chat-handoff-card > footer button.primary:hover:not(:disabled) {

@@ -264,7 +264,7 @@
     font-weight: 700;
     line-height: 1.2;
     box-shadow: 0 0 0 0 color-mix(in srgb, var(--workspace-accent) 26%, transparent);
-    animation: demo-chip-glow 3.2s ease-in-out infinite;
+    animation: demo-chip-glow 3.2s steps(6) infinite;
   }
 
   .demo-chat-name {

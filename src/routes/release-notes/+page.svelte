@@ -15,18 +15,19 @@
   let language = $state<Language>("pt-BR");
   let darkModePref = $state<boolean | undefined>(undefined);
   let systemDark = $state(false);
-  let accentCss = $state<string | null>(null);
+  let look = $state.raw<ReturnType<typeof appearanceAttributes> | null>(null);
   let linkError = $state(false);
   let seenNotes = $state(false);
 
   const dark = $derived(darkModePref ?? systemDark);
+  const accentCss = $derived(dark ? look?.accentCss : look?.accentStrongCss);
   const pt = $derived(language === "pt-BR");
   const notes = $derived($appUpdates.notes);
 
   function applyPreferences(prefs: Preferences) {
     language = prefs.language;
     darkModePref = prefs.darkMode;
-    accentCss = appearanceAttributes(prefs).accentCss || null;
+    look = appearanceAttributes(prefs);
   }
 
   async function closeNotes() {

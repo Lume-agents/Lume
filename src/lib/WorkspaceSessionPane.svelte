@@ -45,6 +45,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import { parsePromptIntent, promptWithIntent, type PromptIntent } from "$lib/promptIntent";
   import QuestionAnswerCard from "$lib/QuestionAnswerCard.svelte";
   import ShellTerminalPanel from "$lib/ShellTerminalPanel.svelte";
+  import PeerMessageCard from "$lib/PeerMessageCard.svelte";
   import UserCommandCard from "$lib/UserCommandCard.svelte";
   import { dismissShellRun, onShellRuns, runShellCommand, shellRunFor, type ShellRun } from "$lib/shellTerminals";
   import { isQuestionAnswerId } from "$lib/questionAnswers";
@@ -91,7 +92,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import ResponseAttachments from "$lib/ResponseAttachments.svelte";
   import AttachmentImage from "$lib/AttachmentImage.svelte";
   import { displayText } from "$lib/i18n";
-  import { displayFileChangePath, summarizeFileChanges } from "$lib/fileChanges";
+  import { groupFilesByFolder, summarizeFileChanges } from "$lib/fileChanges";
+  import FileFolder from "$lib/FileFolder.svelte";
   import { activityThinkingState, formatAgentDuration, isGenericAnalysisPlaceholder, sessionThinkingLabel } from "$lib/activityPresentation";
   import { collectAgentAlerts } from "$lib/agentAlerts";
   import { hasUsageAlertDismissal, usageAlertDismissals } from "$lib/usageAlertDismissals";
@@ -815,6 +817,9 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     return traceIndex >= promptIndex && traceIndex >= 0 ? feed[traceIndex].id : null;
   });
   const thinkingActivity = $derived(chatActivities.findLast((item) => item.kind !== "subagent"));
+  let typingLabel = $state<HTMLElement>();
+  /** The light that crosses the text moves with the drawing beside it. */
+  const shineLabel = (seconds: number) => { if (typingLabel) typingLabel.style.backgroundPositionX = `${-((seconds / 1.75) % 1) * 240}%`; };
   const activeThinkingState = $derived(thinkingActivity ? activityThinkingState(thinkingActivity) : "breathing");
   const promptIsRunning = $derived(session.status === "running");
   let nativeCompacting = $state(false);
@@ -1289,8 +1294,10 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     return files;
   }
 
+  // Made once: preparing a format costs more than using it, and every message shows its time again at each step.
+  const clockFormat = $derived(new Intl.DateTimeFormat(language, { hour: "2-digit", minute: "2-digit" }));
   function time(value: number) {
-    return new Intl.DateTimeFormat(language, { hour: "2-digit", minute: "2-digit" }).format(new Date(value));
+    return clockFormat.format(value);
   }
 
   function promptTime(value: number) {
@@ -3443,7 +3450,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
 
   <div class="conversation-shell" class:under-composer={!composerInIntroPosition} style:--composer-overlap={composerInIntroPosition ? "0px" : `${composerHeight}px`}>
   <div class="conversation" data-tour="conversation" role="region" aria-label={tr("Conversation", "Conversa")} bind:this={conversationElement} onscroll={trackConversationScroll}>
-    <div class="conversation-content" bind:this={conversationContentElement}>
+    <div class="conversation-content" data-reading-area bind:this={conversationContentElement}>
     {#if canLoadEarlier}
       <button class="load-earlier-chat" type="button" disabled={historyLoading} onclick={() => void revealEarlierMessages()}>
         <span class:loading={historyLoading} class="load-earlier-icon"><LumeIcon name="chevron-down" size={14} /></span>
@@ -3585,13 +3592,17 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
                   </button>
                   {#if expandedFileSummaries.includes(entry.id)}
                     <div class="changed-files-list" in:slide={{ duration: motionDuration(170), easing: cubicOut }} out:slide={{ duration: motionDuration(120), easing: cubicOut }}>
-                      {#each changedFiles as file}
-                        <button class="changed-file" type="button" title={tr(`Review ${file.path}`, `Revisar ${file.path}`)} onclick={() => onOpenReview?.(file.path)}>
-                          <FileTypeIcon path={file.path} />
-                          <span>{displayFileChangePath(file.path, projectRoots)}</span>
-                          {#if file.added > 0 || file.removed > 0}<b class="added"><RollingNumber value={file.added} prefix="+" /></b><b class="removed"><RollingNumber value={file.removed} prefix="-" /></b>{/if}
-                          <LumeIcon name="chevron-down" size={12} />
-                        </button>
+                      {#each groupFilesByFolder(changedFiles, (file) => file.path, projectRoots) as group (group.key)}
+                        <FileFolder label={group.folder}>
+                          {#each group.files as { file, name }}
+                            <button class="changed-file" type="button" title={tr(`Review ${file.path}`, `Revisar ${file.path}`)} onclick={() => onOpenReview?.(file.path)}>
+                              <FileTypeIcon path={file.path} />
+                              <span>{name}</span>
+                              {#if file.added > 0 || file.removed > 0}<b class="added"><RollingNumber value={file.added} prefix="+" /></b><b class="removed"><RollingNumber value={file.removed} prefix="-" /></b>{/if}
+                              <LumeIcon name="chevron-down" size={12} />
+                            </button>
+                          {/each}
+                        </FileFolder>
                       {/each}
                     </div>
                   {/if}
@@ -3604,6 +3615,15 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
             <span class="time-gutter"><time>{time(item.createdAt)}</time></span>
             <div class="conversation-entry">
               <UserCommandCard activity={item} {language} onSendToAgent={canCompose ? prefillComposer : undefined} />
+            </div>
+          </div>
+        {:else if item.kind === "peer_message"}
+          <div class="conversation-row agent-row">
+            <span class="time-gutter"><time>{time(item.createdAt)}</time></span>
+            <div class="conversation-entry">
+              <PeerMessageCard activity={item} {language}>
+                {#snippet body(text)}<div class="markdown-content">{@html renderMarkdown(entry.id, text)}</div>{/snippet}
+              </PeerMessageCard>
             </div>
           </div>
         {:else if item.kind === "interrupt" || item.kind === "compact" || item.kind === "connection" || item.kind === "model_change"}
@@ -3654,11 +3674,11 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       <div class="agent-typing" in:slide={{ duration: motionDuration(260), easing: cubicOut }} out:slide={{ duration: motionDuration(160), easing: cubicOut }}>
         <ThinkingOrb
           state={activeThinkingState}
-          size={42}
-          speed={0.92}
+          size={52}
+          onframe={shineLabel}
           label={compacting ? tr("Compacting context", "Compactando contexto") : tr(`${sessionName()} is working`, `${sessionName()} está trabalhando`)}
         />
-        <span class="typing-label" class:compacting>{compacting ? tr("Compacting context…", "Compactando contexto…") : sessionThinkingLabel(session, thinkingActivity, language)}</span>
+        <span bind:this={typingLabel} class="typing-label" class:compacting>{compacting ? tr("Compacting context…", "Compactando contexto…") : sessionThinkingLabel(session, thinkingActivity, language)}</span>
         <span class="typing-elapsed" aria-label={tr("Elapsed time", "Tempo decorrido")}>{formatAgentDuration(Math.max(0, typingClock - (activePromptStartedAt ?? observedRunningSince ?? typingClock)))}</span>
       </div>
     {/if}
@@ -3828,7 +3848,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   {/if}
   <form bind:this={composerElement} data-tour="composer" bind:clientHeight={composerHeight} class:fresh={composerInIntroPosition} class:controls-open={controlsOpen} class:crossfade-out={composerTransition === "out"} class:crossfade-in={composerTransition === "in"} class:unavailable={!canCompose} class:drop-active={composerDropActive} class="composer" ondragover={handleComposerDragOver} ondragleave={handleComposerDragLeave} ondrop={handleComposerDrop} onpaste={(event) => void pasteAttachments(event)} onsubmit={(event) => { event.preventDefault(); void sendPrompt(); }}>
     {#if composerInIntroPosition}
-      <div class="composer-welcome"><LumeMascot status="idle" awake size={45} /><strong>{tr("Hello. What shall we work on?", "Olá. No que vamos trabalhar?")}</strong></div>
+      <div class="composer-welcome" data-reading-area><LumeMascot status="idle" awake size={45} /><strong>{tr("Hello. What shall we work on?", "Olá. No que vamos trabalhar?")}</strong></div>
     {/if}
     {#if shellRun}
       {#key shellRun.id}
@@ -4457,7 +4477,10 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .session-pane.status-failed { --pane-status-color: #c66762; }
   /* Inset a little from the pane edges, so its rounded border does not run into the sidebar's. */
   .pane-title-row { min-width: 0; display: flex; align-items: center; gap: 7px; }
-  .pane-header { position: relative; z-index: 2; min-width: 0; min-height: 64px; margin: 0 6px; padding: 10px 14px 10px 17px; display: flex; align-items: center; gap: 10px; flex: 0 0 auto; border-bottom: 1px solid var(--workspace-line); border-radius: 0 0 16px 16px; background: radial-gradient(ellipse 250px 115px at 100% 0%, color-mix(in srgb, var(--pane-status-color) 18%, transparent), transparent 85%), var(--workspace-pane); cursor: grab; user-select: none; }
+  .pane-header { position: relative; z-index: 2; min-width: 0; min-height: 64px; margin: 0 6px; padding: 10px 14px 10px 17px; display: flex; align-items: center; gap: 10px; flex: 0 0 auto; border-bottom: 1px solid var(--workspace-line); border-radius: 0 0 16px 16px; background: radial-gradient(ellipse 250px 115px at 100% 0%, color-mix(in srgb, var(--pane-status-color) 18%, transparent), transparent 85%), var(--workspace-head, var(--workspace-pane)); cursor: grab; user-select: none; }
+  :global([data-panels="floating"]) .pane-header { margin: 0; border: 1px solid var(--workspace-line); border-radius: 16px; box-shadow: var(--workspace-lift); }
+  :global([data-panels="floating"]) .pane-header::after { display: none; }
+  :global([data-panels="floating"]) .session-pane.focused .pane-header { border-color: color-mix(in srgb, var(--workspace-accent) 26%, var(--workspace-line)); }
   .pane-header:active { cursor: grabbing; }
   .pane-header::after { position: absolute; right: 16px; bottom: -1px; left: 16px; height: 1px; background: color-mix(in srgb, var(--workspace-accent) 20%, transparent); content: ""; transform: scaleX(.18); transform-origin: left; transition: transform 320ms cubic-bezier(.16, 1, .3, 1); }
   .session-pane:hover .pane-header::after,
@@ -4474,7 +4497,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .status-badge { max-width: min(190px, 40cqw); min-width: 0; border-color: transparent; background: var(--workspace-subtle); }
   .status-badge .badge-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .status-badge i { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: var(--pane-status-color); }
-  .status-badge.status-running i { animation: status-pulse 1.8s ease-out infinite; }
+  .status-badge.status-running i { animation: status-pulse 1.8s steps(3) infinite; }
   .status-badge.status-subagents i { background: var(--workspace-accent); }
   .pane-actions { display: flex; align-items: center; gap: 2px; }
   .agent-alerts { position: relative; flex: 0 0 auto; }
@@ -4656,7 +4679,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .changed-files-toggle > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .changed-files-toggle > :global(.lume-icon:last-child) { margin-left: 3px; transition: transform 160ms cubic-bezier(.16, 1, .3, 1); }
   .changed-files.open .changed-files-toggle > :global(.lume-icon:last-child) { transform: rotate(180deg); }
-  .changed-files-list { min-width: 0; margin: 4px 0 0 2px; display: grid; gap: 2px; }
+  .changed-files-list { min-width: 0; margin: 4px 0 0 2px; display: grid; gap: 2px; font: calc(max(10px, 9px + var(--workspace-chat-tiny-adjust)) * var(--lume-chat-unzoom, 1))/1.4 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); }
   .changed-file { min-width: 0; min-height: 28px; padding: 3px 5px; display: flex; align-items: center; gap: 7px; border: 0; border-radius: 7px; color: var(--workspace-text); background: transparent; font: calc(max(10px, 9px + var(--workspace-chat-tiny-adjust)) * var(--lume-chat-unzoom, 1))/1.4 var(--lume-font-code, "SFMono-Regular", Consolas, monospace); text-align: left; cursor: pointer; transition: color 120ms ease, background 120ms ease; }
   .changed-file:hover { color: var(--workspace-strong); background: var(--workspace-subtle); }
   .changed-file > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -4667,8 +4690,10 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .attachments span { max-width: 190px; padding: 6px 8px; overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 7px; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
   .empty-chat { margin: auto; display: grid; justify-items: center; gap: 7px; color: var(--workspace-faint); text-align: center; }
   .empty-chat strong { color: var(--workspace-muted); font-size: 12px; }.empty-chat span { max-width: 270px; font-size: 10px; line-height: 1.5; }
-  .agent-typing { width: fit-content; min-height: 46px; padding: 0 3px; display: flex; align-items: center; gap: 10px; color: #4e98ca; }
-  .agent-typing .typing-label { color: transparent; background: linear-gradient(90deg, #67837a 10%, #5aa1ce 44%, #a3d2ef 53%, #5aa1ce 62%, #67837a 90%); background-size: 240% 100%; background-clip: text; font-size: 12px; font-weight: 720; letter-spacing: -.01em; animation: thinking-label-shimmer 1.75s linear infinite; }
+  .agent-typing { width: fit-content; min-height: 46px; padding: 0 3px; display: flex; align-items: center; gap: 12px; color: var(--workspace-accent); }
+  /* The drawing stands on a plate, or its lights get lost among those of a wallpaper made of dots. */
+  .agent-typing :global(canvas) { border-radius: 15px; background: color-mix(in srgb, var(--workspace-raised) 62%, transparent); }
+  .agent-typing .typing-label { --shine: color-mix(in srgb, var(--workspace-accent) 48%, var(--workspace-text)); color: transparent; background: linear-gradient(90deg, var(--workspace-muted) 10%, var(--workspace-accent) 44%, var(--shine) 53%, var(--workspace-accent) 62%, var(--workspace-muted) 90%); background-size: 240% 100%; background-clip: text; font-size: 12px; font-weight: 720; letter-spacing: -.01em; }
   .typing-elapsed { padding-left: 9px; border-left: 1px solid var(--workspace-line); color: var(--workspace-muted); font-size: 10px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .latest-button { position: absolute; right: 18px; bottom: calc(30px + var(--composer-overlap, 0px)); z-index: 3; width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-accent); background: var(--workspace-raised); box-shadow: 0 5px 16px rgba(17, 35, 27, .09); cursor: pointer; }
   .environment-dock { position: absolute; left: 18px; z-index: 1; }
@@ -4722,7 +4747,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .takeover-dialog footer { grid-column: 1 / -1; margin-top: 4px; display: flex; justify-content: flex-end; gap: 7px; }
   .takeover-dialog footer button { min-height: 31px; padding: 0 11px; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-muted); background: transparent; font-size: 10px; font-weight: 720; cursor: pointer; }
   .takeover-dialog footer button:hover:not(:disabled) { color: var(--workspace-strong); background: var(--workspace-subtle); }
-  .takeover-dialog footer .takeover-primary { border-color: transparent; color: #f5fbf7; background: var(--workspace-accent); }
+  .takeover-dialog footer .takeover-primary { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .takeover-dialog footer button:disabled { opacity: .55; cursor: default; }
   .writer-conflict-backdrop { position: absolute; z-index: 12; inset: 0; padding: clamp(12px, 3cqw, 24px); display: grid; place-items: center; background: color-mix(in srgb, var(--workspace-pane) 66%, transparent); backdrop-filter: blur(4px); animation: takeover-fade 150ms ease-out both; }
   .writer-conflict-dialog { position: relative; inset: auto; width: min(420px, 100%); max-height: min(92%, 440px); margin: 0; padding: 19px; overflow: auto; display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 12px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 22%, var(--workspace-line)); border-radius: 16px; color: var(--workspace-text); background: var(--workspace-raised); box-shadow: 0 22px 72px rgba(8, 18, 13, .26); animation: takeover-arrive 240ms cubic-bezier(.16, 1, .3, 1) both; }
@@ -4734,7 +4759,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .writer-conflict-dialog footer { grid-column: 1 / -1; margin-top: 5px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
   .writer-conflict-dialog footer button { min-height: 34px; padding: 0 11px; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-muted); background: transparent; font-size: 10px; font-weight: 720; cursor: pointer; transition: color 130ms ease, background 130ms ease, border-color 130ms ease, transform 160ms cubic-bezier(.16, 1, .3, 1); }
   .writer-conflict-dialog footer button:hover:not(:disabled) { color: var(--workspace-strong); background: var(--workspace-subtle); }
-  .writer-conflict-dialog footer .writer-conflict-primary { border-color: transparent; color: #f5fbf7; background: var(--workspace-accent); }
+  .writer-conflict-dialog footer .writer-conflict-primary { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .writer-conflict-dialog footer button:disabled { opacity: .55; cursor: default; }
   /* Only the field is solid. The form floats over the chat; the chat fades out behind it. */
   .composer { position: relative; z-index: 2; min-width: 0; flex: 0 0 auto; padding: 12px clamp(14px, 4cqw, 28px) 15px; border-top: 0; background: transparent; transition: opacity 160ms ease; }
@@ -4745,6 +4770,12 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   /* Stops short of the chat's 9px scrollbar so the thumb stays on top; the conversation paints the same fade under the scrollbar. */
   .composer:not(.fresh)::before { position: absolute; z-index: -1; top: -34px; right: 9px; bottom: 0; left: 0; background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--workspace-pane) 74%, transparent) 64%); content: ""; pointer-events: none; -webkit-backdrop-filter: blur(7px); backdrop-filter: blur(7px); -webkit-mask-image: linear-gradient(to bottom, transparent, #000 60%); mask-image: linear-gradient(to bottom, transparent, #000 60%); }
   .composer.controls-open:not(.fresh)::before { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  /* Over a picture or a gradient the chat itself fades out, so nothing is painted on the background. The scrollbar stays whole. */
+  :global([data-scenic]) .composer:not(.fresh)::before { content: none; }
+  :global([data-scenic]) .conversation-shell.under-composer .conversation {
+    --chat-fade: linear-gradient(to bottom, #000 calc(100% - var(--composer-overlap) - 34px), rgba(0, 0, 0, .16) calc(100% - var(--composer-overlap) * .62), transparent);
+    background: none; -webkit-mask: var(--chat-fade) left / calc(100% - 9px) 100% no-repeat, linear-gradient(#000, #000) right / 9px 100% no-repeat; mask: var(--chat-fade) left / calc(100% - 9px) 100% no-repeat, linear-gradient(#000, #000) right / 9px 100% no-repeat;
+  }
   .composer.fresh { position: absolute; top: 50%; right: 0; left: 0; z-index: 3; border-top: 0; background: transparent; transform: translateY(-50%); }
   .composer-welcome { max-width: 760px; margin: 0 auto 24px; display: flex; align-items: center; justify-content: center; gap: 13px; }
   .composer-welcome strong { color: var(--workspace-strong); font-size: clamp(15px, 2.2cqw, 22px); font-weight: 710; letter-spacing: -.025em; }
@@ -4786,13 +4817,13 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     --composer-beam-window: conic-gradient(from var(--composer-beam-angle), transparent 0% 30%, rgba(255, 255, 255, .1) 36%, rgba(255, 255, 255, .35) 44%, white 52% 80%, rgba(255, 255, 255, .35) 86%, rgba(255, 255, 255, .1) 92%, transparent 95% 100%);
     --composer-beam-colors: radial-gradient(ellipse 70px 40px at 33% -7.4%, rgb(255, 50, 100), transparent), radial-gradient(ellipse 60px 35px at 12% -5%, rgb(40, 140, 255), transparent), radial-gradient(ellipse 40px 70px at 2.1% 68.3%, rgb(50, 200, 80), transparent), radial-gradient(ellipse 20px 35px at 2.1% 68.3%, rgb(30, 185, 170), transparent), radial-gradient(ellipse 180px 32px at 74.4% 100%, rgb(100, 70, 255), transparent), radial-gradient(ellipse 85px 26px at 55% 100%, rgb(40, 140, 255), transparent), radial-gradient(ellipse 74px 32px at 93.9% 0%, rgb(255, 120, 40), transparent), radial-gradient(ellipse 26px 42px at 100% 27.1%, rgb(240, 50, 180), transparent), radial-gradient(ellipse 52px 48px at 100% 27.1%, rgb(180, 40, 240), transparent);
     isolation: isolate;
-    animation: composer-beam-orbit 4.4s linear infinite;
+    animation: composer-beam-orbit 4.4s steps(60) infinite;
   }
   :global(.workspace.dark) .composer-field.beam {
     --composer-beam-stroke-opacity: .54;
     --composer-beam-inner-opacity: .56;
   }
-  .composer-field.beam::before, .composer-field.beam::after { position: absolute; inset: 0; border-radius: inherit; clip-path: inset(0 round var(--field-radius)); content: ""; pointer-events: none; animation: composer-beam-appear .6s ease-out both, composer-beam-hue 12s ease-in-out infinite; }
+  .composer-field.beam::before, .composer-field.beam::after { position: absolute; inset: 0; border-radius: inherit; clip-path: inset(0 round var(--field-radius)); content: ""; pointer-events: none; animation: composer-beam-appear .6s ease-out both, composer-beam-hue 12s steps(9) infinite; }
   .composer-field.beam::after {
     z-index: 2;
     padding: 1px;
@@ -4826,7 +4857,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .composer button.queue-label:active { scale: .95; }
   .composer button.queue-label.steer { color: #b9772a; background: rgba(214, 145, 58, .13); }
   .composer button.queue-label.steer:hover { background: rgba(214, 145, 58, .22); }
-  .composer button { width: 33px; height: 33px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: var(--field-button-radius, 11px); color: #f5fbf7; background: var(--workspace-accent); cursor: pointer; transition: transform 180ms cubic-bezier(.16, 1, .3, 1), opacity 120ms ease; }
+  .composer button { width: 33px; height: 33px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: var(--field-button-radius, 11px); color: var(--workspace-on-accent); background: var(--workspace-accent); cursor: pointer; transition: transform 180ms cubic-bezier(.16, 1, .3, 1), opacity 120ms ease; }
   .composer .send-button { position: relative; overflow: hidden; isolation: isolate; }
   .composer .attach-button { color: var(--workspace-muted); background: transparent; }
   .composer .attach-button:hover:not(:disabled), .composer .attach-button.active { color: var(--workspace-accent); background: var(--workspace-subtle); }
@@ -4880,7 +4911,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   .agent-permission code { padding: 6px 8px; overflow: hidden; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-muted); background: color-mix(in srgb, var(--workspace-raised) 70%, transparent); font: 600 var(--workspace-chat-small-size) var(--lume-font-code, "SFMono-Regular", Consolas, "Liberation Mono", monospace); text-overflow: ellipsis; white-space: nowrap; }
   .permission-actions { display: flex; flex-wrap: wrap; gap: 6px; }
   .composer .permission-actions > button { width: auto; height: 30px; padding: 0 13px; border: 1px solid var(--workspace-line); border-radius: 9px; color: var(--workspace-text); background: var(--workspace-raised); font-size: var(--workspace-chat-small-size); font-weight: 750; }
-  .composer .permission-actions > button.allow { border-color: transparent; color: #f5fbf7; background: var(--workspace-accent); }
+  .composer .permission-actions > button.allow { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent); }
   .composer .permission-actions > button.danger { color: #d85c64; }
   .composer .permission-actions > button:hover:not(:disabled) { transform: none; border-color: var(--workspace-accent); }
   .composer .permission-actions > button { display: inline-flex; align-items: center; gap: 7px; }
@@ -4939,9 +4970,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   @keyframes pane-arrive { from { opacity: .4; transform: translateY(5px); } }
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes plane-takeoff { 0% { opacity: 1; transform: translate(0, 0) rotate(0); } 20% { opacity: 1; transform: translate(-2px, 2px) rotate(-5deg); } 68% { opacity: 1; transform: translate(12px, -12px) rotate(3deg); } 100% { opacity: 0; transform: translate(26px, -26px) rotate(7deg); } }
-  @keyframes status-pulse { 0%, 45% { box-shadow: 0 0 0 0 rgba(78, 152, 202, .28); } 80%, 100% { box-shadow: 0 0 0 4px rgba(78, 152, 202, 0); } }
-  .agent-typing .typing-label.compacting { background: linear-gradient(90deg, #8a7a4e 10%, #d3a24a 44%, #f2d9a0 53%, #d3a24a 62%, #8a7a4e 90%); background-size: 240% 100%; background-clip: text; animation: thinking-label-shimmer 2.4s linear infinite; }
-  @keyframes thinking-label-shimmer { to { background-position: -240% 0; } }
+  @keyframes status-pulse { 50% { box-shadow: 0 0 0 4px rgba(78, 152, 202, .24); } }
+  .agent-typing .typing-label.compacting { background: linear-gradient(90deg, #8a7a4e 10%, #d3a24a 44%, #f2d9a0 53%, #d3a24a 62%, #8a7a4e 90%); background-size: 240% 100%; background-clip: text; }
   @keyframes takeover-fade { from { opacity: 0; } }
   @keyframes takeover-arrive { from { opacity: 0; transform: translateY(7px) scale(.975); } }
   @keyframes controls-arrive { from { opacity: 0; transform: translateY(-5px) scale(.985); } }

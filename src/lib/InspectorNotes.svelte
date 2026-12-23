@@ -3,7 +3,7 @@
   import type { SessionNote } from "$lib/domain";
   import type { Language } from "$lib/i18n";
   import LumeIcon from "$lib/LumeIcon.svelte";
-  import { loadSessionNotes, saveSessionNote } from "$lib/lume";
+  import { loadSessionNotes, saveSessionNote, watchNoteFiles } from "$lib/lume";
   import { NOTES_CHANGED_EVENT, noteExcerpt, noteTitleFrom } from "$lib/notes";
   import type { PromptJumpTarget } from "$lib/tokenUsage";
 
@@ -52,7 +52,15 @@
   onMount(() => {
     const changed = (event: Event) => { if ((event as CustomEvent<{ sessionId?: string }>).detail?.sessionId === sessionId) void load(sessionId); };
     window.addEventListener(NOTES_CHANGED_EVENT, changed);
-    return () => window.removeEventListener(NOTES_CHANGED_EVENT, changed);
+    let mounted = true;
+    let stopWatching: (() => void) | null = null;
+    // A note edited in its file or on the phone.
+    void watchNoteFiles(() => void load(sessionId)).then((stop) => (mounted ? (stopWatching = stop) : stop()));
+    return () => {
+      mounted = false;
+      window.removeEventListener(NOTES_CHANGED_EVENT, changed);
+      stopWatching?.();
+    };
   });
 
   async function save() {
@@ -125,7 +133,7 @@
   .note-actions { display: flex; justify-content: flex-end; gap: 6px; }
   .new-note, .ghost, .primary { min-height: 26px; padding: 0 8px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--workspace-line); border-radius: 7px; color: var(--workspace-muted); background: transparent; font-size: 10px; font-weight: 700; cursor: pointer; }
   .new-note { justify-self: start; color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 28%, var(--workspace-line)); background: var(--workspace-accent-soft); }
-  .primary { color: var(--workspace-pane); background: var(--workspace-accent); border-color: transparent; }
+  .primary { color: var(--workspace-on-accent); background: var(--workspace-accent); border-color: transparent; }
   .primary:disabled { opacity: .45; cursor: default; }
   .notes-error { margin: 0; color: #c0554f; font-size: 10px; }
   .notes-loading { display: grid; gap: 8px; padding: 4px 0; }

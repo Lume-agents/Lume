@@ -4,6 +4,7 @@ import type { FileChangeSummary } from "$lib/fileChanges";
 import { addFileChanges, isSeparateEdit, mergeFileChanges, normalizeFileChangePath, summarizeFileChanges } from "$lib/fileChanges";
 import { cleanPromptTransport, isSyntheticPromptText, promptTextKey, sameAttachment } from "$lib/chatAttachments";
 import { activityCategory, isHiddenAgentActivity, isPresentableTraceActivity } from "$lib/activityPresentation";
+import { asPeerMessage } from "$lib/peerMessages";
 import { latestResponseText, sameResponseText } from "$lib/responseDedup.js";
 
 export type ConversationEntry = {
@@ -128,6 +129,7 @@ export function buildConversationEntries(
   let sequence = 0;
   // Exclude transport context before calculating prompt boundaries as well as before rendering.
   const sortedActivities = withoutCompactionTurns(activities
+    .map(asPeerMessage)
     .filter((activity) => activity.kind !== "prompt" || !isSyntheticPromptText(activity.detail))
     .sort((left, right) => left.createdAt - right.createdAt));
   const supersededNotices = supersededNoticeIds(sortedActivities);
@@ -221,9 +223,9 @@ export function buildConversationEntries(
     const matchingMessage = activity.kind === "message"
       ? entries.findLast((entry) =>
           entry.activity.kind === "message"
+          && promptSegment(entry.activity.createdAt) === promptSegment(activity.createdAt)
           && !distinctCodexMessageItems(entry.activity, activity)
           && sameResponseText(entry.activity.detail, activity.detail)
-          && promptSegment(entry.activity.createdAt) === promptSegment(activity.createdAt)
         )
       : undefined;
     if (matchingMessage) {
@@ -289,8 +291,8 @@ export function buildConversationEntries(
     const responseKey = textKey(result.response);
     const matchingMessage = entries.findLast((entry) =>
       entry.activity.kind === "message"
-      && sameResponseText(entry.activity.detail, responseKey)
       && promptSegment(entry.activity.createdAt) === promptSegment(result.createdAt)
+      && sameResponseText(entry.activity.detail, responseKey)
     );
     if (matchingMessage) {
       matchingMessage.activity.detail = latestResponseText(

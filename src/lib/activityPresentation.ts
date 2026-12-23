@@ -158,7 +158,7 @@ export function sessionThinkingLabel(session: Pick<AgentSession, "status" | "act
 
 export function isPresentableTraceActivity(activity: SessionActivity): boolean {
   if (isUsageLimitActivity(activity)) return false;
-  if (["prompt", "message", "analysis", "interrupt", "compact", "connection", "model_change", "shell", "user_command", "queued_prompt", "codex_queued_prompt", "plan", "plan_document", "warning"].includes(activity.kind)) return false;
+  if (["prompt", "message", "analysis", "interrupt", "compact", "connection", "model_change", "shell", "user_command", "peer_message", "queued_prompt", "codex_queued_prompt", "plan", "plan_document", "warning"].includes(activity.kind)) return false;
   const title = normalizedToolTitle(activity.title).toLowerCase();
   return !/^(?:create_goal|get_goal|update_goal|update_plan)$/.test(title);
 }

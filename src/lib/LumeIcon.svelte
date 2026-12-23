@@ -67,7 +67,8 @@
     | "grip"
     | "folder-plus"
     | "clock"
-    | "play";
+    | "play"
+    | "message-in";
 </script>
 
 <script lang="ts">
@@ -178,6 +179,8 @@
     <path d="M5 3.5h11l3 3v14H5zM8 3.5v6h8v-6M8 20.5v-7h8v7" />
   {:else if name === "arrow-down"}
     <path d="M12 4v14M6.5 12.5 12 18l5.5-5.5" />
+  {:else if name === "message-in"}
+    <path d="M20.5 11.6a7.9 7.9 0 0 1-11.7 6.9L4 20l1.5-4.6a7.9 7.9 0 1 1 15-3.8z" /><path d="M12.6 8.2v6.2M9.9 11.8l2.7 2.6 2.7-2.6" />
   {:else if name === "download"}
     <path d="M12 3.5v10M8 10l4 4 4-4M4 16.5V20h16v-3.5" />
   {:else if name === "diff"}

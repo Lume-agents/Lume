@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { ContextCompactionSettings } from "$lib/domain";
   import type { Language } from "$lib/i18n";
+  import SettingSlider from "$lib/SettingSlider.svelte";
   import {
     AUTO_COMPACT_TOKEN_PRESETS,
     CONTEXT_WARNING_TOKEN_PRESETS,
@@ -203,17 +204,8 @@
     <div class="cc-sub cc-codex-range" class:muted={!resolved.codexAutoCompactEnabled}>
       <span class="cc-sub-label">{tr("Context window (%)", "Janela de contexto (%)")}</span>
       <div class="cc-range-wrap">
-        <input
-          class="cc-range"
-          type="range"
-          min={MIN_CODEX_COMPACT_PERCENT}
-          max={MAX_CODEX_COMPACT_PERCENT}
-          step="5"
-          aria-label={tr("Codex auto-compact percentage", "Porcentagem de auto-compactação do Codex")}
-          {disabled}
-          value={resolved.codexAutoCompactPercent}
-          oninput={(event) => patch({ codexAutoCompactPercent: clampCodexCompactPercent(event.currentTarget.value, resolved.codexAutoCompactPercent) })}
-        />
+        <SettingSlider min={MIN_CODEX_COMPACT_PERCENT} max={MAX_CODEX_COMPACT_PERCENT} value={resolved.codexAutoCompactPercent} {disabled}
+          label={tr("Codex auto-compact percentage", "Porcentagem de auto-compactação do Codex")} onchange={(value) => patch({ codexAutoCompactPercent: clampCodexCompactPercent(value, resolved.codexAutoCompactPercent) })} />
         <output class="cc-percent-pill">{resolved.codexAutoCompactPercent}%</output>
       </div>
     </div>
@@ -229,10 +221,8 @@
     --cc-raised: var(--workspace-raised, var(--lume-raised-light, #ffffff));
     --cc-accent: var(--workspace-accent, var(--lume-accent, #2e7d5a));
     min-width: 0;
-    padding: 8px 0 12px;
     display: grid;
     gap: 8px;
-    border-bottom: 1px solid color-mix(in srgb, var(--cc-line) 62%, transparent);
   }
   .cc-root.dark {
     --cc-strong: var(--workspace-strong, var(--lume-ink-strong-dark, #e8efe9));
@@ -258,14 +248,14 @@
   .cc-head strong,
   .cc-copy strong {
     color: var(--cc-strong);
-    font-size: 10px;
-    font-weight: 730;
+    font-size: var(--settings-font, 10px);
+    font-weight: 700;
     line-height: 1.3;
   }
   .cc-head small,
   .cc-copy small {
     color: var(--cc-muted);
-    font-size: 10px;
+    font-size: var(--settings-small, 10px);
     line-height: 1.35;
   }
   .cc-reset {
@@ -276,7 +266,7 @@
     border-radius: 7px;
     color: var(--cc-strong);
     background: var(--cc-raised);
-    font: 650 10px/1 var(--lume-font-ui, Inter, sans-serif);
+    font: 650 var(--settings-small, 10px)/1 var(--lume-font-ui, Inter, sans-serif);
     cursor: pointer;
     transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
   }
@@ -290,12 +280,12 @@
   }
   .cc-card {
     min-width: 0;
-    padding: 9px 10px;
+    padding: var(--settings-pad, 9px 10px);
     display: grid;
-    gap: 8px;
+    gap: 10px;
     border: 1px solid color-mix(in srgb, var(--cc-line) 85%, transparent);
-    border-radius: 10px;
-    background: var(--cc-subtle);
+    border-radius: var(--settings-radius, 10px);
+    background: var(--settings-card, var(--cc-subtle));
   }
   .cc-card-row {
     min-width: 0;
@@ -388,8 +378,8 @@
   }
   .cc-sub-label {
     color: var(--cc-muted);
-    font-size: 10px;
-    font-weight: 680;
+    font-size: var(--settings-small, 10px);
+    font-weight: 650;
   }
   .cc-codex-range {
     display: flex;
@@ -401,13 +391,11 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    flex: 0 1 165px;
+    flex: 0 1 185px;
   }
-  .cc-range {
-    width: 100%;
-    min-width: 80px;
-    accent-color: var(--cc-accent);
-    cursor: pointer;
+  .cc-range-wrap :global(.setting-slider) {
+    width: auto;
+    flex: 1 1 auto;
   }
   .cc-percent-pill {
     min-width: 36px;

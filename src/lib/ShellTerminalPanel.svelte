@@ -161,7 +161,7 @@
   .shell-state { flex: none; display: flex; align-items: center; gap: 6px; color: #3f9a6b; font-size: 10px; font-weight: 720; }
   .shell-state.running { color: var(--workspace-muted); }
   .shell-state.failed { color: #d85c64; }
-  .shell-state i { width: 6px; height: 6px; border-radius: 50%; background: #4e98ca; animation: shell-pulse 1.4s ease-in-out infinite; }
+  .shell-state i { width: 6px; height: 6px; border-radius: 50%; background: #4e98ca; animation: shell-pulse 1.6s steps(3) infinite; }
   @keyframes shell-pulse { 50% { opacity: .35; } }
   header button { width: auto; min-width: max-content; height: 24px; padding: 0 8px; display: flex; align-items: center; gap: 5px; border: 0; border-radius: 7px; color: var(--workspace-strong); background: transparent; font-size: 10px; font-weight: 720; cursor: pointer; transition: var(--lume-tactile); }
   header button:hover:not(:disabled) { background: color-mix(in srgb, var(--workspace-strong) 7%, transparent); }

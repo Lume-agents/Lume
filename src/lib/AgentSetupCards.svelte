@@ -191,7 +191,7 @@
           {/if}
           {#if entry.step === "missing"}
             {#if canInstall(entry)}
-              <button class="primary icon-action" type="button" aria-label={tr("Install", "Instalar")} data-tooltip={tr("Install", "Instalar")} onclick={() => onInstall(entry.plan!)}><LumeIcon name="download" size={16} /></button>
+              <button class="primary icon-action" class:named={compact} type="button" aria-label={tr("Install", "Instalar")} data-tooltip={compact ? undefined : tr("Install", "Instalar")} onclick={() => onInstall(entry.plan!)}><LumeIcon name="download" size={compact ? 14 : 16} />{#if compact}{tr("Install", "Instalar")}{/if}</button>
             {:else if pageFor(entry)}
               <button class="external icon-action" type="button" aria-label={tr("Open installation page", "Abrir página de instalação")} data-tooltip={tr("Open installation page", "Abrir página de instalação")} onclick={() => void openUrl(pageFor(entry)!)}>
                 <LumeIcon name="external" size={16} />
@@ -201,7 +201,7 @@
             {/if}
           {:else if entry.step === "installed" && entry.integration}
             <button class="quiet icon-action" type="button" aria-label={tr("Test", "Testar")} data-tooltip={tr("Test", "Testar")} disabled={busy || diagnosing !== null} onclick={() => onTest(entry.integration!)}>{#if diagnosing === entry.integration.kind}…{:else}<LumeIcon name="flask" size={16} />{/if}</button>
-            <button class="primary icon-action" type="button" aria-label={tr("Connect", "Conectar")} data-tooltip={tr("Connect", "Conectar")} disabled={busy || configuring !== null} onclick={() => onConnect(entry.integration!)}>{#if configuring === entry.integration.kind}…{:else}<LumeIcon name="plus" size={16} />{/if}</button>
+            <button class="primary icon-action" class:named={compact} type="button" aria-label={tr("Connect", "Conectar")} data-tooltip={compact ? undefined : tr("Connect", "Conectar")} disabled={busy || configuring !== null} onclick={() => onConnect(entry.integration!)}>{#if configuring === entry.integration.kind}…{:else if compact}{tr("Connect", "Conectar")}{:else}<LumeIcon name="plus" size={16} />{/if}</button>
           {:else if entry.step === "connected" && entry.integration}
             <button class="quiet icon-action" type="button" aria-label={tr("Disconnect", "Desconectar")} data-tooltip={tr("Disconnect", "Desconectar")} disabled={busy || configuring !== null} onclick={() => onDisconnect(entry.integration!)}><LumeIcon name="plug" size={16} /></button>
             <button class="primary icon-action" type="button" aria-label={tr("Test", "Testar")} data-tooltip={tr("Test", "Testar")} disabled={busy || diagnosing !== null} onclick={() => onTest(entry.integration!)}>{#if diagnosing === entry.integration.kind}…{:else}<LumeIcon name="flask" size={16} />{/if}</button>
@@ -240,7 +240,7 @@
 
 <style>
   .agent-setup { display: grid; gap: .9em; font-size: var(--agent-setup-font, 12px); }
-  .group-title { margin: .5em 2px 0; opacity: .62; font-size: max(10px, .8em); font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+  .group-title { margin: .5em 2px 0; opacity: .66; font-size: max(10px, .92em); font-weight: 650; }
   .agent-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .35em 1em; padding: 1em 1.1em; border: 1px solid color-mix(in srgb, currentColor 13%, transparent); border-radius: 1.1em; background: color-mix(in srgb, currentColor 4%, transparent); }
   .agent-card.step-connected { border-color: color-mix(in srgb, var(--workspace-accent, #3f9b69) 38%, transparent); }
   .compact .agent-card { padding: .7em .9em; border-radius: .9em; }
@@ -268,12 +268,14 @@
   .agent-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
   .agent-actions button { min-height: 2.5em; padding: 0 1.1em; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: .8em; color: inherit; background: transparent; font: inherit; font-size: max(10px, .95em); font-weight: 650; cursor: pointer; }
   .agent-actions button.icon-action { width: 2.8em; min-height: 2.8em; padding: 0; display: inline-grid; place-items: center; }
+  /* In the guide, where everything is new, the next step says its name. */
+  .agent-actions button.named { width: auto; min-width: 6.4em; padding: 0 .95em; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
   .agent-actions button:focus-visible { outline: 2px solid var(--workspace-accent, #3f9b69); outline-offset: 2px; }
   .update-result { grid-column: 1 / -1; font-size: max(10px, .9em); opacity: .78; overflow-wrap: anywhere; line-height: 1.45; }
   /* Installing happens on the agent's own site: an outline button, not the accent one, with the external mark. */
-  .agent-actions button.external { display: inline-flex; align-items: center; gap: 6px; }
+  .agent-actions button.external { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
   .agent-actions button:hover:not(:disabled) { background: color-mix(in srgb, currentColor 8%, transparent); }
-  .agent-actions button.primary { border-color: transparent; color: #f5fbf7; background: var(--workspace-accent, #3f9b69); }
+  .agent-actions button.primary { border-color: transparent; color: var(--workspace-on-accent); background: var(--workspace-accent, #3f9b69); }
   .agent-actions button.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--workspace-accent, #3f9b69); }
   .agent-actions button:disabled { opacity: .5; cursor: default; }
   .unavailable { max-width: 13em; opacity: .6; font-size: max(10px, .85em); line-height: 1.35; text-align: right; }
@@ -284,6 +286,6 @@
   .diagnostic-list .diagnostic-warning i { background: #d0a142; }
   .diagnostic-list .diagnostic-error i, .diagnostic-list .diagnostic-failed i { background: #c0554f; }
   .diagnostic-list small { opacity: .68; }
-  @media (max-width: 420px) { .agent-card { grid-template-columns: minmax(0, 1fr); } .agent-actions { grid-column: 1 / -1; justify-content: flex-start; } }
+  @media (max-width: 420px) { .agent-setup:not(.compact) .agent-card { grid-template-columns: minmax(0, 1fr); } .agent-setup:not(.compact) .agent-actions { grid-column: 1 / -1; justify-content: flex-start; } }
   @media (prefers-reduced-motion: reduce) { .agent-chevron { transition: none; } }
 </style>

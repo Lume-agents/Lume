@@ -164,7 +164,8 @@ export function isPresentableTraceActivity(activity: SessionActivity): boolean {
 }
 
 export function isHiddenAgentActivity(activity: SessionActivity): boolean {
-  if (isUsageLimitActivity(activity)) return true;
+  // The one the CLI said in the chat stays there, as a notice (see `cliNotice`).
+  if (isUsageLimitActivity(activity)) return activity.kind !== "message" || !activity.detail;
   if (["plan", "plan_document", "queued_prompt", "codex_queued_prompt", "warning", "shell"].includes(activity.kind)) return true;
   const title = normalizedToolTitle(activity.title).toLowerCase();
   return /^(?:create_goal|get_goal|update_goal|update_plan)$/.test(title);

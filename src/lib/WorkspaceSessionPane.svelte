@@ -16,6 +16,8 @@
   import { REMOTE_PROMPT_TITLE } from "$lib/remotePrompt";
   import { compactNoticeText, connectionNoticeText, interruptNoticeText, modelChangeNoticeText } from "$lib/interruptNotice";
   import ChatSeparatorNotice from "$lib/ChatSeparatorNotice.svelte";
+  import CliNoticeCard from "$lib/CliNoticeCard.svelte";
+  import { cliNotice } from "$lib/cliNotices";
 import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/agentControls";
   import ThinkingOrb from "$lib/ThinkingOrb.svelte";
   import SessionEnvironmentMenu from "$lib/SessionEnvironmentMenu.svelte";
@@ -3283,7 +3285,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     if (!onContextMenu || event.defaultPrevented) return;
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
-    if (target.closest("a, button, input, textarea, select, pre, code, img, video, summary, [contenteditable='true'], [role='dialog'], [role='menu'], .markdown-content, .user-message, .agent-message, .composer, .find-bar, .github-ref-panel, .changed-files, .workspace-event-trace")) return;
+    if (target.closest("a, button, input, textarea, select, pre, code, img, video, summary, [contenteditable='true'], [role='dialog'], [role='menu'], .markdown-content, .user-message, .agent-message, .cli-notice, .composer, .find-bar, .github-ref-panel, .changed-files, .workspace-event-trace")) return;
     if (window.getSelection()?.toString()) return;
     event.preventDefault();
     onContextMenu(event.clientX, event.clientY);
@@ -3547,9 +3549,11 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
           </div>
         {:else if item.kind === "message" && item.detail}
           {@const cleanDetail = stripLumeHandoffTags(item.detail, item.status === "running")}
+          {@const notice = cliNotice(cleanDetail, language)}
           <div class="conversation-row agent-row">
             <span class="time-gutter"><time>{time(item.createdAt)}</time></span>
             <div class="conversation-entry">
+              {#if notice}<CliNoticeCard {notice} original={cleanDetail} />{:else}
               <section class="message agent-message">
                 <div class="markdown-content"><StreamedMessage text={cleanDetail} animate={streamMessages && feedItem.id === newestMessageEntryId && (item.createdAt > paneOpenedAt || item.status === "running") && (item.status === "running" || !writtenTexts.has(writtenKey(cleanDetail)))} live={item.status === "running"} startFromBeginning={item.createdAt > paneOpenedAt} onstreaming={(active) => messageWriting(feedItem.id, active, cleanDetail)} render={(value) => renderMarkdown(entry.id, value)} /></div>
                 <ResponseAttachments
@@ -3578,6 +3582,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
                   </footer>
                 {/if}
               </section>
+              {/if}
               {#if entry.isFinalResponse && changedFiles.length}
                 {@const totalAdded = changedFiles.reduce((total, file) => total + file.added, 0)}
                 {@const totalRemoved = changedFiles.reduce((total, file) => total + file.removed, 0)}

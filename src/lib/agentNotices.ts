@@ -5,10 +5,10 @@ export function isUsageLimitText(text: string): boolean {
 }
 
 function isDirectUsageNotice(text: string): boolean {
-  return /^\s*(?:you(?:['’]ve| have| ve)\s+(?:hit|reached|exceeded)\s+(?:your|the)\s+(?:(?:session|usage|weekly|daily|account)\s+)?limit\b|(?:usage|session|rate)[_\s-]+limit\s+(?:reached|exceeded)\b)/i.test(text);
+  return /^\s*(?:you(?:['’]ve| have| ve)\s+(?:hit|reached|exceeded)\s+(?:your|the)\s+(?:(?:session|usage|weekly|daily|monthly|account|\d+[-\s]hour)\s+)?limit\b|(?:usage|session|rate)[_\s-]+limit\s+(?:reached|exceeded)\b)/i.test(text);
 }
 
-/** Provider notices belong in the usage banner, including notices saved by older Lume versions. */
+/** Notices of a usage limit, for the usage banner, including notices saved by older Lume versions. */
 export function isUsageLimitActivity(activity: SessionActivity): boolean {
   if (["prompt", "queued_prompt", "codex_queued_prompt", "peer_message", "command", "test", "file"].includes(activity.kind)) return false;
   if (activity.kind === "tool") return isDirectUsageNotice(activity.title);

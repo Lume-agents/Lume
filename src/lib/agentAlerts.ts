@@ -2,6 +2,8 @@ import type { AgentSession, SessionActivity } from "$lib/domain";
 import type { Language } from "$lib/i18n";
 // @ts-expect-error Node runs the same source in the focused alert tests.
 import { isUsageLimitActivity, isUsageLimitText } from "./agentNotices.ts";
+// @ts-expect-error Same as above.
+import { cliNotice } from "./cliNotices.ts";
 
 export type AgentAlertTone = "info" | "warning" | "error";
 
@@ -158,7 +160,7 @@ export function collectAgentAlerts(
     // Providers can emit the same quota error on every poll. Keep one identity until the agent
     // actually responds successfully, instead of treating each repeated activity as a new alert.
     const lastSuccessfulMessage = session.activities.findLastIndex((activity) =>
-      activity.kind === "message" && activity.status === "completed" && !isUsageLimitActivity(activity));
+      activity.kind === "message" && activity.status === "completed" && !isUsageLimitActivity(activity) && !cliNotice(activity.detail, language));
     const recentFailures = session.activities
       .filter((activity, index) => (activity.status === "failed" || isUsageLimitActivity(activity)) &&
         (!isUsageLimitActivity(activity) || index > lastSuccessfulMessage) && now - activity.createdAt <= RECENT_FAILURE_WINDOW)

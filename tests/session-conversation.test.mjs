@@ -33,10 +33,11 @@ test("Claude limit notices never become tools or synthetic replies, even without
   for (const notice of [
     activity("claude-error", "error", 10, "You've hit your session limit", { status: "failed", title: "Erro do Claude" }),
     activity("legacy-claude-limit", "tool", 10, "", { title: "You've hit your session limit" }),
-    activity("claude-api-notice", "message", 10, "You’ve hit your session limit"),
   ]) {
     assert.deepEqual(buildConversationFeed(entriesFor([notice], { agent: "claude_code" })), []);
   }
+  const said = activity("claude-api-notice", "message", 10, "You've hit your 5-hour limit · resets 3:30pm (America/Sao_Paulo)");
+  assert.equal(buildConversationFeed(entriesFor([said], { agent: "claude_code" })).length, 1, "the one said in the chat stays, drawn as a notice");
   const explained = activity("explanation", "message", 10, "The CLI says ‘You've hit your session limit’. Wait for the reset.");
   assert.equal(buildConversationFeed(entriesFor([explained])).length, 1, "ordinary discussion of a usage error remains visible");
   const failedCommand = activity("failed-test", "command", 10, "Assertion failed: expected 'You've hit your session limit'", { title: "npm run test", status: "failed" });

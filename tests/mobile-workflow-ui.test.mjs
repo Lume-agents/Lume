@@ -237,7 +237,7 @@ await onMobilePage({ name: "workflow", harness, fixture }, async ({ call, evalua
   await evaluate("window.__failures = {}");
   await press("Executar", ".dock");
   await wait("document.querySelector('.dock .track')");
-  assert.equal(await evaluate("/ocupado/.test(document.body.innerText)"), false, "the old error is gone");
+  await wait("!/ocupado/.test(document.body.innerText)"); // the old error fades out
   assert.equal(await evaluate("window.__sent.findLast((item) => item.type === 'start_workflow').objective"), "Pôr o Pix no checkout");
   assert.match(await text(".dock"), /Trabalhando 1m/);
   assert.equal(await evaluate("document.querySelectorAll('.grip, .add').length"), 0, "nothing moves while it runs");

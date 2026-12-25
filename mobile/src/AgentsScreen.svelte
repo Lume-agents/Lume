@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { flip } from "svelte/animate";
-  import { fade, fly, slide } from "svelte/transition";
+  import { fade, fly } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import LumeMascot from "$lib/LumeMascot.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
@@ -57,16 +57,16 @@
   let gesture: GestureState | null = null;
 
   const needsAttention = (session: HubSession) => Boolean(session.pendingPermission || session.pendingQuestion) || ["permission_required", "waiting_for_input", "failed"].includes(session.status);
+  /** The one computer being looked at, or null for all of them. */
+  const selectedComputer = $derived(client.multiComputer ? client.computerStates.find((computer) => computer.id === selectedComputerId) ?? null : null);
   const computerFiltered = $derived(
-    selectedComputerId && client.monitoredComputerIds.includes(selectedComputerId)
-      ? client.orderedSessions.filter((session) => session.computerId === selectedComputerId)
-      : client.orderedSessions,
+    selectedComputer ? client.orderedSessions.filter((session) => session.computerId === selectedComputer.id) : client.orderedSessions,
   );
-  const counts = $derived({
-    all: computerFiltered.length,
+  const connection = $derived(selectedComputer ? { state: selectedComputer.status, label: selectedComputer.name } : client.aggregateConnection);
+  // Only what asks for something is counted; the rest can be seen in the list.
+  const counts = $derived<Partial<Record<Filter, number>>>({
     active: computerFiltered.filter((session) => session.status === "running").length,
     attention: computerFiltered.filter((session) => session.status === "permission_required" || Boolean(session.pendingQuestion)).length,
-    done: computerFiltered.filter((session) => ["completed", "failed", "waiting_for_input"].includes(session.status)).length,
   });
   const visible = $derived(computerFiltered.filter((session) => filter === "all"
     || (filter === "active" && session.status === "running")
@@ -84,7 +84,7 @@
     for (const status of ["permission_required", "running", "failed", "completed", "waiting_for_input"] as const) if (statuses.has(status)) return status;
     return "idle" as const;
   });
-  const active = $derived(client.sessions.filter((session) => session.status === "running").length);
+  const active = $derived(counts.active ?? 0);
   const showSkeleton = $derived(client.initialLoading && !client.sessions.length);
   const skeletonRows = [
     { title: "64%", meta: "46%", preview: "88%" },
@@ -371,6 +371,20 @@
     return ({ allow_once: client.tr("Allow once", "Permitir uma vez"), allow_session: client.tr("Allow for session", "Permitir na sessão"), deny: client.tr("Deny", "Negar") } as Record<string, string>)[action] ?? action;
   }
 
+  /** A reply in two lines has no room for formatting, so its marks go away. */
+  function plain(markdown: string) {
+    return markdown
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/^\s*(?:#{1,6}|>|[-*+])\s+/gm, "")
+      .replace(/\*\*|__|`+/g, "");
+  }
+
+  function lookAt(id: string | null) {
+    openSwipeId = null;
+    selectedComputerId = id;
+    computersSheetOpen = false;
+  }
+
   async function refresh() {
     refreshing = true;
     await client.refresh();
@@ -383,68 +397,38 @@
     <span class="mascot"><LumeMascot status={showSkeleton ? "running" : mascot} size={38} awake={showSkeleton || client.sessions.length > 0} /></span>
     <span class="brand">
       <strong>Lume</strong>
-      <small>
+      <small aria-live="polite">
         {#if showSkeleton}
           {client.tr("Syncing agents…", "Sincronizando agentes…")}
+        {:else if client.connection.state === "connecting"}
+          {client.tr("Connecting…", "Conectando…")}
+        {:else if selectedComputer}
+          {active === 1 ? client.tr("1 active", "1 ativo") : client.tr(`${active} active`, `${active} ativos`)}
         {:else}
-          {active === 1 ? client.tr("1 active agent", "1 agente ativo") : client.tr(`${active} active agents`, `${active} agentes ativos`)}{#if client.multiComputer} · {client.monitoredComputerIds.length} PCs{/if}
+          {active === 1 ? client.tr("1 active agent", "1 agente ativo") : client.tr(`${active} active agents`, `${active} agentes ativos`)}
         {/if}
       </small>
     </span>
     <button
-      class="connection {client.aggregateConnection.state}"
+      class="connection {connection.state}"
       class:clickable={otherSavedAvailable}
       type="button"
       onclick={() => { if (otherSavedAvailable) computersSheetOpen = true; }}
-      aria-label={otherSavedAvailable ? client.tr("Manage monitored computers", "Gerenciar computadores monitorados") : client.aggregateConnection.label}
+      aria-haspopup={otherSavedAvailable ? "dialog" : undefined}
+      aria-label={otherSavedAvailable ? client.tr(`Computers: ${connection.label}`, `Computadores: ${connection.label}`) : connection.label}
     >
-      {#if client.aggregateConnection.state === "connecting"}<span class="conn-spin" aria-hidden="true"></span>{:else}<i></i>{/if}
-      <span>{client.aggregateConnection.label}</span>
+      {#if connection.state === "connecting"}<span class="conn-spin" aria-hidden="true"></span>{:else}<i></i>{/if}
+      <span class="connection-label">{connection.label}</span>
+      {#if otherSavedAvailable}<LumeIcon name="chevron-down" size={12} />{/if}
     </button>
     <button class:spinning={refreshing || client.aggregateConnection.state === "connecting"} class="icon" type="button" aria-label={client.tr("Refresh", "Atualizar")} onclick={() => void refresh()}><LumeIcon name="refresh" size={18} /></button>
   </header>
 
-  {#if client.multiComputer || otherSavedAvailable}
-    <div class="pc-strip" role="group" aria-label={client.tr("Monitored computers", "Computadores monitorados")}>
-      {#if client.multiComputer}
-        <button class:on={selectedComputerId === null} class="pc-pill" type="button" onclick={() => { openSwipeId = null; selectedComputerId = null; }}>
-          <span>{client.tr("All PCs", "Todos os PCs")}</span>
-          <small>{client.orderedSessions.length}</small>
-        </button>
-        {#each client.computerStates as pc (pc.id)}
-          <button
-            class:on={selectedComputerId === pc.id}
-            class="pc-pill"
-            type="button"
-            onclick={() => { openSwipeId = null; selectedComputerId = selectedComputerId === pc.id ? null : pc.id; }}
-          >
-            <i class="pc-dot {pc.status}" aria-hidden="true"></i>
-            <span class="pc-name">{pc.name}</span>
-            {#if pc.activeCount > 0}
-              <small class="pc-active">{pc.activeCount}</small>
-            {/if}
-          </button>
-        {/each}
-      {/if}
-      <button class="pc-pill manage" type="button" onclick={() => (computersSheetOpen = true)}>
-        <LumeIcon name="server" size={12} />
-        <span>{client.multiComputer ? client.tr("PCs", "PCs") : client.tr("Monitor 2+ PCs", "Monitorar + PCs")}</span>
-      </button>
-    </div>
-  {/if}
-
   <div class="filters" role="group" aria-label={client.tr("Filter agents", "Filtrar agentes")}>
     {#each [["all", client.tr("All", "Todos")], ["active", client.tr("Active", "Ativos")], ["attention", client.tr("Attention", "Atenção")], ["done", client.tr("Done", "Concluídos")]] as [value, label] (value)}
-      <button class:on={filter === value} type="button" onclick={() => { openSwipeId = null; filter = value as Filter; }}>{label}{#if counts[value as Filter]}<small>{counts[value as Filter]}</small>{/if}</button>
+      <button class:on={filter === value} type="button" aria-pressed={filter === value} onclick={() => { openSwipeId = null; filter = value as Filter; }}>{label}{#if counts[value as Filter]}<small>{counts[value as Filter]}</small>{/if}</button>
     {/each}
   </div>
-
-  {#if client.connection.state === "connecting" && !showSkeleton}
-    <div class="sync-strip" transition:slide={{ duration: 200, easing: cubicOut }}>
-      <span class="conn-spin" aria-hidden="true"></span>
-      <span>{client.hasRelay ? client.tr("Connecting via encrypted Relay…", "Conectando via Relay criptografado…") : client.tr("Syncing with your computer…", "Sincronizando com o computador…")}</span>
-    </div>
-  {/if}
 
   <div class="list" class:dragging-list={Boolean(draggingId)} bind:this={listElement}>
     {#if showSkeleton}
@@ -520,10 +504,7 @@
               <span class="copy">
                 <span class="title-row">
                   <strong>{sessionName(session)}</strong>
-                  {#if pinned}
-                    <span class="pin-badge" title={client.tr("Pinned", "Fixado")}><LumeIcon name="pin" size={10} /></span>
-                  {/if}
-                  {#if client.multiComputer && session.computerName}
+                  {#if client.multiComputer && !selectedComputer && session.computerName}
                     <span class="pc-chip"><LumeIcon name="server" size={10} /><span>{session.computerName}</span></span>
                   {/if}
                   {#if session.controlOrigin === "external"}<span class="source"><BrandIcon name={sourceIcon(session)} size={10} />{source(session)}</span>{/if}
@@ -553,7 +534,7 @@
                 {/if}
               </div>
             {:else if reply && session.status !== "running"}
-              <p class="reply">{reply}</p>
+              <p class="reply">{plain(reply)}</p>
             {/if}
           </article>
         </div>
@@ -579,41 +560,49 @@
       transition:fade={{ duration: 160 }}
       onclick={(event) => { if (event.target === event.currentTarget) computersSheetOpen = false; }}
     >
-      <div class="sheet-card" role="dialog" aria-modal="true" aria-label={client.tr("Monitored computers", "Computadores monitorados")} transition:fly={{ y: 36, duration: 220, easing: cubicOut }}>
+      <div class="sheet-card" role="dialog" aria-modal="true" aria-label={client.tr("Computers", "Computadores")} transition:fly={{ y: 36, duration: 220, easing: cubicOut }}>
         <div class="sheet-head">
           <div>
-            <strong>{client.tr("Monitored computers", "Computadores monitorados")}</strong>
-            <small>{client.tr("Watch agents from multiple computers together", "Acompanhe agentes de vários PCs ao mesmo tempo")}</small>
+            <strong>{client.tr("Computers", "Computadores")}</strong>
+            <small>{client.tr("Choose whose agents to see. The switch follows a computer.", "Escolha de qual ver os agentes. A chave acompanha o computador.")}</small>
           </div>
           <button class="sheet-close" type="button" aria-label={client.tr("Close", "Fechar")} onclick={() => (computersSheetOpen = false)}>
             <LumeIcon name="close" size={16} />
           </button>
         </div>
         <div class="sheet-list">
+          {#if client.multiComputer}
+            <div class="sheet-pc-row" class:on={!selectedComputer}>
+              <button class="sheet-pc-info" type="button" aria-pressed={!selectedComputer} onclick={() => lookAt(null)}>
+                <span class="sheet-pc-title"><strong>{client.tr("All computers", "Todos os computadores")}</strong></span>
+                <small>{client.orderedSessions.length} {client.orderedSessions.length === 1 ? "chat" : "chats"}</small>
+              </button>
+            </div>
+          {/if}
           {#each client.savedComputers.filter((item) => !item.revoked) as computer (computer.id)}
             {@const monitored = client.isComputerMonitored(computer.id)}
             {@const runtime = client.computerStates.find((item) => item.id === computer.id)}
-            <button
-              class="sheet-pc-row"
-              class:on={monitored}
-              type="button"
-              onclick={() => void client.toggleMonitoredComputer(computer.id)}
-            >
-              <span class="sheet-pc-info">
+            <div class="sheet-pc-row" class:on={selectedComputer?.id === computer.id}>
+              <button
+                class="sheet-pc-info"
+                type="button"
+                aria-pressed={client.multiComputer && monitored ? selectedComputer?.id === computer.id : undefined}
+                onclick={() => { if (!monitored) void client.toggleMonitoredComputer(computer.id); else if (client.multiComputer) lookAt(computer.id); }}
+              >
                 <span class="sheet-pc-title">
                   <i class="pc-dot {runtime?.status ?? 'idle'}" aria-hidden="true"></i>
                   <strong>{computer.name}</strong>
                 </span>
                 <small>
                   {#if monitored}
-                    {runtime?.label ?? client.tr("Connecting…", "Conectando…")}{#if runtime && runtime.sessionCount > 0} · {runtime.sessionCount} {runtime.sessionCount === 1 ? "chat" : "chats"}{/if}
+                    {runtime?.label ?? client.tr("Connecting…", "Conectando…")}{#if runtime && runtime.sessionCount > 0}{" · "}{runtime.sessionCount} {runtime.sessionCount === 1 ? "chat" : "chats"}{/if}
                   {:else}
                     {client.tr("Tap to monitor simultaneously", "Toque para monitorar junto")}
                   {/if}
                 </small>
-              </span>
-              <i class:on={monitored} class="sheet-switch"></i>
-            </button>
+              </button>
+              <button class="sheet-switch-button" type="button" role="switch" aria-checked={monitored} aria-label={client.tr(`Follow ${computer.name}`, `Acompanhar ${computer.name}`)} onclick={() => void client.toggleMonitoredComputer(computer.id)}><i class:on={monitored} class="sheet-switch"></i></button>
+            </div>
           {/each}
         </div>
         <div class="sheet-footer">
@@ -632,21 +621,15 @@
   .top { flex: 0 0 auto; padding: calc(var(--safe-top) + 12px) 16px 10px; display: flex; align-items: center; gap: 10px; }
   .brand { min-width: 0; flex: 1; display: grid; }
   .brand strong { color: var(--workspace-strong); font-size: 20px; font-weight: 760; letter-spacing: -.02em; }
-  .brand small { color: var(--workspace-muted); font-size: 12.5px; }
+  .brand small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--workspace-muted); font-size: 12.5px; }
   .connection { height: 28px; max-width: 165px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: var(--mobile-card); font-size: 12px; font-weight: 650; transition: border-color 220ms ease, color 220ms ease, background-color 220ms ease; }
-  .connection.clickable { cursor: pointer; }
-  .pc-strip { flex: 0 0 auto; padding: 0 16px 8px; display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; }
-  .pc-pill { height: 32px; padding: 0 11px; display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: var(--mobile-card); font-size: 12px; font-weight: 660; max-width: 170px; }
-  .pc-pill.on { border-color: color-mix(in srgb, var(--workspace-accent) 48%, var(--workspace-line)); color: var(--workspace-accent); background: var(--workspace-accent-soft); }
-  .pc-pill.manage { border-style: dashed; color: var(--workspace-strong); background: var(--workspace-subtle); }
-  .pc-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .pc-pill small { color: var(--workspace-faint); font-size: 11px; }
-  .pc-pill small.pc-active { padding: 1px 5px; border-radius: 999px; color: #6ea6d6; background: rgba(110, 166, 214, .16); font-weight: 740; }
+  .connection.clickable { height: 36px; padding: 0 11px; color: var(--workspace-strong); cursor: pointer; }
+  .connection :global(svg) { flex: 0 0 auto; color: var(--workspace-faint); }
   .pc-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--workspace-faint); }
   .pc-dot.online { background: #4fb37f; box-shadow: 0 0 0 2px rgba(79, 179, 127, .2); }
   .pc-dot.connecting { background: #6ea6d6; }
   .pc-dot.offline { background: #d28a4b; }
-  .pc-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 130px; padding: 2px 7px; border-radius: 999px; color: var(--workspace-accent); background: var(--workspace-accent-soft); font-size: 10.5px; font-weight: 720; }
+  .pc-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 130px; padding: 2px 7px; border-radius: 999px; color: var(--workspace-muted); background: var(--workspace-subtle); font-size: 10.5px; font-weight: 720; }
   .pc-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sheet-backdrop { position: fixed; inset: 0; z-index: 40; display: grid; align-items: end; background: rgba(0, 0, 0, .48); backdrop-filter: blur(4px); }
   .sheet-card { padding: 16px 16px calc(var(--safe-bottom, 0px) + 18px); display: grid; gap: 12px; border-top: 1px solid var(--workspace-line); border-radius: 22px 22px 0 0; background: var(--workspace-bg); box-shadow: 0 -16px 40px rgba(0, 0, 0, .38); max-height: 76vh; }
@@ -655,9 +638,10 @@
   .sheet-head small { color: var(--workspace-muted); font-size: 12.5px; }
   .sheet-close { width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 10px; color: var(--workspace-muted); background: var(--workspace-subtle); }
   .sheet-list { display: grid; gap: 8px; overflow-y: auto; max-height: 46vh; }
-  .sheet-pc-row { width: 100%; padding: 12px 13px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--workspace-line); border-radius: 15px; background: var(--workspace-raised); text-align: left; }
+  .sheet-pc-row { display: flex; align-items: center; border: 1px solid var(--workspace-line); border-radius: 15px; background: var(--workspace-raised); }
   .sheet-pc-row.on { border-color: color-mix(in srgb, var(--workspace-accent) 44%, var(--workspace-line)); background: color-mix(in srgb, var(--workspace-accent) 6%, var(--workspace-raised)); }
-  .sheet-pc-info { min-width: 0; display: grid; gap: 2px; }
+  .sheet-pc-info { min-width: 0; flex: 1; padding: 12px 13px; display: grid; gap: 2px; border: 0; color: inherit; background: none; text-align: left; }
+  .sheet-switch-button { padding: 12px 13px; display: grid; flex: 0 0 auto; border: 0; background: none; }
   .sheet-pc-title { display: flex; align-items: center; gap: 7px; }
   .sheet-pc-title strong { color: var(--workspace-strong); font-size: 14.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sheet-pc-info small { color: var(--workspace-muted); font-size: 12px; }
@@ -667,19 +651,18 @@
   .sheet-switch.on::after { transform: translateX(18px); }
   .sheet-footer { display: grid; }
   .sheet-add { height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--workspace-line); border-radius: 13px; color: var(--workspace-strong); background: var(--workspace-subtle); font-size: 13.5px; font-weight: 700; }
-  .connection span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .connection-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .connection i { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--workspace-faint); }
   .connection.online i { background: #4fb37f; box-shadow: 0 0 0 3px rgba(79, 179, 127, .18); }
-  .connection.connecting { border-color: color-mix(in srgb, var(--workspace-accent) 42%, var(--workspace-line)); color: var(--workspace-accent); background: var(--workspace-accent-soft); }
+  .connection.connecting { color: var(--workspace-accent); }
   .connection.offline i { background: #d28a4b; }
   .conn-spin { width: 11px; height: 11px; flex: 0 0 auto; border: 2px solid color-mix(in srgb, currentColor 28%, transparent); border-top-color: currentColor; border-radius: 50%; animation: spin 760ms linear infinite; }
   .icon { width: 40px; height: 40px; display: grid; place-items: center; border: 0; border-radius: 12px; color: var(--workspace-muted); background: var(--mobile-card); }
   .icon.spinning :global(svg) { animation: spin 780ms linear infinite; }
-  .filters { flex: 0 0 auto; padding: 0 16px 10px; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
-  .filters button { height: 38px; padding: 0 13px; display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-muted); background: var(--mobile-quiet); font-size: 13px; font-weight: 650; }
-  .filters button.on { border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--workspace-line)); color: var(--workspace-accent); background: var(--workspace-accent-soft); }
-  .filters small { color: var(--workspace-faint); font-size: 11.5px; }
-  .sync-strip { flex: 0 0 auto; margin: 0 14px 8px; padding: 8px 12px; display: flex; align-items: center; gap: 8px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 30%, var(--workspace-line)); border-radius: 12px; color: var(--workspace-accent); background: color-mix(in srgb, var(--workspace-accent-soft) 75%, var(--workspace-raised)); font-size: 12.5px; font-weight: 640; }
+  .filters { flex: 0 0 auto; margin: 0 16px 12px; padding: 3px; display: flex; gap: 2px; border-radius: 13px; background: var(--mobile-card); }
+  .filters button { min-width: 0; height: 38px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; flex: 1 1 auto; border: 0; border-radius: 10px; color: var(--workspace-muted); background: transparent; font-size: 13px; font-weight: 650; white-space: nowrap; }
+  .filters button.on { color: var(--workspace-accent); background: var(--workspace-accent-soft); }
+  .filters small { color: inherit; font-size: 11.5px; font-weight: 740; }
   .list { min-height: 0; flex: 1 1 auto; padding: 2px 12px 18px; overflow-y: auto; overscroll-behavior: contain; }
   .list.dragging-list { touch-action: none; user-select: none; -webkit-user-select: none; }
   .section-caption { margin: 2px 6px 6px; display: inline-flex; align-items: center; gap: 5px; color: var(--workspace-accent); font-size: 13px; font-weight: 700; }
@@ -721,7 +704,6 @@
   .copy { min-width: 0; flex: 1; display: grid; gap: 3px; }
   .title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; }
   .title-row strong { min-width: 0; color: var(--workspace-strong); font-size: 15.5px; font-weight: 720; }
-  .pin-badge { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 999px; color: var(--workspace-accent); background: var(--workspace-accent-soft); }
   .source { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px; color: var(--workspace-muted); background: var(--workspace-subtle); font-size: 10px; font-weight: 750; letter-spacing: .04em; text-transform: uppercase; }
   .project { min-width: 0; display: flex; align-items: center; gap: 5px; color: var(--workspace-muted); font-size: 13px; }
   .project span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

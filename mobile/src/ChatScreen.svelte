@@ -9,6 +9,8 @@
   import { activityDisplayTitle, activityThinkingState, formatAgentDuration, isGenericAnalysisPlaceholder, sessionThinkingLabel } from "$lib/activityPresentation";
   import { compactNoticeText, connectionNoticeText, interruptNoticeText, modelChangeNoticeText } from "$lib/interruptNotice";
   import ChatSeparatorNotice from "$lib/ChatSeparatorNotice.svelte";
+  import CliNoticeCard from "$lib/CliNoticeCard.svelte";
+  import { cliNotice } from "$lib/cliNotices";
   import PeerMessageCard from "$lib/PeerMessageCard.svelte";
   import { renderWorkspaceMarkdownWithFileBadges } from "$lib/workspaceFileReferences.js";
   import { renderFileTypeIconHtml } from "$lib/fileTypeIcons";
@@ -26,6 +28,7 @@
   import FileTypeIcon from "$lib/FileTypeIcon.svelte";
   import LumeIcon from "$lib/LumeIcon.svelte";
   import ImageLightbox from "$lib/ImageLightbox.svelte";
+  import { onBack as onBackButton } from "./backStack";
   import WorkspaceWorkBookmarks from "$lib/WorkspaceWorkBookmarks.svelte";
   import { sessionName, type MobileClient } from "./client.svelte";
   import type { MobileSession } from "./multiComputer";
@@ -51,7 +54,8 @@
   let feedElement = $state<HTMLElement | null>(null);
   let followingTail = $state(true);
   let expandedFiles = $state<string[]>([]);
-  let lightbox = $state<{ src: string; alt: string } | null>(null);
+  let lightbox = $state.raw<{ src: string; alt: string; load?: () => Promise<string> } | null>(null);
+  $effect(() => { if (lightbox) return onBackButton(() => (lightbox = null)); });
   let clock = $state(Date.now());
   let subagent = $state<{ activity: SessionActivity; events: SessionActivity[] | null; error: string } | null>(null);
   const openedAt = Date.now();
@@ -188,7 +192,6 @@
   </header>
 
   {#if session}
-    <div class="bookmarks"><WorkspaceWorkBookmarks {session} language={client.language} hasSubagents={subagents.length > 0} /></div>
     {#if subagents.length}
       <div class="subagents" aria-label={client.tr("Subagents", "Subagentes")}>
         {#each subagents as item (item.id)}
@@ -199,6 +202,7 @@
       </div>
     {/if}
     <div class="feed-shell">
+      <WorkspaceWorkBookmarks {session} language={client.language} top={10} bottom={10} />
       <div class="feed" bind:this={feedElement} onscroll={trackScroll} role="region" aria-label={client.tr("Conversation", "Conversa")}>
         <div class="feed-content">
           {#each feed as item (item.id)}
@@ -218,7 +222,7 @@
                       <div class="attachments">
                         {#each activity.attachments as attachment, index (index)}
                           {#if attachment.previewDataUrl}
-                            <button class="thumb" type="button" onclick={() => (lightbox = { src: attachment.previewDataUrl!, alt: attachment.name })}><img src={attachment.previewDataUrl} alt={attachment.name} /></button>
+                            <button class="thumb" type="button" onclick={() => (lightbox = { src: attachment.previewDataUrl!, alt: attachment.name, load: attachment.id && attachment.path ? () => client.promptImage(session.id, attachment.id!) : undefined })}><img src={attachment.previewDataUrl} alt={attachment.name} /></button>
                           {:else}
                             <span class="file-chip"><FileTypeIcon path={attachment.name} />{attachment.name}</span>
                           {/if}
@@ -229,7 +233,9 @@
                   <time>{time(activity.createdAt)}</time>
                 </div>
               {:else if activity.kind === "message" && activity.detail}
+                {@const notice = cliNotice(activity.detail, client.language)}
                 <div class="row agent">
+                  {#if notice}<CliNoticeCard {notice} original={activity.detail} />{:else}
                   <section class="message agent-message">
                     <div class="markdown-content">
                       <StreamedMessage text={activity.detail} animate={item.id === newestMessageId && (activity.createdAt > openedAt || activity.status === "running")} live={activity.status === "running"} startFromBeginning={activity.createdAt > openedAt} render={(value) => render(entry.id, value)} />
@@ -253,6 +259,7 @@
                       </footer>
                     {/if}
                   </section>
+                  {/if}
                   {#if entry.isFinalResponse && changed.length}
                     {@const added = changed.reduce((total, file) => total + file.added, 0)}
                     {@const removed = changed.reduce((total, file) => total + file.removed, 0)}
@@ -363,7 +370,7 @@
 {/if}
 
 {#if lightbox}
-  <ImageLightbox src={lightbox.src} alt={lightbox.alt} language={client.language} onclose={() => (lightbox = null)} />
+  <ImageLightbox src={lightbox.src} alt={lightbox.alt} load={lightbox.load} language={client.language} onclose={() => (lightbox = null)} />
 {/if}
 
 <style>
@@ -390,7 +397,6 @@
   .usage.mid { --tone: #d6a24d; }
   .usage.low { --tone: #d0645c; }
   .stop { width: 38px; height: 38px; display: grid; place-items: center; flex: 0 0 auto; border: 1px solid color-mix(in srgb, #d0645c 40%, var(--workspace-line)); border-radius: 12px; color: #d76e66; background: color-mix(in srgb, #d0645c 8%, transparent); }
-  .bookmarks:empty { display: none; }
   .subagents { padding: 8px 12px 0; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
   .subagent { height: 32px; padding: 0 11px; display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-strong); background: var(--workspace-raised); font-size: 12.5px; font-weight: 650; }
   .subagent i { width: 7px; height: 7px; border-radius: 50%; background: var(--workspace-faint); }
@@ -410,7 +416,6 @@
   .sheet-skel-line { height: 13px; border-radius: 7px; }
   .sheet-note { margin: 0; color: var(--workspace-muted); font-size: 14px; }
   .subagent-reply { padding-top: 6px; border-top: 1px solid var(--workspace-line); }
-  .bookmarks { padding: 0 12px; }
   .feed-shell { position: relative; min-height: 0; flex: 1 1 auto !important; }
   .feed { height: 100%; padding: 14px 14px 18px; display: flex; flex-direction: column-reverse; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
   .feed-content { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 14px; }

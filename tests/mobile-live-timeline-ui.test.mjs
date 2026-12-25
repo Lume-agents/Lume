@@ -93,6 +93,13 @@ await onMobilePage({ name: "timeline", harness, fixture }, async ({ evaluate, wa
   assert.equal(await evaluate("window.__fullReads"), 1);
   await screenshot("timeline");
 
+  // What the CLI says by itself is a notice, not an answer.
+  await evaluate("window.__step(['limit', 'message', '', \"You've hit your 5-hour limit · resets 3:30pm (America/Sao_Paulo)\", 8.2]); window.__step(['few', 'message', '', 'Not enough messages to compact.', 8.4]); window.__step(['failed', 'message', '', \"Error during compaction: You've hit your 5-hour limit · resets 3:30pm (America/Sao_Paulo)\", 8.6])");
+  await wait("document.querySelectorAll('.cli-notice').length === 3");
+  assert.equal(await evaluate("document.querySelector('.cli-notice').innerText.replace(/\\s+/g, ' ').trim()"), "Limite de 5 horas atingido Volta às 15:30");
+  assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true);
+  await screenshot("cli-notices");
+
   // An edited file: its row, then its line counts, and then they roll from zero. The page notes when each one changes.
   await evaluate(`window.__edit = (id, path, added, seconds) => window.__step(['claude:' + id, 'file', path, ['--- a/' + path, '+++ b/' + path, '@@ -1,1 +1,' + (added + 1) + ' @@', ' same', ...Array.from({ length: added }, (_, line) => '+line ' + id + line)].join('\\n'), seconds, ['/app/' + path]]);
     window.__counts = (path) => { const node = [...document.querySelectorAll('.file-node')].find((row) => row.dataset.fileKey?.endsWith(path)); const stats = node?.querySelector('.file-node-stats');

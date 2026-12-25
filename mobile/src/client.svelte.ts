@@ -2989,6 +2989,12 @@ export class MobileClient {
     }
   }
 
+  /** The whole image of a prompt. The chat itself only has a small preview of it. */
+  async promptImage(sessionId: string, attachmentId: string): Promise<string> {
+    const file = await this.responseFile(sessionId, attachmentId);
+    return `data:${file.mimeType || "image/jpeg"};base64,${file.dataBase64}`;
+  }
+
   async downloadResponseFile(sessionId: string, attachmentId: string) {
     try {
       const file = await this.responseFile(sessionId, attachmentId);

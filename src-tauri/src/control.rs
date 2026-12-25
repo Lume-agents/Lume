@@ -106,12 +106,13 @@ pub fn response_file_payload(
         .into_iter()
         .find(|session| session.id == session_id)
         .ok_or_else(|| "Session not found".to_string())?;
-    let attachment = session
+    // From a prompt only the images, which the phone shows whole; what else was attached stays on the computer.
+    let (from_prompt, attachment) = session
         .activities
         .iter()
-        .filter(|activity| activity.kind == "message")
-        .flat_map(|activity| activity.attachments.iter())
-        .find(|attachment| attachment.id == attachment_id)
+        .filter(|activity| matches!(activity.kind.as_str(), "message" | "prompt"))
+        .flat_map(|activity| activity.attachments.iter().map(|attachment| (activity.kind == "prompt", attachment)))
+        .find(|(from_prompt, attachment)| attachment.id == attachment_id && (!from_prompt || attachment.mime_type.starts_with("image/")))
         .ok_or_else(|| "The response file is no longer available".to_string())?;
     let path = attachment
         .path
@@ -127,6 +128,9 @@ pub fn response_file_payload(
         MAX_FILE_ATTACHMENT_BYTES,
         "The response file exceeds the 25 MB download limit",
     )?;
+    if from_prompt && detected_image_mime(&bytes).is_none() {
+        return Err("The attached file is not an image".into());
+    }
     Ok(serde_json::json!({
         "attachmentId": attachment.id,
         "name": attachment.name,
@@ -3696,6 +3700,68 @@ mod tests {
         );
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn paired_mobile_can_download_only_the_images_of_a_prompt() {
+        let folder = std::env::temp_dir().join(format!("lume-prompt-image-{}-{}", std::process::id(), crate::state::now_millis()));
+        fs::create_dir_all(&folder).expect("pasta temporária");
+        let png = [&b"\x89PNG\r\n\x1a\n"[..], b"pixels"].concat();
+        let attachment = |name: &str, mime: &str, bytes: &[u8]| {
+            let path = folder.join(name);
+            fs::write(&path, bytes).expect("arquivo temporário");
+            PromptAttachment { id: name.into(), name: name.into(), mime_type: mime.into(), preview_data_url: String::new(), path: Some(path.to_string_lossy().to_string()) }
+        };
+        let attachments = vec![
+            attachment("photo.png", "image/png", &png),
+            attachment("secret.png", "image/png", b"TOKEN=1"),
+            attachment("report.pdf", "application/pdf", b"%PDF"),
+        ];
+        let state = AppState::new(Path::new(":memory:")).expect("estado");
+        state
+            .ingest(crate::domain::HookEvent {
+                event: crate::domain::HookEventKind::Activity,
+                session_id: "codex:prompt-image".into(),
+                agent: AgentKind::Codex,
+                agent_label: Some("Codex".into()),
+                session_name: None,
+                project: Some("lume".into()),
+                source: Some(SessionSource::Cli),
+                source_app: None,
+                control_origin: SessionControlOrigin::External,
+                status_label: None,
+                started_at: None,
+                process_id: Some(4242),
+                native_session_id: Some("prompt-image".into()),
+                working_directory: Some(folder.to_string_lossy().to_string()),
+                permission_profile: None,
+                permission: None,
+                question: None,
+                last_response: None,
+                activity: Some(crate::domain::SessionActivity {
+                    id: "prompt".into(),
+                    kind: "prompt".into(),
+                    title: "Prompt".into(),
+                    detail: Some("Look at this".into()),
+                    status: "completed".into(),
+                    created_at: crate::state::now_millis(),
+                    files: Vec::new(),
+                    attachments,
+                    append_detail: false,
+                }),
+                activities: Vec::new(),
+                wait_for_decision: false,
+                parent_native_session_id: None,
+            })
+            .expect("prompt");
+        let session = state.sessions().expect("sessões").remove(0);
+
+        let photo = response_file_payload(&state, &session.id, "photo.png").expect("imagem do prompt");
+        assert_eq!(STANDARD.decode(photo["dataBase64"].as_str().expect("base64")).expect("conteúdo"), png);
+        assert!(response_file_payload(&state, &session.id, "secret.png").is_err(), "only what really is an image");
+        assert!(response_file_payload(&state, &session.id, "report.pdf").is_err());
+
+        let _ = fs::remove_dir_all(folder);
     }
 
     #[test]

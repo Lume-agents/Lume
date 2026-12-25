@@ -919,6 +919,19 @@ impl AppState {
             .map(|sessions| sessions.clone())
     }
 
+    /// True while an agent on this computer is answering or waiting for an approval.
+    pub(crate) fn local_agent_working(&self) -> bool {
+        self.sessions.lock().is_ok_and(|sessions| {
+            sessions.iter().any(|session| {
+                session.remote.is_none()
+                    && matches!(
+                        session.status,
+                        SessionStatus::Running | SessionStatus::PermissionRequired
+                    )
+            })
+        })
+    }
+
     /// Lightweight process ownership metadata; do not clone transcripts for a port poll.
     pub(crate) fn environment_owners(
         &self,

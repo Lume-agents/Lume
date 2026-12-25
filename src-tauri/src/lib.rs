@@ -33,6 +33,7 @@ mod executables;
 mod extension_github;
 mod http_limits;
 mod integrations;
+mod keep_awake;
 mod launcher;
 mod legacy_cli_gateway_cleanup;
 #[cfg(target_os = "macos")]
@@ -3548,6 +3549,9 @@ fn set_preferences_sync(
     if !domain::LIGHT_BASES.contains(&preferences.light_base.as_str()) {
         return Err("Unknown light base".into());
     }
+    if !keep_awake::MODES.contains(&preferences.keep_awake.as_str()) {
+        return Err("Unknown keep awake mode".into());
+    }
     if !matches!(
         preferences.startup_mode.as_str(),
         "ask" | "orb" | "workspace"
@@ -5208,6 +5212,7 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            keep_awake::start(state.clone());
             if state.preferences()?.autostart {
                 let _ = app.autolaunch().enable();
             }

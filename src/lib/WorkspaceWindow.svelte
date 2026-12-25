@@ -4086,6 +4086,16 @@
                 <span><strong>{tr("Start with the system", "Iniciar com o sistema")}</strong><small>{tr("Keep Lume available", "Mantenha o Lume disponível")}</small></span>
                 <input class="workspace-switch" type="checkbox" checked={preferences.autostart} disabled={settingsSaving} onchange={(event) => void updatePreference("autostart", event.currentTarget.checked)} />
               </label>
+              <label class="workspace-setting-row">
+                <span><strong>{tr("Keep the computer awake", "Manter o computador acordado")}</strong><small>{tr("Stops automatic sleep. Closing the lid can still suspend it", "Evita a suspensão automática. Fechar a tampa ainda pode suspender")}</small></span>
+                <LumeSelect ariaLabel={tr("Keep the computer awake", "Manter o computador acordado")} value={preferences.keepAwake} options={[{ value: "off", label: tr("Never", "Nunca") }, { value: "working", label: tr("While agents work", "Com agentes trabalhando") }, { value: "remote", label: tr("Also with phone access on", "Também com acesso pelo celular") }]} minWidth={190} onValueChange={(value) => void updatePreference("keepAwake", value as Preferences["keepAwake"])} />
+              </label>
+              {#if preferences.keepAwake !== "off"}
+                <label class="workspace-setting-row">
+                  <span><strong>{tr("Keep awake on battery", "Manter acordado na bateria")}</strong><small>{tr("Uses more battery", "Gasta mais bateria")}</small></span>
+                  <input class="workspace-switch" type="checkbox" checked={preferences.keepAwakeOnBattery} disabled={settingsSaving} onchange={(event) => void updatePreference("keepAwakeOnBattery", event.currentTarget.checked)} />
+                </label>
+              {/if}
             </div>
           </section>
           <section class="settings-group">

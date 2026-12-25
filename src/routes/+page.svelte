@@ -4136,6 +4136,30 @@
                 <span></span>
               </label>
             </div>
+            <div class="field-row">
+              <span><strong>{tr("Keep the computer awake", "Manter o computador acordado")}</strong><small>{tr("Stops automatic sleep. Closing the lid can still suspend it", "Evita a suspensão automática. Fechar a tampa ainda pode suspender")}</small></span>
+              <LumeSelect
+                ariaLabel={tr("Keep the computer awake", "Manter o computador acordado")}
+                value={preferences.keepAwake}
+                options={[{ value: "off", label: tr("Never", "Nunca") }, { value: "working", label: tr("While agents work", "Com agentes trabalhando") }, { value: "remote", label: tr("Also with phone access on", "Também com acesso pelo celular") }]}
+                minWidth={122}
+                onValueChange={(value) => void updatePreference("keepAwake", value as Preferences["keepAwake"])}
+              />
+            </div>
+            {#if preferences.keepAwake !== "off"}
+              <div class="setting-row">
+                <div><strong>{tr("Keep awake on battery", "Manter acordado na bateria")}</strong><span>{tr("Uses more battery", "Gasta mais bateria")}</span></div>
+                <label class="switch">
+                  <input
+                    type="checkbox"
+                    checked={preferences.keepAwakeOnBattery}
+                    onchange={(event) =>
+                      updatePreference("keepAwakeOnBattery", event.currentTarget.checked)}
+                  />
+                  <span></span>
+                </label>
+              </div>
+            {/if}
             <div class="setting-row">
               <div><strong>{tr("Desktop pop-up notifications", "Notificações pop-up no desktop")}</strong><span>{tr("Show task and permission alerts outside Lume.", "Mostre alertas de tarefas e permissões fora do Lume.")}</span></div>
               <label class="switch">

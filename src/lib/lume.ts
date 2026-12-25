@@ -92,6 +92,8 @@ export const defaultPreferences: Preferences = {
   soundVolume: 55,
   popupNotificationsEnabled: true,
   autostart: true,
+  keepAwake: "off",
+  keepAwakeOnBattery: false,
   mobileGatewayEnabled: false,
   mobileRelayEnabled: false,
   monitorId: undefined,

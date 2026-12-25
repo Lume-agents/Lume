@@ -29,8 +29,8 @@ test("every look reads well by night and by day", () => {
   for (const look of appearanceLooks) for (const [mode, dark] of modes) {
     const preferences = wear(look), css = tokens(preferences), painted = paintedBackdrop(preferences, dark);
     const seed = css[`--lume-ink-seed-${mode}`], shade = css[`--lume-ink-shade-${mode}`], surface = css[`--lume-surface-${mode}`];
-    // As themeTokens.css mixes them.
-    const inks = dark ? { strong: toward(seed, "#ffffff", 8), text: toward(seed, shade, 22), muted: toward(seed, shade, 47) } : { strong: toward(seed, "#000000", 12), text: toward(seed, shade, 26), muted: toward(seed, shade, 52) };
+    // As themeTokens.css mixes them, with its own shades for a base that has none (graphite).
+    const inks = dark ? { strong: toward(seed, "#ffffff", 8), text: toward(seed, shade ?? "#8e9c94", 22), muted: toward(seed, shade ?? "#6d7f73", 47) } : { strong: toward(seed, "#000000", 12), text: toward(seed, shade, 26), muted: toward(seed, shade, 52) };
     for (const under of [...backdropColors({ ...painted, glow: 0 }, workspaceCanvas(preferences, dark).color, look.accent), surface, css[`--lume-sidebar-${mode}`], css[`--lume-raised-${mode}`]]) {
       assert.ok(reads(inks.strong, under) >= 7, `${look.id}, ${mode}: titles on ${under}`);
       assert.ok(reads(inks.text, under) >= 4.5, `${look.id}, ${mode}: text on ${under} ${reads(inks.text, under).toFixed(2)}`);

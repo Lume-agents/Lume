@@ -2,12 +2,12 @@
   "appearanceTheme": "lume",
   "accentColor": "#4cc38a",
   "accentOpacity": 100,
-  "darkBase": "backdrop",
+  "darkBase": "graphite",
   "lightBase": "backdrop",
   "panelStyle": "glass",
   "panelOpacity": 78,
   "backdrop": {
-    "style": "radial", "from": "#06130e", "to": "#114634", "angle": 180, "grain": 0, "vignette": 0, "glow": 0,
+    "style": "radial", "from": "#0a0d0c", "to": "#17241e", "angle": 180, "grain": 0, "vignette": 0, "glow": 0,
     "live": { "scene": "studio", "strength": 70, "texture": "dots", "motion": true, "themed": true, "reactive": true }
   }
 }

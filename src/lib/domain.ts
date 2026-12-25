@@ -351,6 +351,9 @@ export interface Preferences {
   soundVolume: number;
   popupNotificationsEnabled: boolean;
   autostart: boolean;
+  /** When Lume stops the computer from sleeping on its own: "remote" also covers the whole time phone access is on. */
+  keepAwake: "off" | "working" | "remote";
+  keepAwakeOnBattery: boolean;
   mobileGatewayEnabled: boolean;
   mobileRelayEnabled: boolean;
   monitorId?: string;

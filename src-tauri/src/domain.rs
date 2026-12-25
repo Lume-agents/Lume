@@ -927,12 +927,12 @@ impl Preferences {
     pub fn first_run() -> Self {
         Self {
             accent_color: Some("#4cc38a".into()),
-            dark_base: "backdrop".into(),
+            dark_base: "graphite".into(),
             light_base: "backdrop".into(),
             backdrop: Backdrop {
                 style: "radial".into(),
-                from: Some("#06130e".into()),
-                to: Some("#114634".into()),
+                from: Some("#0a0d0c".into()),
+                to: Some("#17241e".into()),
                 angle: 180,
                 live: LiveWallpaper { scene: "studio".into(), ..LiveWallpaper::default() },
                 ..Backdrop::default()
@@ -1031,6 +1031,10 @@ pub struct Preferences {
     pub sound_volume: u8,
     pub popup_notifications_enabled: bool,
     pub autostart: bool,
+    /// When Lume stops the computer from sleeping on its own: one of [`crate::keep_awake::MODES`].
+    pub keep_awake: String,
+    /// Also while running on battery.
+    pub keep_awake_on_battery: bool,
     pub mobile_gateway_enabled: bool,
     pub mobile_relay_enabled: bool,
     pub monitor_id: Option<String>,
@@ -1088,6 +1092,8 @@ impl Default for Preferences {
             sound_volume: 55,
             popup_notifications_enabled: true,
             autostart: true,
+            keep_awake: "off".into(),
+            keep_awake_on_battery: false,
             mobile_gateway_enabled: false,
             mobile_relay_enabled: false,
             monitor_id: None,

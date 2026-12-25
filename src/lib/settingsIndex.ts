@@ -25,6 +25,8 @@ export const settingsEntries: SettingsEntry[] = [
   entry("preferences", "Open Lume as", "Abrir o Lume como", "startup orb workspace inicio abertura"),
   entry("preferences", "Open sessions in", "Abrir sessões em", "terminal vs code launch destino"),
   entry("preferences", "Start with the system", "Iniciar com o sistema", "autostart login boot ligar"),
+  entry("preferences", "Keep the computer awake", "Manter o computador acordado", "sleep suspend energy power idle suspender dormir energia hibernar"),
+  entry("preferences", "Keep awake on battery", "Manter acordado na bateria", "sleep suspend power laptop suspender dormir energia notebook"),
   entry("preferences", "Stream agent messages", "Mensagens em Stream", "typing live digitando"),
   entry("preferences", "Always show reply time", "Sempre mostrar o horário da resposta", "hour clock hora"),
   entry("preferences", "Confirm chat handoffs", "Confirmar handoffs entre chats", "delegate mention delegar mencao"),

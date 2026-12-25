@@ -1,4 +1,4 @@
-import { normalizeBackdrop, type AppearanceTheme } from "$lib/appearance";
+import { normalizeBackdrop, type AppearanceTheme, type DarkBase } from "$lib/appearance";
 import type { Backdrop, PanelStyle, Preferences } from "$lib/domain";
 
 /** A complete look: a scene with its light, an accent that suits it and panels in the same colors. */
@@ -13,16 +13,18 @@ export interface AppearanceLook {
   accent?: string;
   paint: Pick<Backdrop, "style" | "from" | "to" | "angle" | "glow" | "vignette">;
   panels: PanelStyle;
+  /** The color of the panels in the dark, for a look whose background would tint everything. */
+  darkBase?: DarkBase;
 }
 
-/** Panels take their color from the background, where there is one. */
+/** Panels take their color from the background, where there is one and the look has none of its own. */
 const baseOf = (look: AppearanceLook) => (look.paint.style === "solid" ? "theme" : "backdrop");
 const radial = (from: string, to: string, glow = 0, vignette = 0) => ({ style: "radial" as const, from, to, angle: 180, glow, vignette });
 const linear = (from: string, to: string, angle: number, glow = 0, vignette = 0) => ({ style: "linear" as const, from, to, angle, glow, vignette });
 
 /** Chosen by hand for the dark; by day each background turns light by itself, keeping its hue. */
 export const appearanceLooks: AppearanceLook[] = [
-  { id: "lume", label: "Lume", labelPt: "Lume", scene: "studio", theme: "lume", accent: "#4cc38a", paint: radial("#06130e", "#114634"), panels: "glass" },
+  { id: "lume", label: "Lume", labelPt: "Lume", scene: "studio", theme: "lume", accent: "#4cc38a", paint: radial("#0a0d0c", "#17241e"), panels: "glass", darkBase: "graphite" },
   { id: "midnight", label: "Midnight", labelPt: "Meia-noite", scene: "skyline", theme: "violet", accent: "#a79bff", paint: linear("#0a0d26", "#33205e", 165), panels: "floating" },
   { id: "highland", label: "Highland", labelPt: "Serra", scene: "ridge", theme: "ocean", accent: "#7cc4d6", paint: linear("#0b1a26", "#27465a", 175), panels: "glass" },
   { id: "beacon", label: "Beacon", labelPt: "Farol", scene: "coast", theme: "ocean", accent: "#ffc068", paint: radial("#04111f", "#10436b"), panels: "floating" },
@@ -41,7 +43,7 @@ export const plainLook: AppearanceLook = { id: "plain", label: "Plain", labelPt:
 export function lookPatch(look: AppearanceLook, preferences: Preferences): Partial<Preferences> {
   const backdrop = normalizeBackdrop(preferences.backdrop);
   return {
-    appearanceTheme: look.theme, accentColor: look.accent, accentOpacity: 100, darkBase: baseOf(look), lightBase: baseOf(look), panelStyle: look.panels,
+    appearanceTheme: look.theme, accentColor: look.accent, accentOpacity: 100, darkBase: look.darkBase ?? baseOf(look), lightBase: baseOf(look), panelStyle: look.panels,
     workspaceBackgroundColor: undefined, workspaceDarkBackgroundColor: undefined, workspaceLightBackgroundColor: undefined,
     backdrop: { ...backdrop, ...look.paint, grain: 0, live: { ...backdrop.live, scene: look.scene, themed: true } },
   };

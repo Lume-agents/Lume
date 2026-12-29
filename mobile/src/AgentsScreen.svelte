@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { fade, fly } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
@@ -46,13 +46,26 @@
   let activeSwipeId = $state<string | null>(null);
   let activeSwipeOffset = $state(0);
 
-  // Long-press drag-to-reorder state
-  let draggingId = $state<string | null>(null);
-  let dragTranslateY = $state(0);
-  let dragOriginTop = 0;
-  let dragPointerOffset = 0;
+  // Holding a row lifts it. The list keeps its order until the finger lets go: the others only step aside.
+  type Drag = {
+    id: string;
+    /** The rows it can change places with (pinned or not), as they were when it was lifted. */
+    slots: { id: string; top: number; height: number }[];
+    /** Every row in the order of that moment, so that news from the computer does not shuffle them under the finger. */
+    order: string[];
+    from: number;
+    to: number;
+    startY: number;
+    startScroll: number;
+    offset: number;
+    /** Let go, and on its way to its place. */
+    dropping: boolean;
+  };
+  const ROW_GAP = 8;
+  const DROP_MS = 200;
+  let drag = $state<Drag | null>(null);
+  let dropTimer: ReturnType<typeof setTimeout> | undefined;
   let dragAutoScrollFrame = 0;
-  let reorderingSwapLock = false;
   let suppressClickUntil = 0;
   let gesture: GestureState | null = null;
 
@@ -72,10 +85,15 @@
     || (filter === "active" && session.status === "running")
     || (filter === "attention" && (session.status === "permission_required" || session.pendingQuestion))
     || (filter === "done" && ["completed", "failed", "waiting_for_input"].includes(session.status))));
+  const rows = $derived.by(() => {
+    if (!drag) return visible;
+    const order = new Map(drag.order.map((id, index) => [id, index]));
+    return [...visible].sort((left, right) => (order.get(left.id) ?? Infinity) - (order.get(right.id) ?? Infinity));
+  });
   const otherSavedAvailable = $derived(client.savedComputers.filter((item) => !item.revoked).length > 1);
   const visiblePinnedCount = $derived(visible.filter((session) => client.isSessionPinned(session.id)).length);
   const firstUnpinnedId = $derived(
-    visiblePinnedCount > 0 ? visible.find((session) => !client.isSessionPinned(session.id))?.id ?? null : null,
+    visiblePinnedCount > 0 ? rows.find((session) => !client.isSessionPinned(session.id))?.id ?? null : null,
   );
 
   // The mascot shows the most pressing state across all agents, like the Orb's capsule.
@@ -125,15 +143,23 @@
   }
 
   function beginDrag(current: GestureState, rowElement: HTMLElement) {
-    const rect = rowElement.getBoundingClientRect();
+    if (!listElement) return;
+    const pinned = client.isSessionPinned(current.sessionId);
+    const scroll = listElement.scrollTop;
+    const listTop = listElement.getBoundingClientRect().top;
+    const slots = [...listElement.querySelectorAll<HTMLElement>("[data-agent-row]")]
+      .filter((row) => client.isSessionPinned(row.dataset.agentRow ?? "") === pinned)
+      .map((row) => {
+        const rect = row.getBoundingClientRect();
+        return { id: row.dataset.agentRow ?? "", top: rect.top - listTop + scroll, height: rect.height };
+      });
+    const from = slots.findIndex((slot) => slot.id === current.sessionId);
+    if (from < 0) return;
     current.mode = "drag";
     openSwipeId = null;
     activeSwipeId = null;
     activeSwipeOffset = 0;
-    draggingId = current.sessionId;
-    dragOriginTop = rect.top;
-    dragPointerOffset = current.lastY - rect.top;
-    dragTranslateY = 0;
+    drag = { id: current.sessionId, slots, order: visible.map((session) => session.id), from, to: from, startY: current.lastY, startScroll: scroll, offset: 0, dropping: false };
     haptic(16);
     try { rowElement.setPointerCapture(current.pointerId); } catch { /* ignore */ }
     startDragAutoScroll();
@@ -142,88 +168,125 @@
   function startDragAutoScroll() {
     stopDragAutoScroll();
     const step = () => {
-      if (!gesture || gesture.mode !== "drag" || !listElement) {
+      if (!gesture || gesture.mode !== "drag" || !drag || !listElement) {
         dragAutoScrollFrame = 0;
         return;
       }
       const bounds = listElement.getBoundingClientRect();
       const edge = 58;
       let delta = 0;
-      if (gesture.lastY < bounds.top + edge) {
+      // Only until the first or the last place it can take shows whole.
+      const first = drag.slots[0];
+      const last = drag.slots[drag.slots.length - 1];
+      const above = first.top - 30 < listElement.scrollTop;
+      const below = last.top + last.height + 18 > listElement.scrollTop + listElement.clientHeight;
+      if (gesture.lastY < bounds.top + edge && above) {
         delta = -Math.ceil(((bounds.top + edge - gesture.lastY) / edge) * 9);
-      } else if (gesture.lastY > bounds.bottom - edge) {
+      } else if (gesture.lastY > bounds.bottom - edge && below) {
         delta = Math.ceil(((gesture.lastY - (bounds.bottom - edge)) / edge) * 9);
       }
       if (delta !== 0) {
-        const before = listElement.scrollTop;
-        listElement.scrollTop += delta;
-        const moved = listElement.scrollTop - before;
-        if (moved !== 0) {
-          dragOriginTop -= moved;
-          updateDragPosition(gesture.lastY);
-        }
+        listElement.scrollTop += Math.max(-18, Math.min(18, delta));
+        followFinger(gesture.lastY);
       }
       dragAutoScrollFrame = requestAnimationFrame(step);
     };
     dragAutoScrollFrame = requestAnimationFrame(step);
   }
 
-  function updateDragPosition(clientY: number) {
-    if (!draggingId || !listElement) return;
-    const desiredTop = clientY - dragPointerOffset;
-    dragTranslateY = desiredTop - dragOriginTop;
-    void maybeSwapDraggedRow(clientY);
+  function followFinger(clientY: number) {
+    if (!drag || drag.dropping || !listElement) return;
+    const { slots, from } = drag;
+    const own = slots[from];
+    const last = slots[slots.length - 1];
+    const wanted = clientY - drag.startY + listElement.scrollTop - drag.startScroll;
+    // It goes a little past the first and the last place, never into the other group.
+    const offset = Math.max(slots[0].top - own.top - 14, Math.min(last.top + last.height - own.top - own.height + 14, wanted));
+    drag.offset = offset;
+    // Measured against the places at rest, so a row that is stepping aside never counts twice. A row gives way once
+    // the edge coming at it passes its middle.
+    const top = own.top + offset;
+    const bottom = top + own.height;
+    let to = from;
+    while (to < slots.length - 1 && bottom > slots[to + 1].top + slots[to + 1].height / 2) to += 1;
+    if (to === from) while (to > 0 && top < slots[to - 1].top + slots[to - 1].height / 2) to -= 1;
+    if (to === drag.to) return;
+    drag.to = to;
+    haptic(7);
   }
 
-  async function maybeSwapDraggedRow(clientY: number) {
-    if (!draggingId || !listElement || reorderingSwapLock) return;
-    const draggedPinned = client.isSessionPinned(draggingId);
-    const cards = Array.from(listElement.querySelectorAll<HTMLElement>("[data-agent-row]"));
-    const draggedCard = cards.find((el) => el.dataset.agentRow === draggingId);
-    if (!draggedCard) return;
-    const draggedRect = draggedCard.getBoundingClientRect();
-    const draggedCenter = draggedRect.top + draggedRect.height / 2;
-
-    const currentIndex = visible.findIndex((item) => item.id === draggingId);
-    if (currentIndex < 0) return;
-
-    for (const card of cards) {
-      const targetId = card.dataset.agentRow;
-      if (!targetId || targetId === draggingId) continue;
-      if (client.isSessionPinned(targetId) !== draggedPinned) continue;
-      const targetIndex = visible.findIndex((item) => item.id === targetId);
-      if (targetIndex < 0) continue;
-      const rect = card.getBoundingClientRect();
-      const midY = rect.top + rect.height / 2;
-      const movingDown = targetIndex > currentIndex && draggedCenter > midY;
-      const movingUp = targetIndex < currentIndex && draggedCenter < midY;
-      if (!movingDown && !movingUp) continue;
-
-      reorderingSwapLock = true;
-      const prevVisualTop = draggedRect.top;
-      client.reorderSession(draggingId, targetId);
-      haptic(7);
-      await tick();
-      const nextCard = listElement?.querySelector<HTMLElement>(`[data-agent-row="${CSS.escape(draggingId)}"]`);
-      if (nextCard) {
-        // Re-anchor origin top so the lifted card stays glued under the finger after DOM reorder.
-        const nextLayoutTop = nextCard.getBoundingClientRect().top - dragTranslateY;
-        dragOriginTop = nextLayoutTop;
-        dragTranslateY = (clientY - dragPointerOffset) - dragOriginTop;
-        if (Math.abs((nextLayoutTop + dragTranslateY) - prevVisualTop) > 200) {
-          dragTranslateY = prevVisualTop - nextLayoutTop;
-        }
-      }
-      reorderingSwapLock = false;
-      break;
-    }
+  /** How far a row is from its place in the list, while one of them is lifted. */
+  function dragShift(id: string): number {
+    if (!drag) return 0;
+    if (id === drag.id) return drag.offset;
+    const index = drag.slots.findIndex((slot) => slot.id === id);
+    const step = drag.slots[drag.from].height + ROW_GAP;
+    if (index > drag.from && index <= drag.to) return -step;
+    if (index >= 0 && index < drag.from && index >= drag.to) return step;
+    return 0;
   }
+
+  function drop(cancelled: boolean) {
+    if (!drag) return;
+    const { slots, from } = drag;
+    const to = cancelled ? from : drag.to;
+    drag.to = to;
+    drag.dropping = true;
+    // Down, it ends where the last one it passed ended; up, where the first one it passed began.
+    drag.offset = to > from ? slots[to].top + slots[to].height - slots[from].top - slots[from].height : slots[to].top - slots[from].top;
+    clearTimeout(dropTimer);
+    dropTimer = setTimeout(finishDrop, DROP_MS);
+  }
+
+  /** Everything is already where the new order puts it, so nothing moves here. */
+  function finishDrop() {
+    clearTimeout(dropTimer);
+    if (!drag?.dropping) return;
+    const { id, slots, from, to } = drag;
+    drag = null;
+    if (to !== from) client.reorderSession(id, slots[to].id);
+  }
+
+  // A chat that opened or closed in the meantime changes the places: the lifted one goes back to its own.
+  $effect(() => {
+    const ids = new Set(visible.map((session) => session.id));
+    untrack(() => {
+      if (!drag || (ids.size === drag.order.length && drag.order.every((id) => ids.has(id)))) return;
+      clearTimeout(dropTimer);
+      stopDragAutoScroll();
+      if (gesture?.mode === "drag") gesture = null;
+      suppressClickUntil = Date.now() + 280;
+      drag = null;
+    });
+  });
+
+  // The browser decides at the first touch that up and down is a scroll, and takes the finger away from the row it
+  // lifted. Only refusing the movement itself keeps it.
+  $effect(() => {
+    const list = listElement;
+    if (!list) return;
+    const hold = (event: TouchEvent) => {
+      if (event.cancelable && (gesture?.mode === "drag" || gesture?.mode === "swipe")) event.preventDefault();
+    };
+    list.addEventListener("touchmove", hold, { passive: false });
+    return () => list.removeEventListener("touchmove", hold);
+  });
+
+  $effect(() => () => {
+    clearTimeout(dropTimer);
+    clearGestureTimer(gesture);
+    stopDragAutoScroll();
+  });
 
   function handleRowPointerDown(event: PointerEvent, sessionId: string) {
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest(".permission, .swipe-action")) return;
     const rowElement = event.currentTarget as HTMLElement;
+    // A second finger does not lift another one.
+    if (gesture?.mode === "drag") return;
+    clearGestureTimer(gesture);
+    finishDrop();
 
     if (openSwipeId && openSwipeId !== sessionId) {
       openSwipeId = null;
@@ -288,7 +351,7 @@
 
     if (current.mode === "drag") {
       event.preventDefault();
-      updateDragPosition(event.clientY);
+      followFinger(event.clientY);
     }
   }
 
@@ -317,8 +380,7 @@
 
     if (current.mode === "drag") {
       suppressClickUntil = Date.now() + 280;
-      draggingId = null;
-      dragTranslateY = 0;
+      drop(cancelled);
       return;
     }
   }
@@ -430,7 +492,7 @@
     {/each}
   </div>
 
-  <div class="list" class:dragging-list={Boolean(draggingId)} bind:this={listElement}>
+  <div class="list" class:dragging-list={Boolean(drag)} bind:this={listElement}>
     {#if showSkeleton}
       <div class="skeleton-list" aria-busy="true" aria-label={client.tr("Loading agents", "Carregando agentes")} in:fade={{ duration: 160 }}>
         {#each skeletonRows as item, index (index)}
@@ -454,12 +516,13 @@
           <span>{client.tr("Pinned", "Fixados")}</span>
         </div>
       {/if}
-      {#each visible as session (session.id)}
+      {#each rows as session (session.id)}
         {@const reply = stripInternalAgentMetadata(session.lastResponse ?? "")}
         {@const pinned = client.isSessionPinned(session.id)}
         {@const swipeX = rowSwipeOffset(session.id)}
         {@const isSwiping = activeSwipeId === session.id}
-        {@const isDragging = draggingId === session.id}
+        {@const isDragging = drag?.id === session.id}
+        {@const shift = dragShift(session.id)}
         {@const readyCommit = isSwiping && swipeX >= SWIPE_COMMIT_THRESHOLD}
         <div
           class="row-shell"
@@ -468,14 +531,15 @@
           class:pin-divider={session.id === firstUnpinnedId}
           role="listitem"
           data-agent-row={session.id}
-          style:transform={isDragging ? `translate3d(0, ${dragTranslateY}px, 0) scale(1.022)` : undefined}
+          class:is-dropping={isDragging && drag?.dropping}
+          style:transform={shift || isDragging ? `translate3d(0, ${shift}px, 0)` : undefined}
           in:fade={{ duration: 180 }}
-          animate:flip={{ duration: draggingId ? 170 : 240, easing: cubicOut }}
+          animate:flip={{ duration: drag ? 0 : 240, easing: cubicOut }}
           onpointerdown={(event) => handleRowPointerDown(event, session.id)}
           onpointermove={handleRowPointerMove}
           onpointerup={(event) => finishRowGesture(event, false)}
           onpointercancel={(event) => finishRowGesture(event, true)}
-          oncontextmenu={(event) => { if (draggingId === session.id || gesture?.sessionId === session.id) event.preventDefault(); }}
+          oncontextmenu={(event) => { if (drag?.id === session.id || gesture?.sessionId === session.id) event.preventDefault(); }}
         >
           {#if swipeX > 0}
             <div class="swipe-tray" class:unpin={pinned} class:commit={readyCommit} aria-hidden={swipeX < 24}>
@@ -494,7 +558,7 @@
             class:attention={needsAttention(session)}
             class:pinned
             class:swiping={isSwiping}
-            class:dragging={isDragging}
+            class:dragging={isDragging && !drag?.dropping}
             class:moved={swipeX > 0 || isDragging}
             class="row"
             style:transform={swipeX > 0 ? `translate3d(${swipeX}px, 0, 0)` : undefined}
@@ -681,7 +745,9 @@
   .row-shell.pin-divider { margin-top: 14px; }
   .row-shell.pin-divider::before { position: absolute; top: -8px; right: 12px; left: 12px; height: 1px; background: color-mix(in srgb, var(--workspace-line) 70%, transparent); content: ""; pointer-events: none; }
   .row-shell.is-swiping { touch-action: none; }
-  .row-shell.is-dragging { position: relative; z-index: 25; overflow: visible; touch-action: none; will-change: transform; }
+  .dragging-list .row-shell { transition: transform 200ms var(--ease-ios); }
+  .row-shell.is-dragging { position: relative; z-index: 25; overflow: visible; touch-action: none; transition: none; will-change: transform; }
+  .row-shell.is-dropping { transition: transform 200ms var(--ease-ios); }
 
   .swipe-tray { position: absolute; inset: 0; display: flex; align-items: stretch; justify-content: flex-start; border-radius: 18px; background: linear-gradient(90deg, var(--workspace-accent), color-mix(in srgb, var(--workspace-accent) 82%, #1d2621)); color: #fff; transition: background-color 160ms ease; }
   .swipe-tray.unpin { background: linear-gradient(90deg, color-mix(in srgb, var(--workspace-muted) 88%, #1d2621), color-mix(in srgb, var(--workspace-subtle) 85%, #1d2621)); color: var(--workspace-strong); }
@@ -689,12 +755,12 @@
   .swipe-icon { display: grid; place-items: center; transition: transform 180ms var(--ease-spring); }
   .swipe-tray.commit .swipe-icon { transform: scale(1.22); }
 
-  .row { position: relative; z-index: 1; border: 1px solid color-mix(in srgb, var(--workspace-line) 65%, transparent); border-radius: 18px; background: var(--mobile-card); box-shadow: 0 1px 2px rgba(0, 0, 0, .06); transition: transform 240ms var(--ease-ios), border-color 180ms ease, box-shadow 180ms ease; will-change: transform; }
+  .row { position: relative; z-index: 1; border: 1px solid color-mix(in srgb, var(--workspace-line) 65%, transparent); border-radius: 18px; background: var(--mobile-card); box-shadow: 0 1px 2px rgba(0, 0, 0, .06); transition: transform 240ms var(--ease-ios), scale 200ms var(--ease-ios), border-color 180ms ease, box-shadow 180ms ease; will-change: transform; }
   .row.swiping { transition: none; }
   /* Solid while something is under it. */
   .row.moved { --mobile-card: var(--workspace-raised); }
   .row.pinned { border-color: color-mix(in srgb, var(--workspace-accent) 34%, var(--workspace-line)); background: linear-gradient(90deg, color-mix(in srgb, var(--workspace-accent) 7%, var(--mobile-card)), var(--mobile-card) 64%); }
-  .row.dragging { border-color: color-mix(in srgb, var(--workspace-accent) 62%, var(--workspace-line)); box-shadow: 0 18px 36px rgba(0, 0, 0, .34), 0 0 0 2px color-mix(in srgb, var(--workspace-accent) 26%, transparent); }
+  .row.dragging { scale: 1.022; border-color: color-mix(in srgb, var(--workspace-accent) 62%, var(--workspace-line)); box-shadow: 0 18px 36px rgba(0, 0, 0, .34), 0 0 0 2px color-mix(in srgb, var(--workspace-accent) 26%, transparent); }
   .row:not(.swiping):not(.dragging):has(> .summary:active) { transform: scale(.986); }
   .summary:active { transform: none; opacity: 1; }
   .row.attention { border-color: color-mix(in srgb, #d0903f 32%, transparent); background: linear-gradient(90deg, color-mix(in srgb, #d0903f 10%, var(--mobile-card)), var(--mobile-card) 78%); }

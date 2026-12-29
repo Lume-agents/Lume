@@ -10,6 +10,7 @@
   import FileTypeIcon from "$lib/FileTypeIcon.svelte";
   import ThreadAvatar from "$lib/ThreadAvatar.svelte";
   import RichPromptEditor from "$lib/RichPromptEditor.svelte";
+  import QueueTray from "./QueueTray.svelte";
   import {
     extractFilePaths,
     extractMentionedChats,
@@ -121,8 +122,10 @@
   const supportsCompact = $derived(
     session.agent === "claude_code" || session.agent === "omp" || session.agent === "codex" || antigravityCompacts,
   );
-  const hasQueuedPrompts = $derived(
-    (session.activities ?? []).some((activity) => ["queued_prompt", "codex_queued_prompt"].includes(activity.kind) && activity.status === "waiting"),
+  const queuedPrompts = $derived(
+    (session.activities ?? [])
+      .filter((activity) => ["queued_prompt", "codex_queued_prompt"].includes(activity.kind) && activity.status === "waiting")
+      .sort((left, right) => left.createdAt - right.createdAt),
   );
   const isCompactPrompt = (text?: string | null) => /^\/compact(?:\s|$)/i.test((text ?? "").trim());
   const compacting = $derived(
@@ -131,7 +134,7 @@
   const canCompact = $derived(Boolean(
     session.controlOrigin === "lume"
     && !compactStarting
-    && !hasQueuedPrompts
+    && !queuedPrompts.length
     && sessionScopes.includes("prompt")
     && (session.agent === "omp"
       ? session.status === "completed" && session.capabilities?.canPrompt
@@ -800,6 +803,10 @@
         <LumeIcon name="close" size={13} />
       </button>
     </div>
+  {/if}
+
+  {#if queuedPrompts.length}
+    {#key id}<QueueTray queued={queuedPrompts} tr={(english, portuguese) => client.tr(english, portuguese)} />{/key}
   {/if}
 
   {#if canPrompt}

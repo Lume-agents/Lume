@@ -1,5 +1,7 @@
 package com.tulerws.lume.mobile
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -276,6 +278,7 @@ internal class LumeRelayConnection(
     private val msgCounter = AtomicLong(1)
     private val closed = AtomicBoolean(false)
     private val authenticated = AtomicBoolean(false)
+    private val messagesHeard = AtomicLong(0)
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -298,6 +301,21 @@ internal class LumeRelayConnection(
 
     val isAuthenticated: Boolean
         get() = !closed.get() && authenticated.get() && webSocket != null
+
+    /** Someone waits for an answer that closing this connection would lose. */
+    val hasPendingRequests: Boolean
+        get() = pending.isNotEmpty()
+
+    /** Pings the Relay and tells whether anything came back in time. */
+    suspend fun answers(timeoutMs: Long): Boolean {
+        val ws = webSocket ?: return false
+        val before = messagesHeard.get()
+        if (!runCatching { ws.send("ping") }.getOrDefault(false)) return false
+        return withTimeoutOrNull(timeoutMs) {
+            while (messagesHeard.get() == before) delay(25)
+            true
+        } ?: false
+    }
 
     fun connect() {
         val relayUrl = credentials.relayUrl ?: throw IllegalStateException("Relay URL missing")
@@ -376,6 +394,7 @@ internal class LumeRelayConnection(
     private fun socketListener(room: String) = object : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
             watch.heard()
+            messagesHeard.incrementAndGet()
             if (closed.get() || text == "pong") return
             runCatching { handleRelayFrame(webSocket, room, text) }
         }

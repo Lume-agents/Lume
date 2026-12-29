@@ -343,6 +343,7 @@ export class MobileRelayClient {
   private publicKeyCache: Uint8Array | undefined;
   private closed = false;
   private lastActivityAt = 0;
+  private messagesHeard = 0;
   nodeOnline: boolean | undefined;
 
   readonly relayUrl: string;
@@ -389,6 +390,7 @@ export class MobileRelayClient {
 
     socket.onmessage = (event) => {
       this.lastActivityAt = Date.now();
+      this.messagesHeard += 1;
       if (typeof event.data !== "string" || event.data === "pong") return;
       const raw = event.data;
       this.frameQueue = this.frameQueue
@@ -416,14 +418,17 @@ export class MobileRelayClient {
   }
 
   /** Asks the Relay for an answer. Without one the connection is dropped, so whoever uses it opens another. */
-  async checkAlive(timeoutMs = 3_000): Promise<boolean> {
+  async checkAlive(timeoutMs = 1_500): Promise<boolean> {
     const socket = this.socket;
     if (!socket || !this.connected) return false;
-    const askedAt = Date.now();
+    const heardBefore = this.messagesHeard;
     try { socket.send("ping"); } catch { /* No answer comes, as below. */ }
-    await new Promise((resolve) => setTimeout(resolve, timeoutMs));
-    if (this.closed || this.socket !== socket) return false;
-    if (this.lastActivityAt >= askedAt) return true;
+    const until = Date.now() + timeoutMs;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (this.closed || this.socket !== socket) return false;
+      if (this.messagesHeard !== heardBefore) return true;
+    } while (Date.now() < until);
     try { socket.close(4000, "no-answer"); } catch { /* ignore */ }
     this.handleDisconnect("Relay did not answer");
     return false;

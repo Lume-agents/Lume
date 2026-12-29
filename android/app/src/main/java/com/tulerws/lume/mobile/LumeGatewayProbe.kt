@@ -16,6 +16,7 @@ internal object LumeGatewayProbe {
         client: OkHttpClient,
         credentials: LumeStoredCredentials,
         gateway: String,
+        timeoutMs: Long = PROBE_TIMEOUT_MS,
     ): Boolean {
         val requestNonce = randomValue(16)
         val payload = JSONObject()
@@ -41,7 +42,7 @@ internal object LumeGatewayProbe {
             .post(body)
             .build()
         val call = client.newCall(request)
-        call.timeout().timeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
         return call.execute().use { response ->
             if (!response.isSuccessful) return@use false
             val outer = JSONObject(response.body.string())

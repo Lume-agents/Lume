@@ -60,6 +60,7 @@ internal class LumeRealtimeService : Service() {
             NOTIFICATION_ID,
             buildInitialNotification(),
         )
+        running = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -67,6 +68,17 @@ internal class LumeRealtimeService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        val app = connectionsKeeper
+        if (app != null) {
+            app()
+            return START_STICKY
+        }
+        monitor()
+        return START_STICKY
+    }
+
+    /** Opens connections of its own, for when the app has none. */
+    private fun monitor() {
         scope.launch {
             val store = credentialStore.readStore()
             val profiles = store.monitoredProfiles()
@@ -76,12 +88,12 @@ internal class LumeRealtimeService : Service() {
             }
             syncPeers(profiles)
         }
-        return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        if (running === this) running = null
         val currentPeers: List<LumePeerConnection>
         synchronized(lock) {
             currentPeers = peers.values.toList()
@@ -322,6 +334,22 @@ internal class LumeRealtimeService : Service() {
     companion object {
         internal const val NOTIFICATION_ID = 6200
         internal const val SERVICE_CHANNEL_ID = "lume-background-monitoring"
+
+        /**
+         * Set while the app has the connections. In the background it keeps them, and the service only keeps the process
+         * awake: coming back finds everything as it is, with no connection to open. Called when the service starts.
+         */
+        @Volatile
+        internal var connectionsKeeper: (() -> Unit)? = null
+
+        @Volatile
+        private var running: LumeRealtimeService? = null
+
+        /** The app is closing: the monitoring goes on without it. */
+        internal fun takeOver() {
+            connectionsKeeper = null
+            running?.monitor()
+        }
 
         internal fun ensureServiceChannel(context: Context) {
             val manager = context.applicationContext.getSystemService(NotificationManager::class.java)

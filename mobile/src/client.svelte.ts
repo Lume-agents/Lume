@@ -2124,6 +2124,8 @@ export class MobileClient {
         }
       });
       await realtime.addListener("sessionSnapshot", ({ snapshot, sequence, cached, computerId, isPrimary, revision }) => {
+        // One sent for the app coming back may arrive after a newer change.
+        if (revision && (this.nativeSnapshots.get(computerId ?? "")?.revision ?? 0) > revision) return;
         if (snapshot && revision) this.nativeSnapshots.set(computerId ?? "", { snapshot, revision });
         this.applyRealtimeSnapshot(snapshot, sequence, cached, computerId, isPrimary !== false);
       });
@@ -2842,11 +2844,15 @@ export class MobileClient {
   /** A browser freezes a page it hides. The connections may have died meanwhile without the page hearing about it. */
   private wakeConnections() {
     if (!this.paired || this.phase !== "app") return;
-    void this.webRelay?.checkAlive();
+    const reconnect = () => {
+      if (this.realtimeConnected) return;
+      clearTimeout(this.pollTimer);
+      void this.poll();
+    };
+    // A connection that died waits for nothing else: the next one opens as soon as it is known.
+    void this.webRelay?.checkAlive().then((alive) => { if (!alive) reconnect(); });
     for (const peer of this.extraWebPeers.values()) void peer.relay?.checkAlive();
-    if (this.realtimeConnected) return;
-    clearTimeout(this.pollTimer);
-    void this.poll();
+    reconnect();
   }
 
   private registerServiceWorker() {

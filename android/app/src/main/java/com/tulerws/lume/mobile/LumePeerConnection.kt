@@ -112,6 +112,14 @@ internal class LumePeerConnection(
     private var discoveryInProgress = false
     private var lastDiscoveryAt = 0L
     private var relaySyncDoneForGeneration = -1L
+    private var headStartFuture: ScheduledFuture<*>? = null
+    private var lanReturnInProgress = false
+    private var lastLanReturnAt = 0L
+    private var lanCheckedForGeneration = -1L
+
+    /** The local network let the last connection down, so the next one goes through the Relay without waiting for it. */
+    @Volatile
+    private var lanMissed = false
 
     fun displayName(): String {
         val explicit = credentials.name?.trim().orEmpty()
@@ -162,7 +170,75 @@ internal class LumePeerConnection(
         }
         LumeConnectionRegistry.register(this)
         listener.onStateChanged(this, "connecting", activeTransport)
-        openConnection(config, nextGeneration, preferRelay = preferRelay)
+        openConnection(config, nextGeneration, preferRelay = preferRelay || lanMissed)
+        giveLanHeadStart(config, nextGeneration)
+    }
+
+    /**
+     * The local network goes first, but a computer that changed address or cannot be reached there says nothing for
+     * seconds: the Relay takes over when it takes longer than a moment. The way back is [checkLanSoon].
+     */
+    private fun giveLanHeadStart(config: LumeStoredCredentials, activeGeneration: Long) {
+        if (!config.hasRelay) return
+        synchronized(lock) {
+            if (!isCurrentLocked(config, activeGeneration) || activeTransport != "lan") return
+            headStartFuture?.cancel(false)
+            headStartFuture = scheduler.schedule(
+                {
+                    val nextGeneration: Long
+                    synchronized(lock) {
+                        if (
+                            !isCurrentLocked(config, activeGeneration) ||
+                            activeTransport != "lan" ||
+                            connectionState != "connecting"
+                        ) {
+                            return@schedule
+                        }
+                        lanMissed = true
+                        // What the abandoned socket still says belongs to the generation before.
+                        generation += 1
+                        nextGeneration = generation
+                    }
+                    openRelayConnection(config, nextGeneration)
+                },
+                LAN_HEAD_START_MS,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    /**
+     * A phone that slept may hold a connection that died without a word. Checks it, and opens another when there is no
+     * answer. One that works is kept, with everything it already brought.
+     */
+    fun checkAlive() {
+        val config = credentials
+        val activeGeneration: Long
+        val relay: LumeRelayConnection?
+        synchronized(lock) {
+            if (connectionState != "connected") return
+            activeGeneration = generation
+            relay = relayConnection.takeIf { activeTransport == "relay" }
+        }
+        scope.launch {
+            val alive = if (relay != null) {
+                relay.answers(ALIVE_TIMEOUT_MS)
+            } else {
+                runCatching {
+                    LumeGatewayProbe.authenticate(client, config, config.gateway, ALIVE_TIMEOUT_MS)
+                }.getOrDefault(false)
+            }
+            if (alive) {
+                if (relay != null) maybeReturnToLan()
+                return@launch
+            }
+            synchronized(lock) {
+                if (!isCurrentLocked(config, activeGeneration) || connectionState != "connected") return@launch
+                if (relay == null) lanMissed = true
+                connectionState = "disconnected"
+            }
+            start(preferRelay = !config.hasGateway)
+        }
     }
 
     fun close(reason: String = "Lume Mobile disconnected") {
@@ -170,6 +246,8 @@ internal class LumePeerConnection(
             generation += 1
             reconnectFuture?.cancel(false)
             reconnectFuture = null
+            headStartFuture?.cancel(false)
+            headStartFuture = null
             socket?.close(1000, reason)
             socket = null
             relayConnection?.close()
@@ -184,36 +262,88 @@ internal class LumePeerConnection(
         LumeConnectionRegistry.unregister(this)
     }
 
+    /** Once per Relay connection, for the ones the local network lost by being slow or by a new address. */
+    private fun checkLanSoon(activeGeneration: Long, delayMs: Long) {
+        synchronized(lock) {
+            if (lanCheckedForGeneration == activeGeneration) return
+            lanCheckedForGeneration = activeGeneration
+            // A network that answers the check but drops the connection would send it back and forth.
+            if (lastLanReturnAt > 0 && System.currentTimeMillis() - lastLanReturnAt < LAN_RETURN_INTERVAL_MS) return
+        }
+        scope.launch {
+            delay(delayMs)
+            if (synchronized(lock) { generation == activeGeneration }) maybeReturnToLan()
+        }
+    }
+
+    /** From the Relay back to the local network, when the computer answers there, at its old address or at a new one. */
     fun maybeReturnToLan() {
         val config = credentials
         if (!config.hasGateway || !isLocalNetworkAvailable()) return
-        val activeGeneration = synchronized(lock) {
-            if (activeTransport != "relay" || relayConnection?.isAuthenticated != true) return
-            generation
+        val relay: LumeRelayConnection
+        val activeGeneration: Long
+        synchronized(lock) {
+            if (lanReturnInProgress || activeTransport != "relay") return
+            relay = relayConnection ?: return
+            activeGeneration = generation
+            lanReturnInProgress = true
         }
         scope.launch {
-            val reachable = runCatching {
-                LumeGatewayProbe.authenticate(client, config, config.gateway)
-            }.getOrDefault(false)
-            if (!reachable) return@launch
-            val nextGeneration: Long
-            val current: LumeStoredCredentials
-            synchronized(lock) {
-                if (!isCurrentLocked(config, activeGeneration) || activeTransport != "relay") return@launch
-                current = credentials
-                generation += 1
-                nextGeneration = generation
-                reconnectAttempt = 0
-                reconnectFuture?.cancel(false)
-                reconnectFuture = null
-                relayConnection?.close()
-                relayConnection = null
-                streamNonce = null
-                receivedSequence = 0
-                activeTransport = "lan"
+            try {
+                returnToLan(config, relay, activeGeneration)
+            } finally {
+                synchronized(lock) { lanReturnInProgress = false }
             }
-            openSocket(current, nextGeneration)
         }
+    }
+
+    private suspend fun returnToLan(
+        config: LumeStoredCredentials,
+        relay: LumeRelayConnection,
+        activeGeneration: Long,
+    ) {
+        val gateway = reachableGateway(config) ?: return
+        // A prompt on its way through the Relay gets its answer first.
+        withTimeoutOrNull(PENDING_REQUESTS_WAIT_MS) {
+            while (relay.hasPendingRequests) delay(50)
+        } ?: return
+        val nextGeneration: Long
+        val current: LumeStoredCredentials
+        synchronized(lock) {
+            if (!isCurrentLocked(config, activeGeneration) || activeTransport != "relay") return
+            current = if (gateway == credentials.gateway) credentials else credentials.copy(gateway = gateway)
+            credentials = current
+            generation += 1
+            nextGeneration = generation
+            reconnectAttempt = 0
+            reconnectFuture?.cancel(false)
+            reconnectFuture = null
+            discoveryInProgress = false
+            relayConnection?.close()
+            relayConnection = null
+            streamNonce = null
+            receivedSequence = 0
+            activeTransport = "lan"
+            lastLanReturnAt = System.currentTimeMillis()
+        }
+        if (gateway != config.gateway) listener.onCredentialsUpdated(this, current)
+        openSocket(current, nextGeneration)
+        giveLanHeadStart(current, nextGeneration)
+    }
+
+    private suspend fun reachableGateway(config: LumeStoredCredentials): String? {
+        fun answers(candidate: LumeStoredCredentials) = runCatching {
+            LumeGatewayProbe.authenticate(client, candidate, candidate.gateway)
+        }.getOrDefault(false)
+        if (answers(config)) return config.gateway
+        val desktopId = config.desktopId ?: return null
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            if (discoveryInProgress || now - lastDiscoveryAt < DISCOVERY_INTERVAL_MS) return null
+            lastDiscoveryAt = now
+        }
+        val found = runCatching { discovery.findGateway(desktopId) }.getOrNull() ?: return null
+        return found.takeIf { it != config.gateway && answers(config.copy(gateway = it)) }
     }
 
     fun sendSecureRequest(
@@ -384,6 +514,7 @@ internal class LumePeerConnection(
                     if (!isCurrent(withSeed, activeGeneration)) return
                     advance(snapshot)
                     listener.onSnapshot(this@LumePeerConnection, snapshot, sequence)
+                    checkLanSoon(activeGeneration, LAN_RETURN_DELAY_MS)
                 }
 
                 override fun onUpdate(snapshot: JSONObject, events: JSONArray?) {
@@ -427,6 +558,8 @@ internal class LumePeerConnection(
                         advance(null)
                     }
                     listener.onNodePresence(this@LumePeerConnection, online)
+                    // The computer may be out of the Relay and still in the next room.
+                    if (!online) checkLanSoon(activeGeneration, 0)
                 }
             },
         )
@@ -552,6 +685,7 @@ internal class LumePeerConnection(
                     reconnectFuture = null
                     discoveryInProgress = false
                     activeTransport = "lan"
+                    lanMissed = false
                 }
                 setState("connected")
                 if (syncRelayOverLanOnHello) {
@@ -648,6 +782,7 @@ internal class LumePeerConnection(
                 currentConfig.desktopId != null &&
                 now - lastDiscoveryAt >= DISCOVERY_INTERVAL_MS
             if (immediateRelayFallback) {
+                lanMissed = true
                 reconnectFuture = null
                 delayMs = 0
             } else if (shouldDiscover) {
@@ -772,6 +907,11 @@ internal class LumePeerConnection(
         const val REALTIME_PATH = "/api/v1/ws"
         const val REALTIME_SUBPROTOCOL = "lume.hub.v1"
         private const val DISCOVERY_INTERVAL_MS = 15_000L
+        private const val LAN_HEAD_START_MS = 600L
+        private const val LAN_RETURN_DELAY_MS = 3_000L
+        private const val LAN_RETURN_INTERVAL_MS = 60_000L
+        private const val PENDING_REQUESTS_WAIT_MS = 10_000L
+        private const val ALIVE_TIMEOUT_MS = 1_500L
         val PERMANENT_AUTH_ERROR_CODES = setOf("invalid_device", "invalid_token", "device_revoked", "unauthorized")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val sharedRandom = SecureRandom()

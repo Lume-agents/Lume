@@ -24,6 +24,7 @@ import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 @CapacitorPlugin(name = "LumeNative")
@@ -52,6 +53,11 @@ class LumeNativePlugin : Plugin() {
     @Volatile
     private var lastLiveNotificationFingerprint = ""
 
+    private var releaseFuture: ScheduledFuture<*>? = null
+
+    /** The revision of each computer's snapshot the page has. It gets none while it is out of sight. */
+    private val shownRevisions = ConcurrentHashMap<String, Long>()
+
     private lateinit var credentialStore: LumeCredentialStore
     private lateinit var snapshotCache: LumeSnapshotCache
     private lateinit var snapshotSaver: LumeSnapshotSaver
@@ -64,6 +70,7 @@ class LumeNativePlugin : Plugin() {
         snapshotSaver = LumeSnapshotSaver(storageScope, snapshotCache)
         discovery = LumeDiscovery(context.applicationContext)
         notifier = LumeAgentNotifier(context.applicationContext)
+        LumeRealtimeService.connectionsKeeper = { syncForegroundLiveNotification(force = true) }
         LumeRealtimeService.stop(context)
     }
 
@@ -549,14 +556,14 @@ class LumeNativePlugin : Plugin() {
             restoreCachedSnapshot(peer)
         }
 
+        for (peer in toStart) {
+            peer.start(preferRelay = !peer.credentials.hasGateway)
+        }
         if (appInForeground) {
             LumeRealtimeService.stop(context)
-            for (peer in toStart) {
-                peer.start(preferRelay = !peer.credentials.hasGateway)
-            }
             syncForegroundLiveNotification(force = true)
         } else {
-            handoffToBackground()
+            keepInBackground()
         }
 
         val result = statusPayload()
@@ -584,7 +591,7 @@ class LumeNativePlugin : Plugin() {
                     retryInMs: Long?,
                 ) {
                     emitPeerState(peer, reason, attempt, retryInMs)
-                    if (appInForeground) syncForegroundLiveNotification()
+                    syncForegroundLiveNotification()
                 }
 
                 override fun onSnapshot(peer: LumePeerConnection, snapshot: JSONObject, sequence: Long) {
@@ -597,16 +604,7 @@ class LumeNativePlugin : Plugin() {
                     )
                     syncForegroundLiveNotification()
                     snapshotSaver.offer(peer.credentials.deviceId, snapshot)
-                    emit(
-                        "sessionSnapshot",
-                        JSONObject()
-                            .put("computerId", peer.id)
-                            .put("revision", peer.snapshotState.revision)
-                            .put("isPrimary", peer.id == primaryComputerId)
-                            .put("sequence", sequence)
-                            .put("cached", false)
-                            .put("snapshot", snapshot),
-                    )
+                    if (appInForeground) emitSnapshot(peer, sequence)
                 }
 
                 override fun onUpdate(peer: LumePeerConnection, snapshot: JSONObject, events: JSONArray?) {
@@ -620,6 +618,8 @@ class LumeNativePlugin : Plugin() {
                     )
                     syncForegroundLiveNotification()
                     snapshotSaver.offer(peer.credentials.deviceId, snapshot)
+                    if (!appInForeground) return
+                    shownRevisions[peer.id] = peer.snapshotState.revision
                     emit(
                         "sessionDelta",
                         JSONObject()
@@ -647,7 +647,9 @@ class LumeNativePlugin : Plugin() {
                     )
                     syncForegroundLiveNotification()
                     snapshotSaver.offer(peer.credentials.deviceId, snapshot)
+                    if (!appInForeground) return
                     // The page gets the changes, not every conversation again.
+                    shownRevisions[peer.id] = state.revision
                     emit(
                         "sessionPatch",
                         JSONObject()
@@ -714,7 +716,7 @@ class LumeNativePlugin : Plugin() {
                     if (!online) {
                         emitPeerState(peer, "Desktop offline on Relay.")
                     }
-                    if (appInForeground) syncForegroundLiveNotification()
+                    syncForegroundLiveNotification()
                 }
             },
         )
@@ -722,6 +724,10 @@ class LumeNativePlugin : Plugin() {
 
     override fun handleOnResume() {
         super.handleOnResume()
+        synchronized(lock) {
+            releaseFuture?.cancel(false)
+            releaseFuture = null
+        }
         appInForeground = true
         LumeRealtimeService.stop(context)
         val activePeers = synchronized(lock) { peers.values.toList() }
@@ -729,7 +735,13 @@ class LumeNativePlugin : Plugin() {
             if (peer.connectionState !in setOf("connecting", "authenticating", "connected")) {
                 peer.start(preferRelay = !peer.credentials.hasGateway)
             } else {
-                peer.maybeReturnToLan()
+                peer.checkAlive()
+            }
+        }
+        storageScope.launch {
+            // What came in while the page was out of sight.
+            for (peer in activePeers) {
+                if (shownRevisions[peer.id] != peer.snapshotState.revision) emitSnapshot(peer, 0)
             }
         }
         syncForegroundLiveNotification(force = true)
@@ -737,32 +749,33 @@ class LumeNativePlugin : Plugin() {
 
     override fun handleOnPause() {
         appInForeground = false
-        handoffToBackground()
+        keepInBackground()
         super.handleOnPause()
     }
 
     override fun handleOnDestroy() {
         appInForeground = false
-        handoffToBackground()
         disconnectAllInternal(stopBackgroundService = false)
         storageScope.cancel()
         snapshotCache.close()
         scheduler.shutdownNow()
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
+        LumeRealtimeService.takeOver()
         super.handleOnDestroy()
     }
 
-    private fun handoffToBackground() {
-        val currentPeers = synchronized(lock) { peers.values.toList() }
-        if (currentPeers.isEmpty()) return
-        for (peer in currentPeers) {
-            peer.close("Lume Mobile moved to background")
-        }
+    /**
+     * The connections stay as they are: with the monitoring on, for as long as it runs; without it, for a while, so that
+     * a look at another app costs nothing.
+     */
+    private fun keepInBackground() {
+        if (synchronized(lock) { peers.isEmpty() }) return
         if (
             !LumeNativePreferences.notificationsEnabled(context) ||
             !LumeNativePreferences.backgroundEnabled(context)
         ) {
+            releaseLater()
             return
         }
         LumeRealtimeService.start(context).onFailure { error ->
@@ -771,17 +784,30 @@ class LumeNativePlugin : Plugin() {
                 notificationsEnabled = LumeNativePreferences.notificationsEnabled(context),
                 backgroundEnabled = false,
             )
-            if (!appInForeground) {
-                for (peer in currentPeers) {
-                    peer.start(preferRelay = !peer.credentials.hasGateway)
-                }
-            }
+            releaseLater()
             emit(
                 "streamError",
                 JSONObject()
                     .put("code", "background_service_unavailable")
                     .put("message", error.message ?: "Android could not start background monitoring.")
                     .put("retryable", true),
+            )
+        }
+    }
+
+    private fun releaseLater() {
+        synchronized(lock) {
+            releaseFuture?.cancel(false)
+            releaseFuture = scheduler.schedule(
+                {
+                    if (!appInForeground) {
+                        for (peer in synchronized(lock) { peers.values.toList() }) {
+                            peer.close("Lume Mobile moved to background")
+                        }
+                    }
+                },
+                BACKGROUND_GRACE_SECONDS,
+                TimeUnit.SECONDS,
             )
         }
     }
@@ -877,10 +903,29 @@ class LumeNativePlugin : Plugin() {
         }
     }
 
+    private fun emitSnapshot(peer: LumePeerConnection, sequence: Long) {
+        val state = peer.snapshotState
+        val snapshot = state.snapshot ?: return
+        // Until it is connected again, this is only the last state it had.
+        val cached = peer.connectionState != "connected"
+        shownRevisions[peer.id] = state.revision
+        emit(
+            "sessionSnapshot",
+            JSONObject()
+                .put("computerId", peer.id)
+                .put("revision", state.revision)
+                .put("isPrimary", peer.id == primaryComputerId)
+                .put("sequence", sequence)
+                .put("cached", cached)
+                .put("snapshot", snapshot),
+        )
+    }
+
     private suspend fun restoreCachedSnapshot(peer: LumePeerConnection) {
         val cached = snapshotCache.read(peer.credentials.deviceId) ?: return
         val snapshot = runCatching { JSONObject(cached.json) }.getOrNull() ?: return
         peer.seedSnapshot(snapshot)
+        shownRevisions[peer.id] = peer.snapshotState.revision
         emit(
             "sessionSnapshot",
             JSONObject()
@@ -1040,5 +1085,9 @@ class LumeNativePlugin : Plugin() {
             "/api/v1/secure",
             LumePeerConnection.REALTIME_PATH,
         )
+    }
+
+    private companion object {
+        const val BACKGROUND_GRACE_SECONDS = 30L
     }
 }

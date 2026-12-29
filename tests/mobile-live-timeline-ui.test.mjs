@@ -102,6 +102,20 @@ await onMobilePage({ name: "timeline", harness, fixture }, async ({ evaluate, wa
   assert.equal(await evaluate("Boolean(document.querySelector('.user .subagent-message, .user-message .subagent-message'))"), false);
   assert.ok(await evaluate("[...document.querySelectorAll('.subagent-message strong > span')].every((name) => name.scrollWidth <= name.clientWidth)"), "a long name is not cut on a phone");
   await screenshot("subagents");
+
+  // What the agent watches, and its short answers beside what the monitor reported.
+  await evaluate("window.__step(['claude:one:monitor:m1', 'monitor', 'jobs da release v1.1.3 no GitHub', JSON.stringify({ expiresAt: Date.now() + 1500000, command: 'gh run view 52580522471' }), 8.04], { status: 'running' })");
+  await wait("document.querySelector('.monitor-status')?.innerText.includes('sem avisos ainda')");
+  await evaluate("window.__step(['claude:one:monitor:m1:event:e1', 'monitor_event', 'jobs da release v1.1.3 no GitHub', 'Mobile PWA / Build mobile web app: success', 8.05]); window.__step(['said-1', 'message', 'Claude', 'O app web **passou**.', 8.06])");
+  await evaluate("window.__step(['claude:one:monitor:m1:event:e2', 'monitor_event', 'jobs da release v1.1.3 no GitHub', 'CI / validate (ubuntu-24.04): success', 8.07]); window.__step(['said-2', 'message', 'Claude', 'O Linux passou; faltam o Windows e o macOS.', 8.075])");
+  await wait("document.querySelectorAll('.monitor-event').length === 2 && document.querySelectorAll('.monitor-event .replies').length === 1");
+  assert.deepEqual(await evaluate(messages), conversation, "the answers are not loose messages");
+  assert.match(await evaluate("document.querySelector('.monitor-status').innerText.replace(/\\s+/g, ' ')"), /2 avisos/);
+  assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await screenshot("monitor");
+  await evaluate("window.__step(['claude:one:monitor:m1', 'monitor', 'jobs da release v1.1.3 no GitHub', '{}', 8.04])");
+  await wait("!document.querySelector('.monitor-status')");
   const queue = "(document.querySelector('.queue')?.innerText ?? '').replace(/\\s+/g, ' ').trim()";
   const tidy = "document.documentElement.scrollWidth <= innerWidth && document.querySelector('.composer').getBoundingClientRect().bottom <= innerHeight + 1";
   await evaluate("window.__step(['next', 'queued_prompt', 'Queued prompt', 'Depois rode os testes', 8.1], { status: 'waiting', attachments: [{ name: 'tela-do-erro.log', mimeType: 'text/plain' }] })");

@@ -116,6 +116,39 @@ await onPage({
   await evaluate("window.__fixture.sessions[0].activities = window.__before; window.__fixture.sessions[0].updatedAt++; window.__fixture.emit('lume://sessions-changed', {})");
   await wait("!document.querySelector('.subagent-message')");
 
+  // What the agent watches shows at the end of the chat, and its short answers go with what the monitor reported.
+  await evaluate(`(() => {
+    const { sessions, emit } = window.__fixture;
+    window.__results = sessions[0].results;
+    const add = (id, kind, title, detail, status, ago) => ({ id: "claude:n:" + id, kind, title, detail, status, createdAt: Date.now() - ago * 1000, files: [], attachments: [] });
+    const name = "jobs da release v1.1.3 no GitHub";
+    const watch = JSON.stringify({ expiresAt: Date.now() + 1500000, command: "while true; do gh run view 52580522471; sleep 45; done" });
+    sessions[0].activities = [...sessions[0].activities.map((item) => ({ ...item, createdAt: item.createdAt - 400000 })),
+      add("monitor:m1", "monitor", name, watch, "running", 310),
+      add("monitor:m1:event:e1", "monitor_event", name, "Mobile PWA / Build mobile web app: success", "running", 250), add("t:1", "message", "Claude", "O app web do celular já **passou** no GitHub.", "completed", 249),
+      add("monitor:m1:event:e2", "monitor_event", name, "Mobile PWA / Publish mobile web app: success\\nRUN Mobile PWA: completed success", "running", 200), add("t:2", "message", "Claude", "O app web do celular já está publicado. Faltam os instaladores e o CI.", "completed", 199)];
+    sessions[0].results = sessions[0].activities.filter((item) => item.id.startsWith("claude:n:t:")).map((item) => ({ id: "r" + item.id, response: item.detail, files: [], createdAt: item.createdAt + 1, durationMs: 500 }));
+    sessions[0].updatedAt++;
+    emit("lume://sessions-changed", {});
+  })()`);
+  await wait("document.querySelectorAll('.monitor-event').length === 2 && document.querySelector('.monitor-status')");
+  const line = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}).innerText.replace(/\\s+/g, " ").trim()`);
+  assert.match(await line(".monitor-status"), /^Monitorando ?jobs da release v1\.1\.3 no GitHub 5m( \d+s)? · 2 avisos$/);
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.monitor-event')].map((event) => event.classList.contains('open'))"), [false, true], "only the latest is open");
+  assert.equal(await evaluate("[...document.querySelectorAll('.monitor-event')].at(-1).querySelector('.replies .markdown-content').innerText.trim()"), "O app web do celular já está publicado. Faltam os instaladores e o CI.");
+  assert.equal(await evaluate("[...document.querySelectorAll('.response-footer')].some((footer) => footer.innerText.includes('< 1s'))"), false, "they are not final answers of their own");
+  await evaluate("new Promise((done) => setTimeout(done, 400))");
+  await screenshot("monitor");
+  await evaluate("document.querySelector('.monitor-event button').click(); document.querySelector('.monitor-status button').click()");
+  await wait("document.querySelector('.monitor-event strong ~ .happened') && document.querySelectorAll('.monitor-event .replies').length === 2 && document.querySelector('.monitor-status code')");
+  await evaluate("new Promise((done) => setTimeout(done, 400))");
+  await screenshot("monitor-open");
+  await evaluate("(() => { const { sessions, emit } = window.__fixture; sessions[0].activities = sessions[0].activities.map((item) => item.kind === 'monitor' ? { ...item, status: 'completed' } : item); sessions[0].updatedAt++; emit('lume://sessions-changed', {}); })()");
+  await wait("!document.querySelector('.monitor-status')");
+  assert.equal(await evaluate("document.querySelectorAll('.monitor-event').length"), 2, "what it reported stays in the chat");
+  await evaluate("window.__fixture.sessions[0].activities = window.__before; window.__fixture.sessions[0].results = window.__results; window.__fixture.sessions[0].updatedAt++; window.__fixture.emit('lume://sessions-changed', {})");
+  await wait("!document.querySelector('.monitor-event')");
+
   // Floating panels are loose cards: none touches the chat, and closed ones leave no empty strip beside it.
   const gap = (panel) => evaluate(`document.querySelector(".${panel}").getBoundingClientRect().left - document.querySelector(".workbench").getBoundingClientRect().right`);
   const stageLeft = () => evaluate("Math.round(document.querySelector('.workspace-stage').getBoundingClientRect().right - document.querySelector('.workbench').getBoundingClientRect().right)");

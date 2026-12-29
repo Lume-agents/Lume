@@ -870,7 +870,7 @@ impl Store {
             // goes it becomes a prompt under another id, and a copy kept from before would come back as queued.
             || (activity.kind == "queued_prompt" && activity.status != "waiting")
             || (activity.kind == "message" && activity.status != "running")
-            || matches!(activity.kind.as_str(), "plan" | "plan_document" | "warning" | "compact" | "connection" | "model_change" | crate::adapters::PEER_MESSAGE_KIND | crate::adapters::SUBAGENT_MESSAGE_KIND | crate::adapters::SUBAGENT_REPORT_KIND)
+            || matches!(activity.kind.as_str(), "plan" | "plan_document" | "warning" | "compact" | "connection" | "model_change" | crate::adapters::PEER_MESSAGE_KIND | crate::adapters::SUBAGENT_MESSAGE_KIND | crate::adapters::SUBAGENT_REPORT_KIND | crate::adapters::MONITOR_EVENT_KIND)
             || (activity.kind == "tool"
                 && ["create_goal", "get_goal", "update_goal", "todo_write"]
                     .iter()

@@ -14,9 +14,10 @@ registerHooks({
   },
 });
 
-const { buildConversationEntries, buildConversationFeed, continuesSubagent, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand } =
+const { buildConversationEntries, buildConversationFeed, continuesMonitor, continuesSubagent, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand, latestMonitorEvents } =
   await import("../src/lib/sessionConversation.ts");
 const { parsePeerMessage, peerMessageSummary } = await import("../src/lib/peerMessages.ts");
+const { monitorEventText, runningMonitors } = await import("../src/lib/monitors.ts");
 
 const activity = (id, kind, createdAt, detail = id, overrides = {}) => ({
   id, kind, createdAt, detail, title: kind, status: "completed", files: [],
@@ -70,6 +71,40 @@ test("a message from another Claude session is never one of your prompts", () =>
   assert.deepEqual(parsePeerMessage('<cross-session-message from="uds:/x">oi'), { sender: "", text: "oi" });
   assert.deepEqual(parsePeerMessage('<cross-session-message from-name="a &amp; b">oi</cross-session-message>'), { sender: "a & b", text: "oi" });
   assert.equal(parsePeerMessage("<cross-session-messages>"), null);
+});
+
+test("the short answer to a monitor goes with what it reported", () => {
+  const event = (id, createdAt, detail, status = "running") => activity(`claude:s:monitor:m1:event:${id}`, "monitor_event", createdAt, detail, { status, title: "release jobs" });
+  const watch = activity("claude:s:monitor:m1", "monitor", 15, JSON.stringify({ expiresAt: 500_000, command: "poll" }), { status: "running", title: "release jobs" });
+  const activities = [
+    activity("ask", "prompt", 10), watch,
+    activity("sent", "message", 20, "The release is on its way."),
+    event("e1", 30, "Web app: success"), activity("a1", "message", 40, "The web app is ready."),
+    event("e2", 50, "Linux: success"), activity("a2", "message", 60, "Linux is ready."),
+    event("e3", 70, "macOS: failure"), activity("a3", "message", 80, "I will look at it."), activity("log", "command", 90), activity("a4", "message", 100, "There was no machine free."),
+    event("e4", 110, "", "completed"),
+  ];
+  const results = [["r0", 21, "The release is on its way."], ["r1", 41, "The web app is ready."], ["r2", 61, "Linux is ready."], ["r3", 101, "There was no machine free."]]
+    .map(([id, createdAt, response]) => ({ id, createdAt, response, files: [], durationMs: 1 }));
+  const entries = entriesFor(activities, { results, activities });
+  const feed = buildConversationFeed(entries, { foldMonitorReplies: true });
+  assert.deepEqual(feed.map((item) => item.kind === "trace" ? "trace" : [item.entry.activity.id.split(":").at(-1), ...(item.entry.replies ?? []).map((reply) => reply.activity.detail)]), [
+    ["ask"], ["sent"], ["e1", "The web app is ready."], ["e2", "Linux is ready."], ["e3"], ["a3"], "trace", ["a4"], ["e4"],
+  ], "an answer that came with work stays in the chat");
+  assert.deepEqual(feed.map((item, index) => continuesMonitor(feed[index - 1], item)), [false, false, false, true, true, false, false, false, false]);
+  assert.deepEqual([...latestMonitorEvents(feed)], [feed.at(-1).id]);
+  assert.equal(buildConversationFeed(entries).filter((item) => item.kind === "entry" && item.entry.activity.kind === "message").length, 5, "a window that does not draw them together loses nothing");
+  // A chat handed over from one of those answers still finds its place.
+  const handoff = { id: "h", createdAt: 1, sourceResultId: "r1" };
+  assert.equal(interleaveChatHandoffs(feed, [handoff]).findIndex((item) => item.kind === "handoff"), 3);
+
+  const [monitor] = runningMonitors(activities, 100_000);
+  assert.deepEqual([monitor.title, monitor.command, monitor.expiresAt, monitor.events.length], ["release jobs", "poll", 500_000, 4]);
+  assert.equal(runningMonitors(activities, 560_001).length, 0, "one whose end was never told is over after its limit");
+  assert.equal(runningMonitors([{ ...watch, status: "completed" }], 100_000).length, 0);
+  assert.equal(runningMonitors([{ ...watch, detail: "{" }], 9_000_000).length, 1);
+  assert.equal(monitorEventText(activities.at(-1), "pt-BR"), "Monitoramento encerrado");
+  assert.equal(monitorEventText(event("x", 1, "[Monitor expired after 30m]", "completed"), "en"), "Monitoring time is over");
 });
 
 test("what a subagent says is neither the person's nor the main agent's", () => {

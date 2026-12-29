@@ -158,7 +158,7 @@ export function sessionThinkingLabel(session: Pick<AgentSession, "status" | "act
 
 export function isPresentableTraceActivity(activity: SessionActivity): boolean {
   if (isUsageLimitActivity(activity)) return false;
-  if (["prompt", "message", "analysis", "interrupt", "compact", "connection", "model_change", "shell", "user_command", "peer_message", "subagent_message", "subagent_report", "queued_prompt", "codex_queued_prompt", "plan", "plan_document", "warning"].includes(activity.kind)) return false;
+  if (["prompt", "message", "analysis", "interrupt", "compact", "connection", "model_change", "shell", "user_command", "peer_message", "subagent_message", "subagent_report", "monitor", "monitor_event", "queued_prompt", "codex_queued_prompt", "plan", "plan_document", "warning"].includes(activity.kind)) return false;
   const title = normalizedToolTitle(activity.title).toLowerCase();
   return !/^(?:create_goal|get_goal|update_goal|update_plan)$/.test(title);
 }
@@ -166,7 +166,7 @@ export function isPresentableTraceActivity(activity: SessionActivity): boolean {
 export function isHiddenAgentActivity(activity: SessionActivity): boolean {
   // The one the CLI said in the chat stays there, as a notice (see `cliNotice`).
   if (isUsageLimitActivity(activity)) return activity.kind !== "message" || !activity.detail;
-  if (["plan", "plan_document", "queued_prompt", "codex_queued_prompt", "warning", "shell"].includes(activity.kind)) return true;
+  if (["plan", "plan_document", "queued_prompt", "codex_queued_prompt", "warning", "shell", "monitor"].includes(activity.kind)) return true;
   const title = normalizedToolTitle(activity.title).toLowerCase();
   return /^(?:create_goal|get_goal|update_goal|update_plan)$/.test(title);
 }

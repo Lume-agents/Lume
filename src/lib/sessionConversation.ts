@@ -5,6 +5,8 @@ import { addFileChanges, isSeparateEdit, mergeFileChanges, normalizeFileChangePa
 import { cleanPromptTransport, isSyntheticPromptText, promptTextKey, sameAttachment } from "$lib/chatAttachments";
 import { activityCategory, isHiddenAgentActivity, isPresentableTraceActivity } from "$lib/activityPresentation";
 import { asPeerMessage, SUBAGENT_MESSAGE_KIND, SUBAGENT_REPORT_KIND, subagentOf } from "$lib/peerMessages";
+import { cliNotice } from "$lib/cliNotices";
+import { MONITOR_EVENT_KIND, monitorOf } from "$lib/monitors";
 import { latestResponseText, sameResponseText } from "$lib/responseDedup.js";
 
 export type ConversationEntry = {
@@ -18,6 +20,8 @@ export type ConversationEntry = {
   resultId?: string;
   /** Sent while the agent was still working on the previous prompt. */
   sentDuringTurn?: boolean;
+  /** What the agent answered to a monitor's report, when answering is all it did. */
+  replies?: ConversationEntry[];
 };
 
 /** The title the Claude adapter gives a message the person sent while Claude was working. */
@@ -180,8 +184,9 @@ export function buildConversationEntries(
     const sentDuringTurn = activity.kind === "prompt"
       && (activity.title === SENT_DURING_TURN_TITLE || Boolean(turn && codexTurnsWithWork.has(turn)));
     if (turn && activity.kind !== "prompt") codexTurnsWithWork.add(turn);
-    // A background shell is listed with the session's environments; its command already shows as a tool event.
-    if (["queued_prompt", "codex_queued_prompt", "plan", "plan_document", "shell"].includes(activity.kind)) continue;
+    // A background shell is listed with the session's environments, and a monitor at the end of the chat; their commands
+    // already show as tool events.
+    if (["queued_prompt", "codex_queued_prompt", "plan", "plan_document", "shell", "monitor"].includes(activity.kind)) continue;
     if (activity.kind === "message" && (isResumeFiller(activity.detail) || supersededNotices.has(activity.id))) continue;
     // The last thing a subagent says is often its report word for word: the report's card has it.
     if (activity.kind === SUBAGENT_MESSAGE_KIND && reports.some((report) => subagentOf(report) === subagentOf(activity) && sameResponseText(report.detail, activity.detail))) continue;
@@ -443,7 +448,7 @@ export function buildConversationEntries(
 
 export function buildConversationFeed(
   entries: ConversationEntry[],
-  options: { includeAnalysisInTrace?: boolean; workingDirectory?: string } = {},
+  options: { includeAnalysisInTrace?: boolean; workingDirectory?: string; foldMonitorReplies?: boolean } = {},
 ): ConversationFeedItem[] {
   const feed: ConversationFeedItem[] = [];
   let trace: Extract<ConversationFeedItem, { kind: "trace" }> | null = null;
@@ -484,7 +489,53 @@ export function buildConversationFeed(
     feed.push({ kind: "entry", id: feedEntry.id, entry: feedEntry });
     finalResponse = feedEntry.isFinalResponse ? feedEntry : null;
   }
-  return feed;
+  return options.foldMonitorReplies ? withMonitorReplies(feed) : feed;
+}
+
+/**
+ * Each report of a monitor wakes the agent, which mostly just says what happened. That answer goes with the report; one
+ * that came with work (tools, changed files) stays in the chat as any other.
+ */
+function withMonitorReplies(feed: ConversationFeedItem[]): ConversationFeedItem[] {
+  const folded: ConversationFeedItem[] = [];
+  for (let index = 0; index < feed.length; index += 1) {
+    const item = feed[index];
+    if (item.kind !== "entry" || item.entry.activity.kind !== MONITOR_EVENT_KIND) {
+      folded.push(item);
+      continue;
+    }
+    const replies: ConversationEntry[] = [];
+    let next = index + 1;
+    for (; next < feed.length; next += 1) {
+      const reply = feed[next];
+      if (reply.kind !== "entry" || reply.entry.activity.kind !== "message" || cliNotice(reply.entry.activity.detail, "en")) break;
+      replies.push(reply.entry);
+    }
+    const worked = feed[next]?.kind === "trace" || replies.some((reply) => reply.files.length || reply.activity.files.length || reply.activity.attachments?.length);
+    if (worked || !replies.length) {
+      folded.push(item);
+      continue;
+    }
+    folded.push({ ...item, entry: { ...item.entry, replies } });
+    index = next - 1;
+  }
+  return folded;
+}
+
+/** The last report of each monitor, by feed item. */
+export function latestMonitorEvents(feed: readonly ConversationTimelineItem[]): Set<string> {
+  const latest = new Map<string, string>();
+  for (const item of feed) {
+    if (item.kind === "entry" && item.entry.activity.kind === MONITOR_EVENT_KIND) latest.set(monitorOf(item.entry.activity), item.id);
+  }
+  return new Set(latest.values());
+}
+
+/** Whether a monitor's report follows another of the same one, with nothing between them. */
+export function continuesMonitor(previous: ConversationTimelineItem | undefined, item: ConversationTimelineItem): boolean {
+  return previous?.kind === "entry" && item.kind === "entry"
+    && previous.entry.activity.kind === MONITOR_EVENT_KIND && item.entry.activity.kind === MONITOR_EVENT_KIND
+    && monitorOf(previous.entry.activity) === monitorOf(item.entry.activity);
 }
 
 /** Whether a subagent's message follows another of the same subagent, with nothing between them. */
@@ -533,7 +584,8 @@ function matchesHandoffSource(item: ConversationFeedItem, sourceResultId: string
   if (item.kind !== "entry") return false;
   const { entry } = item;
   return (
-    entry.resultId === sourceResultId
+    Boolean(entry.replies?.some((reply) => matchesHandoffSource({ kind: "entry", id: reply.id, entry: reply }, sourceResultId)))
+    || entry.resultId === sourceResultId
     || entry.activity.id === sourceResultId
     || entry.id === `result:${sourceResultId}`
     || entry.id === `activity:${sourceResultId}`

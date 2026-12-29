@@ -50,6 +50,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import ShellTerminalPanel from "$lib/ShellTerminalPanel.svelte";
   import PeerMessageCard from "$lib/PeerMessageCard.svelte";
   import SubagentMessage from "$lib/SubagentMessage.svelte";
+  import MonitorEvent from "$lib/MonitorEvent.svelte";
+  import MonitorStatus from "$lib/MonitorStatus.svelte";
   import UserCommandCard from "$lib/UserCommandCard.svelte";
   import { dismissShellRun, onShellRuns, runShellCommand, shellRunFor, type ShellRun } from "$lib/shellTerminals";
   import { isQuestionAnswerId } from "$lib/questionAnswers";
@@ -104,7 +106,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import { renderWorkspaceMarkdownWithFileBadges } from "$lib/workspaceFileReferences.js";
   import { parentWaitingForSubagents, subagentsForSession } from "$lib/workspaceAgents";
   import { BoundedRenderCache } from "$lib/boundedRenderCache";
-  import { buildConversationEntries, buildConversationFeed, continuesSubagent, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand } from "$lib/sessionConversation";
+  import { buildConversationEntries, buildConversationFeed, continuesMonitor, continuesSubagent, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand, latestMonitorEvents } from "$lib/sessionConversation";
   import ChatHandoffCard from "$lib/ChatHandoffCard.svelte";
   import { cleanPromptTransport, stripLumeHandoffTags } from "$lib/chatAttachments";
   import {
@@ -731,7 +733,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
       outgoingPrompts = outgoingPrompts.filter((outgoing) => !matchedIds.includes(outgoing.id));
     });
   });
-  const feed = $derived(buildConversationFeed(entries, { includeAnalysisInTrace: true, workingDirectory: session.workingDirectory }));
+  const feed = $derived(buildConversationFeed(entries, { includeAnalysisInTrace: true, foldMonitorReplies: true, workingDirectory: session.workingDirectory }));
   const filesByFinalResponse = $derived(fileChangesForFinalResponses(feed, session.workingDirectory));
   const timeline = $derived(interleaveChatHandoffs(feed, outgoingChatHandoffs));
   const hasConversationMessage = $derived(entries.some((entry) =>
@@ -820,7 +822,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     );
     return traceIndex >= promptIndex && traceIndex >= 0 ? feed[traceIndex].id : null;
   });
-  const thinkingActivity = $derived(chatActivities.findLast((item) => !["subagent", "subagent_message", "subagent_report"].includes(item.kind)));
+  const thinkingActivity = $derived(chatActivities.findLast((item) => !["subagent", "subagent_message", "subagent_report", "monitor", "monitor_event"].includes(item.kind)));
+  const newestMonitorEvents = $derived(latestMonitorEvents(feed));
   let typingLabel = $state<HTMLElement>();
   /** The light that crosses the text moves with the drawing beside it. */
   const shineLabel = (seconds: number) => { if (typingLabel) typingLabel.style.backgroundPositionX = `${-((seconds / 1.75) % 1) * 240}%`; };
@@ -3643,6 +3646,23 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
               </SubagentMessage>
             </div>
           </div>
+        {:else if item.kind === "monitor_event"}
+          <div class="conversation-row agent-row">
+            <span class="time-gutter"><time>{time(item.createdAt)}</time></span>
+            <div class="conversation-entry">
+              <MonitorEvent activity={item} replies={entry.replies} {language} latest={newestMonitorEvents.has(feedItem.id)} continued={continuesMonitor(displayedFeed[feedIndex - 1], feedItem)} time={time(item.createdAt)}>
+                {#snippet body(reply)}<div class="markdown-content">{@html renderMarkdown(reply.id, stripLumeHandoffTags(reply.activity.detail ?? "", reply.activity.status === "running"))}</div>{/snippet}
+                {#snippet actions(reply)}
+                  <div class="final-actions" aria-label={tr("Response actions", "Ações da resposta")}>
+                    <button type="button" title={tr("Copy response", "Copiar resposta")} aria-label={tr("Copy response", "Copiar resposta")} onclick={() => void copyResponse(stripLumeHandoffTags(reply.activity.detail ?? "", false))}><LumeIcon name="copy" size={14} /></button>
+                    {#if session.nativeSessionId}
+                      <button type="button" title={tr("Save to note", "Salvar em nota")} aria-label={tr("Save response to note", "Salvar resposta em nota")} onclick={() => void saveToNote(reply.activity, promptForEntry(reply))}><LumeIcon name="bookmark" size={14} /></button>
+                    {/if}
+                  </div>
+                {/snippet}
+              </MonitorEvent>
+            </div>
+          </div>
         {:else if item.kind === "interrupt" || item.kind === "compact" || item.kind === "connection" || item.kind === "model_change"}
           <div class="conversation-row agent-row">
             <span class="time-gutter"><time>{time(item.createdAt)}</time></span>
@@ -3687,6 +3707,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
         </div>
       {/if}
     {/each}
+    <MonitorStatus activities={session.activities} {language} />
     {#if (session.status === "running" && !waitingForSubagents) || nativeCompacting}
       <div class="agent-typing" in:slide={{ duration: motionDuration(260), easing: cubicOut }} out:slide={{ duration: motionDuration(160), easing: cubicOut }}>
         <ThinkingOrb

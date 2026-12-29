@@ -2908,18 +2908,30 @@ fn claude_transcript_activities(raw: &Value, session_id: &str) -> Vec<SessionAct
     let mut seen = HashSet::new();
     activities.retain(|activity| seen.insert(activity.id.clone()));
     prune_claude_transcript_activities(&mut activities);
+    // What Claude had in the background ends with it, and nothing is written about that until the chat is resumed.
+    if string(raw, "hook_event_name").as_deref() == Some("SessionEnd") {
+        for activity in &mut activities {
+            if matches!(activity.kind.as_str(), "shell" | MONITOR_KIND) && activity.status == "running" {
+                activity.status = "interrupted".into();
+            }
+        }
+    }
     activities
+}
+
+/// Not the conversation, nor the background work, whose end would never show once its start was left out.
+fn is_transient_claude_activity(activity: &SessionActivity) -> bool {
+    !matches!(activity.kind.as_str(), "prompt" | "message" | SUBAGENT_MESSAGE_KIND | "shell" | MONITOR_KIND | MONITOR_EVENT_KIND)
 }
 
 fn prune_claude_transcript_activities(activities: &mut Vec<SessionActivity>) {
     let transient_count = activities
         .iter()
-        .filter(|activity| !matches!(activity.kind.as_str(), "prompt" | "message" | SUBAGENT_MESSAGE_KIND))
+        .filter(|activity| is_transient_claude_activity(activity))
         .count();
     let mut remove = transient_count.saturating_sub(CLAUDE_TRANSCRIPT_TRANSIENT_LIMIT);
     activities.retain(|activity| {
-        let transient = !matches!(activity.kind.as_str(), "prompt" | "message" | SUBAGENT_MESSAGE_KIND);
-        if transient && remove > 0 {
+        if is_transient_claude_activity(activity) && remove > 0 {
             remove -= 1;
             false
         } else {
@@ -2974,7 +2986,7 @@ fn read_claude_transcript(path: &str, session_id: &str, activities: &mut Vec<Ses
             activities.push(activity);
             continue;
         }
-        shells.observe(&entry);
+        shells.observe(&entry, session_id);
         if let Some((activity, is_model)) = claude_setting_notice(&entry, session_id) {
             model_announced |= is_model;
             activities.push(activity);
@@ -3170,55 +3182,102 @@ fn claude_compaction_activity(entry: &Value, session_id: &str) -> Option<Session
     })
 }
 
-/// Background shells from a Claude transcript: the `Bash` call that asked for one (its command and description), the
-/// result that named its task id, and the `<task-notification>` that says how it ended.
+/// The watch an agent keeps in the background: its JSON detail has `expiresAt` (absent when it has no end) and `command`.
+pub(crate) const MONITOR_KIND: &str = "monitor";
+/// Something that watch reported. Its status is "running" while the watch goes on, or how it ended.
+pub(crate) const MONITOR_EVENT_KIND: &str = "monitor_event";
+
+/// What Claude started to run on its own.
+enum ClaudeTask {
+    Shell { command: String, description: Option<String> },
+    Monitor { command: String, description: String },
+}
+
+/// A task Claude has in the background, by its task id.
+struct ClaudeStartedTask {
+    id: String,
+    tool: String,
+    at: i64,
+    expires_at: Option<i64>,
+}
+
+/// The background work of a Claude transcript: the `Bash` or `Monitor` call that asked for it, the result that named its
+/// task id, and the `<task-notification>` that says what a monitor saw or how each one ended.
 #[derive(Default)]
 struct ClaudeShells {
-    requested: HashMap<String, (String, Option<String>)>,
-    started: Vec<(String, String, i64)>,
+    requested: HashMap<String, ClaudeTask>,
+    /// The `TaskStop` calls, with the task each one stops.
+    stops: HashMap<String, String>,
+    started: Vec<ClaudeStartedTask>,
     ended: HashMap<String, String>,
+    events: Vec<SessionActivity>,
 }
 
 impl ClaudeShells {
-    fn observe(&mut self, entry: &Value) {
+    fn observe(&mut self, entry: &Value, session_id: &str) {
         let blocks = entry.pointer("/message/content").and_then(Value::as_array);
         match string(entry, "type").as_deref() {
             Some("assistant") => {
-                for block in blocks.into_iter().flatten() {
-                    let input = block.get("input");
-                    if string(block, "type").as_deref() == Some("tool_use")
-                        && string(block, "name").as_deref() == Some("Bash")
-                        && input.and_then(|input| input.get("run_in_background")).and_then(Value::as_bool) == Some(true)
-                    {
-                        if let (Some(id), Some(command)) = (string(block, "id"), input.and_then(|input| string(input, "command"))) {
-                            let description = input.and_then(|input| string(input, "description")).filter(|text| !text.trim().is_empty());
-                            self.requested.insert(id, (command, description));
+                for block in blocks.into_iter().flatten().filter(|block| string(block, "type").as_deref() == Some("tool_use")) {
+                    let (Some(id), Some(input)) = (string(block, "id"), block.get("input")) else { continue };
+                    let command = string(input, "command");
+                    let description = string(input, "description").filter(|text| !text.trim().is_empty());
+                    match string(block, "name").as_deref() {
+                        Some("Bash") if input.get("run_in_background").and_then(Value::as_bool) == Some(true) => {
+                            if let Some(command) = command {
+                                self.requested.insert(id, ClaudeTask::Shell { command, description });
+                            }
                         }
+                        Some("Monitor") => {
+                            // It watches a command, or a WebSocket.
+                            let command = command.or_else(|| input.pointer("/ws/url").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+                            let description = description.unwrap_or_else(|| truncate(&command, 120));
+                            self.requested.insert(id, ClaudeTask::Monitor { command, description });
+                        }
+                        Some("TaskStop") => {
+                            if let Some(task) = string(input, "task_id") {
+                                self.stops.insert(id, task);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
             Some("user") => {
-                if let Some(task) = entry.pointer("/toolUseResult/backgroundTaskId").and_then(Value::as_str) {
-                    let tool = blocks.into_iter().flatten().find_map(|block| string(block, "tool_use_id"));
-                    let at = string(entry, "timestamp")
-                        .and_then(|timestamp| DateTime::parse_from_rfc3339(&timestamp).ok())
-                        .map(|timestamp| timestamp.timestamp_millis())
-                        .unwrap_or_else(now_millis);
-                    if let Some(tool) = tool {
-                        self.started.push((task.to_string(), tool, at));
+                let tool = blocks.into_iter().flatten().find_map(|block| string(block, "tool_use_id"));
+                if let Some(tool) = tool {
+                    let result = entry.get("toolUseResult");
+                    let field = |name: &str| result.and_then(|result| result.get(name));
+                    let monitor = matches!(self.requested.get(&tool), Some(ClaudeTask::Monitor { .. }));
+                    if let Some(task) = field(if monitor { "taskId" } else { "backgroundTaskId" }).and_then(Value::as_str) {
+                        let at = claude_entry_time(entry);
+                        let expires_at = field("timeoutMs")
+                            .and_then(Value::as_i64)
+                            .filter(|_| field("persistent").and_then(Value::as_bool) != Some(true))
+                            .map(|timeout| at.saturating_add(timeout));
+                        self.started.push(ClaudeStartedTask { id: task.to_string(), tool, at, expires_at });
+                    } else if let Some(task) = self.stops.remove(&tool) {
+                        // A refused stop answers with a text, not with an object.
+                        if result.is_some_and(Value::is_object) {
+                            self.ended.entry(task).or_insert_with(|| "stopped".into());
+                        }
                     }
                 }
-                let texts = match entry.pointer("/message/content") {
-                    Some(Value::String(text)) => vec![text.clone()],
-                    Some(Value::Array(blocks)) => blocks.iter().filter_map(|block| string(block, "text")).collect(),
-                    _ => Vec::new(),
-                };
-                for text in texts {
-                    for notice in text.split("<task-notification>").skip(1) {
-                        let field = |tag: &str| notice.split_once(&format!("<{tag}>")).and_then(|(_, rest)| rest.split_once(&format!("</{tag}>"))).map(|(value, _)| value.trim().to_string());
-                        if let (Some(task), Some(status)) = (field("task-id"), field("status")) {
-                            self.ended.insert(task, status);
+                match entry.pointer("/message/content") {
+                    Some(Value::String(text)) => self.notices(entry, text, session_id),
+                    Some(Value::Array(blocks)) => {
+                        for text in blocks.iter().filter_map(|block| string(block, "text")) {
+                            self.notices(entry, &text, session_id);
                         }
+                    }
+                    _ => {}
+                }
+            }
+            // The ones that come while Claude is working are handed over beside the tool results.
+            Some("attachment") => {
+                if let Some(text) = entry.pointer("/attachment/prompt").and_then(Value::as_str) {
+                    if entry.pointer("/attachment/type").and_then(Value::as_str) == Some("queued_command") {
+                        self.notices(entry, text, session_id);
                     }
                 }
             }
@@ -3226,31 +3285,94 @@ impl ClaudeShells {
         }
     }
 
+    fn notices(&mut self, entry: &Value, text: &str, session_id: &str) {
+        for (index, notice) in text.split("<task-notification>").skip(1).enumerate() {
+            let notice = notice.split("</task-notification>").next().unwrap_or(notice);
+            let field = |tag: &str| notice.split_once(&format!("<{tag}>")).and_then(|(_, rest)| rest.split_once(&format!("</{tag}>"))).map(|(value, _)| value.trim().to_string());
+            // One notice can name every task a closed session left behind.
+            let tasks = notice.split("<task-id>").skip(1).filter_map(|rest| rest.split_once("</task-id>")).map(|(id, _)| id.trim().to_string()).collect::<Vec<_>>();
+            let event = field("event").map(|text| unescape_tag_text(&text)).unwrap_or_default();
+            let status = field("status").or_else(|| event.starts_with("[Monitor expired").then(|| "expired".to_string()));
+            if let Some(status) = &status {
+                for task in &tasks {
+                    self.ended.insert(task.clone(), status.clone());
+                }
+            }
+            let summary = field("summary").unwrap_or_default();
+            let Some(name) = summary.strip_prefix("Monitor event: ").or_else(|| summary.strip_prefix("Monitor ")) else { continue };
+            let Some(task) = tasks.into_iter().next() else { continue };
+            let name = name.strip_prefix('"').and_then(|rest| rest.rsplit_once('"')).map_or(name, |(name, _)| name);
+            let entry_id = string(entry, "uuid").unwrap_or_else(|| claude_entry_time(entry).to_string());
+            self.events.push(SessionActivity {
+                id: format!("claude:{session_id}:monitor:{task}:event:{entry_id}:{index}"),
+                kind: MONITOR_EVENT_KIND.into(),
+                title: truncate(&unescape_tag_text(name), 200),
+                detail: (!event.is_empty()).then(|| truncate(&event, 4 * 1024)),
+                status: claude_task_status(status.as_deref()).into(),
+                created_at: claude_entry_time(entry),
+                files: Vec::new(),
+                attachments: Vec::new(),
+                append_detail: false,
+            });
+        }
+    }
+
     fn activities(self, session_id: &str) -> Vec<SessionActivity> {
-        self.started
+        let Self { requested, started, ended, events, .. } = self;
+        let mut activities = started
             .into_iter()
-            .filter_map(|(task, tool, at)| {
-                let (command, description) = self.requested.get(&tool)?.clone();
-                let status = match self.ended.get(&task).map(String::as_str) {
-                    None => "running",
-                    Some("completed") => "completed",
-                    Some("failed") => "failed",
-                    Some(_) => "interrupted",
+            .filter_map(|task| {
+                let (kind, prefix, title, detail) = match requested.get(&task.tool)? {
+                    ClaudeTask::Shell { command, description } => (
+                        "shell",
+                        "shell",
+                        description.clone().unwrap_or_else(|| truncate(command, 120)),
+                        truncate(command, 2 * 1024),
+                    ),
+                    ClaudeTask::Monitor { command, description } => (
+                        MONITOR_KIND,
+                        "monitor",
+                        description.clone(),
+                        serde_json::json!({ "expiresAt": task.expires_at, "command": truncate(command, 2 * 1024) }).to_string(),
+                    ),
                 };
                 Some(SessionActivity {
-                    id: format!("claude:{session_id}:shell:{task}"),
-                    kind: "shell".into(),
-                    title: description.unwrap_or_else(|| truncate(&command, 120)),
-                    detail: Some(truncate(&command, 2 * 1024)),
-                    status: status.into(),
-                    created_at: at,
+                    id: format!("claude:{session_id}:{prefix}:{}", task.id),
+                    kind: kind.into(),
+                    title,
+                    detail: Some(detail),
+                    status: claude_task_status(ended.get(&task.id).map(String::as_str)).into(),
+                    created_at: task.at,
                     files: Vec::new(),
                     attachments: Vec::new(),
                     append_detail: false,
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        activities.extend(events);
+        activities
     }
+}
+
+fn claude_task_status(status: Option<&str>) -> &'static str {
+    match status {
+        None => "running",
+        // A monitor that reached its time limit did all it was asked to.
+        Some("completed" | "expired") => "completed",
+        Some("failed") => "failed",
+        Some(_) => "interrupted",
+    }
+}
+
+fn claude_entry_time(entry: &Value) -> i64 {
+    string(entry, "timestamp")
+        .and_then(|timestamp| DateTime::parse_from_rfc3339(&timestamp).ok())
+        .map(|timestamp| timestamp.timestamp_millis())
+        .unwrap_or_else(now_millis)
+}
+
+fn unescape_tag_text(text: &str) -> String {
+    text.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 fn model_change_activity(id: String, detail: Value, created_at: i64) -> SessionActivity {
@@ -3667,7 +3789,7 @@ pub(crate) fn claude_peer_message(value: &str) -> Option<PeerMessage> {
         .and_then(|(_, rest)| rest.split_once('"'))
         .map(|(name, _)| name.trim())
         .filter(|name| !name.is_empty())
-        .map(|name| name.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"));
+        .map(unescape_tag_text);
     Some(PeerMessage { sender, text: body.trim().to_string() })
 }
 
@@ -4894,6 +5016,59 @@ mod tests {
             ("claude:s:shell:b2", "Run the Rust tests", "completed"),
             ("claude:s:shell:b3", "sleep 100", "interrupted"),
         ]);
+    }
+
+    #[test]
+    fn a_monitor_shows_what_it_watches_what_it_saw_and_its_end() {
+        let path = std::env::temp_dir().join(format!("lume-monitor-{}-{}.jsonl", std::process::id(), now_millis()));
+        let tool = |id: &str, name: &str, input: Value| json!({ "type": "assistant", "uuid": format!("u-{id}"), "timestamp": "2026-11-09T10:00:00.000Z", "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": name, "input": input }] } });
+        let result = |id: &str, value: Value| json!({ "type": "user", "uuid": format!("r-{id}"), "timestamp": "2026-11-09T10:00:01.000Z", "toolUseResult": value, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }] } });
+        let notice = |uuid: &str, body: &str| json!({ "type": "user", "uuid": uuid, "timestamp": "2026-11-09T10:05:00.000Z", "message": { "role": "user", "content": format!("<task-notification>\n{body}\n</task-notification>") } });
+        let watch = |id: &str, name: &str| tool(id, "Monitor", json!({ "command": "poll", "description": name, "timeout_ms": 60000 }));
+        let lines = [
+            watch("t1", "release \"1.1.3\" jobs"),
+            result("t1", json!({ "taskId": "m1", "timeoutMs": 60000, "persistent": false })),
+            watch("t2", "deploy"),
+            result("t2", json!({ "taskId": "m2", "timeoutMs": 60000, "persistent": true })),
+            watch("t3", "logs"),
+            result("t3", json!({ "taskId": "m3", "timeoutMs": 60000, "persistent": false })),
+            watch("t4", "tests"),
+            result("t4", json!({ "taskId": "m4", "timeoutMs": 60000, "persistent": false })),
+            watch("t5", "kept"),
+            result("t5", json!({ "taskId": "m5", "timeoutMs": 60000, "persistent": false })),
+            notice("n1", "<task-id>m1</task-id>\n<summary>Monitor event: \"release \"1.1.3\" jobs\"</summary>\n<event>CI &lt;linux&gt;: success</event>"),
+            // While Claude works, it comes as an attachment.
+            json!({ "type": "attachment", "uuid": "n2", "timestamp": "2026-11-09T10:06:00.000Z", "attachment": { "type": "queued_command", "prompt": "<task-notification>\n<task-id>m1</task-id>\n<tool-use-id>t1</tool-use-id>\n<status>completed</status>\n<summary>Monitor \"release \"1.1.3\" jobs\" stream ended</summary>\n</task-notification>" } }),
+            notice("n3", "<task-id>m3</task-id>\n<summary>Monitor event: \"logs\"</summary>\n<event>[Monitor expired after 1m]</event>"),
+            tool("s1", "TaskStop", json!({ "task_id": "m4" })),
+            result("s1", json!({ "message": "Successfully stopped task: m4" })),
+            tool("s2", "TaskStop", json!({ "task_id": "m5" })),
+            result("s2", json!("Error: No task found with ID: m5")),
+        ];
+        std::fs::write(&path, lines.iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+        let hook = |name: &str| claude_transcript_activities(&json!({ "transcript_path": path.to_string_lossy(), "hook_event_name": name }), "s");
+        let activities = hook("Stop");
+        let ended = hook("SessionEnd");
+        std::fs::remove_file(&path).unwrap();
+        let of = |activities: &[SessionActivity], kind: &str| activities.iter().filter(|activity| activity.kind == kind).map(|activity| (activity.title.clone(), activity.detail.clone().unwrap_or_default(), activity.status.clone())).collect::<Vec<_>>();
+        let row = |title: &str, detail: &str, status: &str| (title.to_string(), detail.to_string(), status.to_string());
+        let kept = r#"{"expiresAt":1794218461000,"command":"poll"}"#;
+        let persistent = r#"{"expiresAt":null,"command":"poll"}"#;
+        let value = |detail: &str| serde_json::from_str::<Value>(detail).unwrap();
+        let monitors = of(&activities, MONITOR_KIND);
+        assert_eq!(monitors.iter().map(|(title, _, status)| (title.as_str(), status.as_str())).collect::<Vec<_>>(), [
+            ("release \"1.1.3\" jobs", "completed"), ("deploy", "running"), ("logs", "completed"), ("tests", "interrupted"), ("kept", "running"),
+        ]);
+        assert_eq!(value(&monitors[0].1), value(kept));
+        assert_eq!(value(&monitors[1].1), value(persistent));
+        assert_eq!(of(&activities, MONITOR_EVENT_KIND), [
+            row("release \"1.1.3\" jobs", "CI <linux>: success", "running"),
+            row("logs", "[Monitor expired after 1m]", "completed"),
+            row("release \"1.1.3\" jobs", "", "completed"),
+        ]);
+        assert!(activities.iter().any(|activity| activity.id == "claude:s:monitor:m1:event:n1:0"));
+        assert!(!activities.iter().any(|activity| activity.kind == "prompt"), "a notice is never something the person said");
+        assert!(of(&ended, MONITOR_KIND).iter().all(|(_, _, status)| status != "running"), "nothing it watched outlives Claude");
     }
 
     #[test]

@@ -3,7 +3,7 @@
   import { cubicOut } from "svelte/easing";
   import type { SessionActivity } from "$lib/domain";
   import type { HubSession } from "$lib/hubProtocol";
-  import { buildConversationEntries, buildConversationFeed, continuesSubagent, fileChangesForFinalResponses } from "$lib/sessionConversation";
+  import { buildConversationEntries, buildConversationFeed, continuesMonitor, continuesSubagent, fileChangesForFinalResponses, latestMonitorEvents } from "$lib/sessionConversation";
   import { groupFilesByFolder, normalizeFileChangePath, summarizeFileChanges } from "$lib/fileChanges";
   import FileFolder from "$lib/FileFolder.svelte";
   import { activityDisplayTitle, activityThinkingState, formatAgentDuration, isGenericAnalysisPlaceholder, sessionThinkingLabel } from "$lib/activityPresentation";
@@ -13,6 +13,8 @@
   import { cliNotice } from "$lib/cliNotices";
   import PeerMessageCard from "$lib/PeerMessageCard.svelte";
   import SubagentMessage from "$lib/SubagentMessage.svelte";
+  import MonitorEvent from "$lib/MonitorEvent.svelte";
+  import MonitorStatus from "$lib/MonitorStatus.svelte";
   import { renderWorkspaceMarkdownWithFileBadges } from "$lib/workspaceFileReferences.js";
   import { renderFileTypeIconHtml } from "$lib/fileTypeIcons";
   import { BoundedRenderCache } from "$lib/boundedRenderCache";
@@ -79,7 +81,8 @@
   const entries = $derived(session
     ? buildConversationEntries(session, chatActivities, (activity) => summarizeFileChanges(activity.detail ?? "", reportedFiles(activity), session.workingDirectory))
     : []);
-  const feed = $derived(buildConversationFeed(entries, { includeAnalysisInTrace: true, workingDirectory: session?.workingDirectory }));
+  const feed = $derived(buildConversationFeed(entries, { includeAnalysisInTrace: true, foldMonitorReplies: true, workingDirectory: session?.workingDirectory }));
+  const newestMonitorEvents = $derived(latestMonitorEvents(feed));
   const filesByResponse = $derived(fileChangesForFinalResponses(feed, session?.workingDirectory));
   const running = $derived(session?.status === "running");
   const activeTraceId = $derived.by(() => {
@@ -88,7 +91,7 @@
     const promptIndex = feed.findLastIndex((item) => item.kind === "entry" && item.entry.activity.kind === "prompt");
     return traceIndex >= promptIndex && traceIndex >= 0 ? feed[traceIndex].id : null;
   });
-  const thinkingActivity = $derived(chatActivities.findLast((item: SessionActivity) => !["subagent", "subagent_message", "subagent_report"].includes(item.kind)));
+  const thinkingActivity = $derived(chatActivities.findLast((item: SessionActivity) => !["subagent", "subagent_message", "subagent_report", "monitor", "monitor_event"].includes(item.kind)));
   const thinking = $derived(thinkingActivity ? activityThinkingState(thinkingActivity) : "breathing");
   const promptStartedAt = $derived.by(() => {
     const latestFinal = entries.reduce((latest, entry) => entry.isFinalResponse ? Math.max(latest, entry.activity.createdAt) : latest, 0);
@@ -297,6 +300,11 @@
                 <SubagentMessage {activity} sessionId={session.id} language={client.language} continued={continuesSubagent(feed[index - 1], item)}>
                   {#snippet body(text)}<div class="markdown-content">{@html render(entry.id, text)}</div>{/snippet}
                 </SubagentMessage>
+              {:else if activity.kind === "monitor_event"}
+                <MonitorEvent {activity} replies={entry.replies} language={client.language} latest={newestMonitorEvents.has(item.id)} continued={continuesMonitor(feed[index - 1], item)} time={time(activity.createdAt)}>
+                  {#snippet body(reply)}<div class="markdown-content">{@html render(reply.id, reply.activity.detail ?? "")}</div>{/snippet}
+                  {#snippet actions(reply)}<button class="copy-reply" type="button" aria-label={client.tr("Copy response", "Copiar resposta")} onclick={() => void copy(reply.activity.detail ?? "")}><LumeIcon name="copy" size={15} /></button>{/snippet}
+                </MonitorEvent>
               {:else if activity.kind === "interrupt"}
                 <ChatSeparatorNotice icon="stop" alert text={interruptNoticeText(activity.detail, (en: string, pt: string) => client.tr(en, pt))} />
               {:else if activity.kind === "model_change"}
@@ -319,6 +327,7 @@
               <span>{client.tr("Messages and activity will appear here in real time.", "Mensagens e atividades aparecem aqui em tempo real.")}</span>
             </div>
           {/each}
+          <MonitorStatus activities={session.activities ?? []} language={client.language} />
           {#if running}
             <div class="typing">
               <ThinkingOrb state={thinking} size={39} label={client.tr(`${sessionName(session)} is working`, `${sessionName(session)} está trabalhando`)} />
@@ -437,6 +446,7 @@
   .file-chip { min-height: 32px; padding: 4px 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--workspace-line); border-radius: 10px; color: var(--workspace-strong); background: var(--workspace-raised); font-size: 12.5px; }
   .response-footer { margin-top: 8px; display: flex; align-items: center; gap: 8px; color: var(--workspace-faint); font-size: 12px; }
   .response-footer span { flex: 1; }
+  .copy-reply { width: 40px; height: 40px; margin-left: -12px; display: grid; place-items: center; border: 0; border-radius: 10px; color: var(--workspace-muted); background: transparent; }
   .response-footer button { width: 40px; height: 40px; display: grid; place-items: center; border: 0; border-radius: 10px; color: var(--workspace-muted); background: transparent; }
   .changed-files { border: 1px solid var(--workspace-line); border-radius: 14px; background: var(--workspace-raised); }
   .changed-toggle { width: 100%; min-height: 44px; padding: 0 12px; display: flex; align-items: center; gap: 8px; border: 0; color: var(--workspace-strong); background: transparent; font-size: 13.5px; font-weight: 650; }

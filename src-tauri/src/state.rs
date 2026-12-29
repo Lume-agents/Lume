@@ -5148,6 +5148,8 @@ fn visible_work_activity_ids(activities: &[SessionActivity]) -> HashSet<String> 
         } else if activity.kind == "plan" && !has_plan {
             ids.insert(activity.id.clone());
             has_plan = true;
+        } else if activity.kind == crate::adapters::MONITOR_KIND && activity.status == "running" {
+            ids.insert(activity.id.clone());
         } else if activity.kind == "tool" {
             let title = activity.title.to_ascii_lowercase();
             if ["create_goal", "get_goal", "update_goal"]
@@ -5806,7 +5808,7 @@ fn turn_bounds_for_result(
             prev_floor.is_none_or(|floor| activity.created_at >= floor)
                 && !matches!(
                     activity.kind.as_str(),
-                    "queued_prompt" | "codex_queued_prompt" | "plan" | "plan_document" | "shell" | "warning"
+                    "queued_prompt" | "codex_queued_prompt" | "plan" | "plan_document" | "shell" | crate::adapters::MONITOR_KIND | "warning"
                 )
         })
         .map(|activity| activity.created_at)
@@ -6266,6 +6268,8 @@ fn summarize_turn_file_changes(
                         | "plan"
                         | "plan_document"
                         | "shell"
+                        | crate::adapters::MONITOR_KIND
+                        | crate::adapters::MONITOR_EVENT_KIND
                         | "warning"
                 )
         })

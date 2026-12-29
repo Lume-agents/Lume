@@ -14,7 +14,7 @@ registerHooks({
   },
 });
 
-const { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand } =
+const { buildConversationEntries, buildConversationFeed, continuesSubagent, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand } =
   await import("../src/lib/sessionConversation.ts");
 const { parsePeerMessage, peerMessageSummary } = await import("../src/lib/peerMessages.ts");
 
@@ -70,6 +70,32 @@ test("a message from another Claude session is never one of your prompts", () =>
   assert.deepEqual(parsePeerMessage('<cross-session-message from="uds:/x">oi'), { sender: "", text: "oi" });
   assert.deepEqual(parsePeerMessage('<cross-session-message from-name="a &amp; b">oi</cross-session-message>'), { sender: "a & b", text: "oi" });
   assert.equal(parsePeerMessage("<cross-session-messages>"), null);
+});
+
+test("what a subagent says is neither the person's nor the main agent's", () => {
+  const agent = "claude:s:subagent:a1";
+  const activities = [
+    activity("ask", "prompt", 10),
+    activity("claude:s:transcript:m:0", "message", 20, "I will ask for a review."),
+    activity(`${agent}:say:u1:0`, "subagent_message", 30, "Maybe the cookie.", { title: "Review the login" }),
+    activity(`${agent}:say:u2:0`, "subagent_message", 40, "It is the cookie.", { title: "Review the login" }),
+    activity("claude:s:subagent:b2:say:u3:0", "subagent_message", 50, "No tests here.", { title: "Look for tests" }),
+    activity(`${agent}:say:u4:0`, "subagent_message", 60, "The cookie expires too early.", { title: "Review the login" }),
+    // As a computer running an older Lume sends it.
+    activity("claude:s:prompt:70", "prompt", 70, '<agent-message from="a1">\n[Subagent hand-back] It says so. The report follows:\n  The cookie expires too early.\n</agent-message>'),
+  ];
+  const entries = entriesFor(activities);
+  const feed = buildConversationFeed(entries);
+  assert.deepEqual(feed.map((item) => [item.entry.activity.kind, item.entry.activity.detail]), [
+    ["prompt", "ask"],
+    ["message", "I will ask for a review."],
+    ["subagent_message", "Maybe the cookie."],
+    ["subagent_message", "It is the cookie."],
+    ["subagent_message", "No tests here."],
+    ["subagent_report", "The cookie expires too early."],
+  ], "its last words are the report's, shown once");
+  assert.deepEqual(feed.map((item, index) => continuesSubagent(feed[index - 1], item)), [false, false, false, true, false, false]);
+  assert.ok(feed.every((item) => !item.entry.isFinalResponse || item.entry.activity.kind === "message"));
 });
 
 test("messages interrupt tool groups in the provider's timeline", () => {

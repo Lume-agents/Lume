@@ -4,7 +4,7 @@ import type { FileChangeSummary } from "$lib/fileChanges";
 import { addFileChanges, isSeparateEdit, mergeFileChanges, normalizeFileChangePath, summarizeFileChanges } from "$lib/fileChanges";
 import { cleanPromptTransport, isSyntheticPromptText, promptTextKey, sameAttachment } from "$lib/chatAttachments";
 import { activityCategory, isHiddenAgentActivity, isPresentableTraceActivity } from "$lib/activityPresentation";
-import { asPeerMessage } from "$lib/peerMessages";
+import { asPeerMessage, SUBAGENT_MESSAGE_KIND, SUBAGENT_REPORT_KIND, subagentOf } from "$lib/peerMessages";
 import { latestResponseText, sameResponseText } from "$lib/responseDedup.js";
 
 export type ConversationEntry = {
@@ -133,6 +133,7 @@ export function buildConversationEntries(
     .filter((activity) => activity.kind !== "prompt" || !isSyntheticPromptText(activity.detail))
     .sort((left, right) => left.createdAt - right.createdAt));
   const supersededNotices = supersededNoticeIds(sortedActivities);
+  const reports = sortedActivities.filter((activity) => activity.kind === SUBAGENT_REPORT_KIND);
   const uniquePrompts: SessionActivity[] = [];
   let messageSinceLastPrompt = false;
   for (const activity of sortedActivities) {
@@ -182,6 +183,8 @@ export function buildConversationEntries(
     // A background shell is listed with the session's environments; its command already shows as a tool event.
     if (["queued_prompt", "codex_queued_prompt", "plan", "plan_document", "shell"].includes(activity.kind)) continue;
     if (activity.kind === "message" && (isResumeFiller(activity.detail) || supersededNotices.has(activity.id))) continue;
+    // The last thing a subagent says is often its report word for word: the report's card has it.
+    if (activity.kind === SUBAGENT_MESSAGE_KIND && reports.some((report) => subagentOf(report) === subagentOf(activity) && sameResponseText(report.detail, activity.detail))) continue;
     if (activity.kind === "prompt") {
       let duplicateIndex = -1;
       for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -482,6 +485,13 @@ export function buildConversationFeed(
     finalResponse = feedEntry.isFinalResponse ? feedEntry : null;
   }
   return feed;
+}
+
+/** Whether a subagent's message follows another of the same subagent, with nothing between them. */
+export function continuesSubagent(previous: ConversationTimelineItem | undefined, item: ConversationTimelineItem): boolean {
+  return previous?.kind === "entry" && item.kind === "entry"
+    && previous.entry.activity.kind === SUBAGENT_MESSAGE_KIND && item.entry.activity.kind === SUBAGENT_MESSAGE_KIND
+    && subagentOf(previous.entry.activity) === subagentOf(item.entry.activity);
 }
 
 export function fileChangesForFinalResponses(

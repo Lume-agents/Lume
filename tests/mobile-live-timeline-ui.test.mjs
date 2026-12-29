@@ -39,8 +39,8 @@ function fixture() {
   window.__fullReads = 0;
   window.__emit = (event, payload) => (listeners[event] ?? []).forEach((listener) => listener(JSON.parse(JSON.stringify(payload))));
   window.__open = () => window.__emit("sessionSnapshot", { isPrimary: true, revision, sequence: 1, cached: false, snapshot });
-  window.__step = ([id, kind, title, detail, seconds, files], { lost = false } = {}) => {
-    const item = step(id, kind, title, detail, seconds, files);
+  window.__step = ([id, kind, title, detail, seconds, files], { lost = false, ...change } = {}) => {
+    const item = { ...step(id, kind, title, detail, seconds, files), ...change };
     const [first, second] = snapshot.sessions;
     const activities = [...first.activities.filter((activity) => activity.id !== id), item];
     snapshot = { ...snapshot, sessions: [{ ...first, activities }, second] };
@@ -92,6 +92,33 @@ await onMobilePage({ name: "timeline", harness, fixture }, async ({ evaluate, wa
   await shows(["Arrume a barra", "steps", "Vou ler o componente.", "steps", "Achei a causa.", "steps", "Corrigi a barra.", "Testando.", "Pronto."]);
   assert.equal(await evaluate("window.__fullReads"), 1);
   await screenshot("timeline");
+
+  // A message that waits for the running one is over the composer, not in the conversation, until its turn comes.
+  const conversation = await evaluate(messages);
+  await evaluate("window.__step(['claude:one:subagent:a1:say:1', 'subagent_message', 'Revisar o login', 'O cookie vence cedo demais.', 8.02])");
+  await evaluate("window.__step(['claude:one:subagent:a1:report:2', 'subagent_report', 'Inspetor simulado S-03, rodada 1', '**Resultado:** o cookie vence cedo.', 8.03])");
+  await wait("document.querySelectorAll('.subagent-message').length === 2");
+  assert.equal(await evaluate("document.querySelector('.subagent-message .head').innerText.replace(/\\s+/g, ' ').trim()"), "Subagente Revisar o login");
+  assert.equal(await evaluate("Boolean(document.querySelector('.user .subagent-message, .user-message .subagent-message'))"), false);
+  assert.ok(await evaluate("[...document.querySelectorAll('.subagent-message strong > span')].every((name) => name.scrollWidth <= name.clientWidth)"), "a long name is not cut on a phone");
+  await screenshot("subagents");
+  const queue = "(document.querySelector('.queue')?.innerText ?? '').replace(/\\s+/g, ' ').trim()";
+  const tidy = "document.documentElement.scrollWidth <= innerWidth && document.querySelector('.composer').getBoundingClientRect().bottom <= innerHeight + 1";
+  await evaluate("window.__step(['next', 'queued_prompt', 'Queued prompt', 'Depois rode os testes', 8.1], { status: 'waiting', attachments: [{ name: 'tela-do-erro.log', mimeType: 'text/plain' }] })");
+  await wait(`${queue} === '1 Próxima na fila Depois rode os testes tela-do-erro.log'`);
+  await evaluate("window.__step(['later', 'queued_prompt', 'Queued prompt', 'E por fim escreva o resumo das mudanças, com uma linha para cada arquivo que mudou e o motivo de cada uma. '.repeat(3), 8.15], { status: 'waiting' })");
+  await wait(`${queue}.startsWith('2 Na fila Depois rode os testes')`);
+  assert.deepEqual(await evaluate(messages), conversation);
+  assert.equal(await evaluate(`${queue}.includes('resumo')`), false, "closed, only the next one shows");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await screenshot("queue");
+  await evaluate("document.querySelector('.queue button').click()");
+  await wait(`${queue}.includes('1 Depois rode os testes') && ${queue}.includes('2 E por fim escreva o resumo')`);
+  assert.equal(await evaluate(tidy), true);
+  await screenshot("queue-open");
+  await evaluate("window.__step(['next', 'prompt', '', 'Depois rode os testes', 8.1]); window.__step(['later', 'queued_prompt', 'Queued prompt', 'E por fim', 8.15], { status: 'failed' })");
+  await wait("!document.querySelector('.queue')");
+  await wait(`${messages}.at(-1) === 'Depois rode os testes'`);
 
   // What the CLI says by itself is a notice, not an answer.
   await evaluate("window.__step(['limit', 'message', '', \"You've hit your 5-hour limit · resets 3:30pm (America/Sao_Paulo)\", 8.2]); window.__step(['few', 'message', '', 'Not enough messages to compact.', 8.4]); window.__step(['failed', 'message', '', \"Error during compaction: You've hit your 5-hour limit · resets 3:30pm (America/Sao_Paulo)\", 8.6])");

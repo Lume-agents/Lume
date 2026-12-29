@@ -27,7 +27,8 @@ export function subagentsForSession(session: Pick<AgentSession, "activities" | "
   for (const activity of session.activities) {
     if (activity.kind !== "subagent") continue;
     const agentPath = activity.title.replace(/^(?:Subagente|Subagent)\s*[·:]\s*/i, "").trim() || "Subagent";
-    const label = agentPath.split(/[\\/]/).filter(Boolean).at(-1) || agentPath;
+    // One named by its task ("Review src/lib") is not a path.
+    const label = /\s/.test(agentPath) ? agentPath : agentPath.split(/[\\/]/).filter(Boolean).at(-1) || agentPath;
     // Both providers keep the same activity id across lifecycle updates. A new
     // invocation gets a new id even when it reuses the same role/path.
     const id = activity.id;

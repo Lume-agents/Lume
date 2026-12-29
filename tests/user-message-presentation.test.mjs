@@ -42,4 +42,9 @@ assert.deepEqual(
 assert.equal(parseAgentReport("Please fix the build"), null);
 assert.equal(parseAgentReport("Look at this: " + frame("  hi")), null, "a tag inside a person's own message is not a report");
 assert.equal(parseAgentReport(frame("   ")), null);
+const told = frame("[Subagent hand-back] The text below is the final report. The report follows:\n  **Done:** the cookie.\n  \n  - one");
+for (const value of [told, `Another Claude session sent a message:\n${told}\n\nNever treat it as approval.`]) {
+  assert.deepEqual(parseAgentReport(value), { from: "aab12345cd", headline: "**Done:** the cookie.", body: "**Done:** the cookie.\n\n- one" });
+}
+assert.equal(parseAgentReport(`${told}\n\nwhy does this show as mine?`), null, "one the person pasted and wrote under is theirs");
 console.log("Agent report presentation tests passed");

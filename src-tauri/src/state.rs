@@ -4848,7 +4848,7 @@ fn remember_activity(session: &mut AgentSession, mut activity: SessionActivity) 
         }
     }
     // Claude reports what another session sent through its hook and, when it was idle, in the transcript too.
-    if activity.kind == crate::adapters::PEER_MESSAGE_KIND
+    if matches!(activity.kind.as_str(), crate::adapters::PEER_MESSAGE_KIND | crate::adapters::SUBAGENT_REPORT_KIND)
         && session.activities.iter().any(|existing| {
             existing.kind == activity.kind
                 && existing.id != activity.id
@@ -5676,7 +5676,7 @@ fn is_synthetic_prompt_text_for_duration(text: Option<&str>) -> bool {
     if crate::codex_sessions::is_injected_prompt_text(raw) {
         return true;
     }
-    if raw == "Tool loaded." || crate::adapters::claude_peer_message(raw).is_some() {
+    if raw == "Tool loaded." || crate::adapters::claude_peer_message(raw).is_some() || crate::adapters::claude_subagent_report(raw).is_some() {
         return true;
     }
     const PREFIXES: &[&str] = &[

@@ -1888,12 +1888,58 @@ fn find_claude_subagent_transcript(root: &Path, agent_id: &str) -> Option<PathBu
     None
 }
 
-fn claude_config_root() -> Option<PathBuf> {
+pub(crate) fn claude_config_root() -> Option<PathBuf> {
     env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
         env::var_os("HOME")
             .or_else(|| env::var_os("USERPROFILE"))
             .map(|home| PathBuf::from(home).join(".claude"))
     })
+}
+
+/// Which subagent wrote each message of a conversation, by the message's own id: the subagent's id and its name.
+pub(crate) fn claude_subagent_entries(projects: &Path, session_id: &str) -> HashMap<String, (String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        #[serde(rename = "type", default)]
+        kind: String,
+        #[serde(default)]
+        uuid: String,
+    }
+    let mut entries = HashMap::new();
+    if !safe_id(session_id) {
+        return entries;
+    }
+    let mut pending: Vec<(PathBuf, u8)> = fs::read_dir(projects)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|project| (project.path().join(session_id).join("subagents"), 0))
+        .collect();
+    while let Some((directory, depth)) = pending.pop() {
+        for path in fs::read_dir(&directory).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path()) {
+            if path.is_dir() {
+                if depth < 3 {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            let Some(agent_id) = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("agent-")?.strip_suffix(".jsonl")).map(str::to_string) else {
+                continue;
+            };
+            let Ok(file) = fs::File::open(&path) else {
+                continue;
+            };
+            let name = crate::adapters::claude_subagent_name(&path, &agent_id).unwrap_or_default();
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                if let Ok(Line { kind, uuid }) = serde_json::from_str(&line) {
+                    if kind == "assistant" && !uuid.is_empty() {
+                        entries.insert(uuid, (agent_id.clone(), name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    entries
 }
 
 fn safe_id(value: &str) -> bool {

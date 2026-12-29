@@ -28,7 +28,8 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import WorkspaceWorkBookmarks from "$lib/WorkspaceWorkBookmarks.svelte";
   import CollapsibleUserMessage from "$lib/CollapsibleUserMessage.svelte";
   import BrandIcon from "$lib/BrandIcon.svelte";
-  import LumeMascot from "$lib/LumeMascot.svelte";
+  import EffortMascot from "$lib/EffortMascot.svelte";
+  import { followMascotChoice, mascotChoice } from "$lib/mascotChoice.svelte";
   import EffortSlider from "$lib/EffortSlider.svelte";
   import { effortTone } from "$lib/effortMood";
   import LumeIcon from "$lib/LumeIcon.svelte";
@@ -48,6 +49,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import QuestionAnswerCard from "$lib/QuestionAnswerCard.svelte";
   import ShellTerminalPanel from "$lib/ShellTerminalPanel.svelte";
   import PeerMessageCard from "$lib/PeerMessageCard.svelte";
+  import SubagentMessage from "$lib/SubagentMessage.svelte";
   import UserCommandCard from "$lib/UserCommandCard.svelte";
   import { dismissShellRun, onShellRuns, runShellCommand, shellRunFor, type ShellRun } from "$lib/shellTerminals";
   import { isQuestionAnswerId } from "$lib/questionAnswers";
@@ -102,7 +104,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   import { renderWorkspaceMarkdownWithFileBadges } from "$lib/workspaceFileReferences.js";
   import { parentWaitingForSubagents, subagentsForSession } from "$lib/workspaceAgents";
   import { BoundedRenderCache } from "$lib/boundedRenderCache";
-  import { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand } from "$lib/sessionConversation";
+  import { buildConversationEntries, buildConversationFeed, continuesSubagent, fileChangesForFinalResponses, interleaveChatHandoffs, isCompactCommand } from "$lib/sessionConversation";
   import ChatHandoffCard from "$lib/ChatHandoffCard.svelte";
   import { cleanPromptTransport, stripLumeHandoffTags } from "$lib/chatAttachments";
   import {
@@ -818,7 +820,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
     );
     return traceIndex >= promptIndex && traceIndex >= 0 ? feed[traceIndex].id : null;
   });
-  const thinkingActivity = $derived(chatActivities.findLast((item) => item.kind !== "subagent"));
+  const thinkingActivity = $derived(chatActivities.findLast((item) => !["subagent", "subagent_message", "subagent_report"].includes(item.kind)));
   let typingLabel = $state<HTMLElement>();
   /** The light that crosses the text moves with the drawing beside it. */
   const shineLabel = (seconds: number) => { if (typingLabel) typingLabel.style.backgroundPositionX = `${-((seconds / 1.75) % 1) * 240}%`; };
@@ -1093,6 +1095,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   });
 
   onMount(() => {
+    followMascotChoice();
     try {
       const savedZoom = Number(localStorage.getItem(`lume-workspace-text-zoom-v1:${session.id}`));
       if (savedZoom >= textZoomMin && savedZoom <= textZoomMax) textZoom = savedZoom;
@@ -3472,7 +3475,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
         </div>
       </div>
     {/if}
-    {#each displayedFeed as feedItem (feedItem.id)}
+    {#each displayedFeed as feedItem, feedIndex (feedItem.id)}
       {#if feedItem.kind === "trace"}
         <div
           class="workspace-event-trace"
@@ -3629,6 +3632,15 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
               <PeerMessageCard activity={item} {language}>
                 {#snippet body(text)}<div class="markdown-content">{@html renderMarkdown(entry.id, text)}</div>{/snippet}
               </PeerMessageCard>
+            </div>
+          </div>
+        {:else if item.kind === "subagent_message" || item.kind === "subagent_report"}
+          <div class="conversation-row agent-row">
+            <span class="time-gutter"><time>{time(item.createdAt)}</time></span>
+            <div class="conversation-entry">
+              <SubagentMessage activity={item} sessionId={session.id} {language} continued={continuesSubagent(displayedFeed[feedIndex - 1], feedItem)}>
+                {#snippet body(text)}<div class="markdown-content">{@html renderMarkdown(entry.id, text)}</div>{/snippet}
+              </SubagentMessage>
             </div>
           </div>
         {:else if item.kind === "interrupt" || item.kind === "compact" || item.kind === "connection" || item.kind === "model_change"}
@@ -3853,7 +3865,7 @@ import { controlsDiffer, isFastServiceTier, type ControlsSnapshot } from "$lib/a
   {/if}
   <form bind:this={composerElement} data-tour="composer" bind:clientHeight={composerHeight} class:fresh={composerInIntroPosition} class:controls-open={controlsOpen} class:crossfade-out={composerTransition === "out"} class:crossfade-in={composerTransition === "in"} class:unavailable={!canCompose} class:drop-active={composerDropActive} class="composer" ondragover={handleComposerDragOver} ondragleave={handleComposerDragLeave} ondrop={handleComposerDrop} onpaste={(event) => void pasteAttachments(event)} onsubmit={(event) => { event.preventDefault(); void sendPrompt(); }}>
     {#if composerInIntroPosition}
-      <div class="composer-welcome" data-reading-area><LumeMascot status="idle" awake size={45} /><strong>{tr("Hello. What shall we work on?", "Olá. No que vamos trabalhar?")}</strong></div>
+      <div class="composer-welcome" data-reading-area><EffortMascot tier={1} variant={mascotChoice.variant} size={56} /><strong>{tr("Hello. What shall we work on?", "Olá. No que vamos trabalhar?")}</strong></div>
     {/if}
     {#if shellRun}
       {#key shellRun.id}

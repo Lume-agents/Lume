@@ -101,19 +101,22 @@ export type AgentReportSummary = {
   body: string;
 };
 
-const AGENT_REPORT = /^<agent-message from="([^"\n]{1,80})">\n([\s\S]*)\n<\/agent-message>$/;
-const AGENT_REPORT_LABEL = /^\[Subagent hand-back\]\s*/;
+const AGENT_REPORT = /^(<system-reminder\b[^>]*>\s*)?(Another Claude session sent a message[^\n]*\n\s*)?<agent-message from="([^"\n]{1,80})">\n([\s\S]*?)\n<\/agent-message>([\s\S]*)$/;
+const AGENT_REPORT_LABEL = /^\s*\[Subagent hand-back\]\s*(?:[^\n]*The report follows:[ \t]*\n)?/;
 
 /**
  * A subagent's hand-back is recorded with the user role, but it is model output and carries no user
- * authority. Only a message that is wholly that frame reads as a report, so a person who types the
- * tag inside a longer message still sees their own text.
+ * authority. Only that frame reads as a report, alone or between Claude Code's own notices, so a person
+ * who types the tag inside a longer message, or pastes one and writes under it, still sees their own text.
+ * Every line of the report is indented: the first closing tag that starts a line is the frame's.
  */
 export function parseAgentReport(text: string): AgentReportSummary | null {
   const match = AGENT_REPORT.exec(text.trim());
   if (!match) return null;
-  const body = match[2].split("\n").map((line) => line.replace(/^ {2}/, "")).join("\n").replace(AGENT_REPORT_LABEL, "").trim();
+  const introduced = Boolean(match[1] || match[2]);
+  if (!introduced && match[5].trim()) return null;
+  const body = match[4].replace(AGENT_REPORT_LABEL, "").split("\n").map((line) => line.replace(/^ {2}/, "")).join("\n").trim();
   if (!body) return null;
   const headline = body.split("\n").find((line) => line.trim())!.trim();
-  return { from: match[1], headline, body };
+  return { from: match[3], headline, body };
 }

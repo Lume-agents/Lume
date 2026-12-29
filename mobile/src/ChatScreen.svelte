@@ -3,7 +3,7 @@
   import { cubicOut } from "svelte/easing";
   import type { SessionActivity } from "$lib/domain";
   import type { HubSession } from "$lib/hubProtocol";
-  import { buildConversationEntries, buildConversationFeed, fileChangesForFinalResponses } from "$lib/sessionConversation";
+  import { buildConversationEntries, buildConversationFeed, continuesSubagent, fileChangesForFinalResponses } from "$lib/sessionConversation";
   import { groupFilesByFolder, normalizeFileChangePath, summarizeFileChanges } from "$lib/fileChanges";
   import FileFolder from "$lib/FileFolder.svelte";
   import { activityDisplayTitle, activityThinkingState, formatAgentDuration, isGenericAnalysisPlaceholder, sessionThinkingLabel } from "$lib/activityPresentation";
@@ -12,6 +12,7 @@
   import CliNoticeCard from "$lib/CliNoticeCard.svelte";
   import { cliNotice } from "$lib/cliNotices";
   import PeerMessageCard from "$lib/PeerMessageCard.svelte";
+  import SubagentMessage from "$lib/SubagentMessage.svelte";
   import { renderWorkspaceMarkdownWithFileBadges } from "$lib/workspaceFileReferences.js";
   import { renderFileTypeIconHtml } from "$lib/fileTypeIcons";
   import { BoundedRenderCache } from "$lib/boundedRenderCache";
@@ -87,7 +88,7 @@
     const promptIndex = feed.findLastIndex((item) => item.kind === "entry" && item.entry.activity.kind === "prompt");
     return traceIndex >= promptIndex && traceIndex >= 0 ? feed[traceIndex].id : null;
   });
-  const thinkingActivity = $derived(chatActivities.findLast((item: SessionActivity) => item.kind !== "subagent"));
+  const thinkingActivity = $derived(chatActivities.findLast((item: SessionActivity) => !["subagent", "subagent_message", "subagent_report"].includes(item.kind)));
   const thinking = $derived(thinkingActivity ? activityThinkingState(thinkingActivity) : "breathing");
   const promptStartedAt = $derived.by(() => {
     const latestFinal = entries.reduce((latest, entry) => entry.isFinalResponse ? Math.max(latest, entry.activity.createdAt) : latest, 0);
@@ -205,7 +206,7 @@
       <WorkspaceWorkBookmarks {session} language={client.language} top={10} bottom={10} />
       <div class="feed" bind:this={feedElement} onscroll={trackScroll} role="region" aria-label={client.tr("Conversation", "Conversa")}>
         <div class="feed-content">
-          {#each feed as item (item.id)}
+          {#each feed as item, index (item.id)}
             {#if item.kind === "trace"}
               <div class="trace" in:slide={{ duration: 170, easing: cubicOut }}>
                 <ActivityTraceGroup activities={item.entries.map((entry) => entry.activity)} active={item.id === activeTraceId} plain language={client.language} workingDirectory={session.workingDirectory} />
@@ -292,6 +293,10 @@
                 <PeerMessageCard {activity} language={client.language}>
                   {#snippet body(text)}<div class="markdown-content">{@html render(entry.id, text)}</div>{/snippet}
                 </PeerMessageCard>
+              {:else if activity.kind === "subagent_message" || activity.kind === "subagent_report"}
+                <SubagentMessage {activity} sessionId={session.id} language={client.language} continued={continuesSubagent(feed[index - 1], item)}>
+                  {#snippet body(text)}<div class="markdown-content">{@html render(entry.id, text)}</div>{/snippet}
+                </SubagentMessage>
               {:else if activity.kind === "interrupt"}
                 <ChatSeparatorNotice icon="stop" alert text={interruptNoticeText(activity.detail, (en: string, pt: string) => client.tr(en, pt))} />
               {:else if activity.kind === "model_change"}

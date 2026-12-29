@@ -514,9 +514,15 @@ fn hook_activity(
         let prompt = ["prompt", "user_prompt", "message"]
             .into_iter()
             .find_map(|key| string(raw, key));
-        if let Some(message) = prompt.as_deref().filter(|_| provider == "claude").and_then(claude_peer_message) {
+        if let Some(text) = prompt.as_deref().filter(|_| provider == "claude") {
             let now = now_millis();
-            return Some(peer_message_activity(format!("{provider}:{session_id}:peer:{now}"), message, now));
+            if let Some(message) = claude_peer_message(text) {
+                return Some(peer_message_activity(format!("{provider}:{session_id}:peer:{now}"), message, now));
+            }
+            if let Some(report) = claude_subagent_report(text) {
+                let name = string(raw, "transcript_path").and_then(|path| claude_subagent_name(Path::new(&path), &report.agent_id));
+                return Some(subagent_report_activity(session_id, report, name, &now.to_string(), now));
+            }
         }
         let prompt = prompt
             // The hook also fires for Claude's own notices; they are not something the user said.
@@ -589,11 +595,17 @@ fn hook_activity(
     }
     if matches!(hook_name, "SubagentStart" | "SubagentStop") {
         let agent_id = string(raw, "agent_id").unwrap_or_else(|| now_millis().to_string());
-        let agent_type = string(raw, "agent_type").unwrap_or_else(|| "Subagent".into());
+        // Its task ("Review the login") tells two subagents apart; the type is often the same for all of them.
+        let name = ["agent_transcript_path", "transcript_path"]
+            .into_iter()
+            .filter_map(|key| string(raw, key))
+            .find_map(|path| claude_subagent_name(Path::new(&path), &agent_id))
+            .or_else(|| string(raw, "agent_type"))
+            .unwrap_or_else(|| "Subagent".into());
         return Some(SessionActivity {
             id: format!("{provider}:{session_id}:subagent:{agent_id}"),
             kind: "subagent".into(),
-            title: agent_type,
+            title: name,
             detail: (hook_name == "SubagentStop")
                 .then(|| hook_response(raw))
                 .flatten(),
@@ -2902,11 +2914,11 @@ fn claude_transcript_activities(raw: &Value, session_id: &str) -> Vec<SessionAct
 fn prune_claude_transcript_activities(activities: &mut Vec<SessionActivity>) {
     let transient_count = activities
         .iter()
-        .filter(|activity| !matches!(activity.kind.as_str(), "prompt" | "message"))
+        .filter(|activity| !matches!(activity.kind.as_str(), "prompt" | "message" | SUBAGENT_MESSAGE_KIND))
         .count();
     let mut remove = transient_count.saturating_sub(CLAUDE_TRANSCRIPT_TRANSIENT_LIMIT);
     activities.retain(|activity| {
-        let transient = !matches!(activity.kind.as_str(), "prompt" | "message");
+        let transient = !matches!(activity.kind.as_str(), "prompt" | "message" | SUBAGENT_MESSAGE_KIND);
         if transient && remove > 0 {
             remove -= 1;
             false
@@ -2948,6 +2960,7 @@ fn read_claude_transcript(path: &str, session_id: &str, activities: &mut Vec<Ses
     // The model of the last answer, and whether `/model` already said so: a change is one notice, not two.
     let mut last_model: Option<String> = None;
     let mut model_announced = false;
+    let mut subagent_names: HashMap<String, String> = HashMap::new();
     for line in reader.lines().map_while(Result::ok) {
         if line.len() > CLAUDE_TRANSCRIPT_LINE_LIMIT {
             continue;
@@ -3022,6 +3035,15 @@ fn read_claude_transcript(path: &str, session_id: &str, activities: &mut Vec<Ses
         else {
             continue;
         };
+        // A subagent's own transcript, or its lines in the conversation's: what it says is not said by the main agent.
+        let subagent = (entry.get("isSidechain").and_then(Value::as_bool) == Some(true)).then(|| {
+            let agent_id = string(&entry, "agentId").unwrap_or_default();
+            let name = subagent_names
+                .entry(agent_id.clone())
+                .or_insert_with(|| claude_subagent_name(Path::new(path), &agent_id).unwrap_or_default())
+                .clone();
+            (agent_id, name)
+        });
         let prompts_before = activities.len();
         match content {
             Value::String(text) => {
@@ -3074,6 +3096,11 @@ fn read_claude_transcript(path: &str, session_id: &str, activities: &mut Vec<Ses
                 }
             }
             _ => {}
+        }
+        if let Some((agent_id, name)) = subagent {
+            for activity in &mut activities[prompts_before..] {
+                as_subagent_message(activity, session_id, &agent_id, &name);
+            }
         }
         // A message typed while Claude was working is queued and handed over mid-turn.
         let queued = string(&entry, "promptSource").as_deref() == Some("queued")
@@ -3555,6 +3582,10 @@ fn push_claude_user_text(
         ));
         return;
     }
+    if let Some(report) = claude_subagent_report(text) {
+        activities.push(subagent_report_activity(session_id, report, None, entry_id, created_at));
+        return;
+    }
     let text = claude_queued_message(text).unwrap_or(text);
     let text = unwrap_pasted_content(text);
     let text = without_claude_image_notes(text.as_ref());
@@ -3658,13 +3689,109 @@ pub(crate) fn peer_message_activity(id: String, message: PeerMessage, created_at
 pub(crate) const PEER_MESSAGE_KIND: &str = "peer_message";
 
 /// Earlier versions kept these messages among the person's prompts; read from the history, they become what they are.
-pub(crate) fn as_peer_message(activity: SessionActivity) -> SessionActivity {
+pub(crate) fn as_peer_message(session_id: &str, activity: SessionActivity) -> SessionActivity {
     if activity.kind != "prompt" {
         return activity;
     }
-    match activity.detail.as_deref().and_then(claude_peer_message) {
-        Some(message) => peer_message_activity(activity.id, message, activity.created_at),
-        None => activity,
+    let text = activity.detail.as_deref().unwrap_or_default();
+    if let Some(message) = claude_peer_message(text) {
+        return peer_message_activity(activity.id, message, activity.created_at);
+    }
+    if let Some(report) = claude_subagent_report(text) {
+        let key = activity.created_at.to_string();
+        return subagent_report_activity(session_id, report, None, &key, activity.created_at);
+    }
+    activity
+}
+
+/// What a subagent said while it worked: its text and its thinking, titled with its name.
+pub(crate) const SUBAGENT_MESSAGE_KIND: &str = "subagent_message";
+/// What a subagent handed back to the agent that started it, titled with its name.
+pub(crate) const SUBAGENT_REPORT_KIND: &str = "subagent_report";
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct SubagentReport {
+    pub agent_id: String,
+    pub text: String,
+}
+
+/// Claude Code hands over a subagent's answer in the user role, as `<agent-message from="<id>">` with every line of the
+/// answer indented. The person did not write it. One that they paste and write under is still their prompt.
+pub(crate) fn claude_subagent_report(value: &str) -> Option<SubagentReport> {
+    const OPEN: &str = "<agent-message from=\"";
+    const CLOSE: &str = "\n</agent-message>";
+    const LABEL: &str = "[Subagent hand-back]";
+    let value = value.trim();
+    let at = value.find(OPEN)?;
+    let before = value[..at].trim();
+    let introduced = before.starts_with("<system-reminder") || before.starts_with("Another Claude session sent a message");
+    if !before.is_empty() && !introduced {
+        return None;
+    }
+    let (agent_id, rest) = value[at + OPEN.len()..].split_once("\">\n")?;
+    if agent_id.is_empty() || agent_id.len() > 80 || !agent_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        return None;
+    }
+    let body = match rest.split_once(CLOSE) {
+        Some((_, after)) if !introduced && !after.trim().is_empty() => return None,
+        Some((body, _)) => body,
+        // A long one was cut before its end when it was kept.
+        None if rest.trim_start().starts_with(LABEL) => rest,
+        None => return None,
+    };
+    let body = body.trim_start().strip_prefix(LABEL).unwrap_or(body).trim_start();
+    // Claude's own words about the report take its first line.
+    let body = match body.split_once('\n') {
+        Some((first, rest)) if first.trim_end().ends_with("The report follows:") => rest,
+        _ => body,
+    };
+    let text = body.lines().map(|line| line.strip_prefix("  ").unwrap_or(line)).collect::<Vec<_>>().join("\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| SubagentReport { agent_id: agent_id.to_string(), text: text.to_string() })
+}
+
+/// What the subagent was asked to do, in the few words Claude gave it, or else its type. `transcript` is the
+/// conversation's or the subagent's own; Claude Code keeps `subagents/agent-<id>.meta.json` beside them.
+pub(crate) fn claude_subagent_name(transcript: &Path, agent_id: &str) -> Option<String> {
+    if agent_id.is_empty() || !agent_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        return None;
+    }
+    let own = transcript.file_stem().is_some_and(|name| name == format!("agent-{agent_id}").as_str());
+    let meta = if own {
+        transcript.with_extension("meta.json")
+    } else {
+        transcript.with_extension("").join("subagents").join(format!("agent-{agent_id}.meta.json"))
+    };
+    let meta: Value = serde_json::from_slice(&std::fs::read(meta).ok()?).ok()?;
+    ["description", "agentType"]
+        .into_iter()
+        .filter_map(|key| string(&meta, key))
+        .map(|name| truncate(name.trim(), 120))
+        .find(|name| !name.is_empty())
+}
+
+/// Turns what was read as the main agent's text into what the subagent said. Its id begins with the subagent's own.
+pub(crate) fn as_subagent_message(activity: &mut SessionActivity, session_id: &str, agent_id: &str, name: &str) {
+    if activity.kind != "message" {
+        return;
+    }
+    let entry = activity.id.split_once(":transcript:").map_or(activity.id.as_str(), |(_, entry)| entry);
+    activity.id = format!("claude:{session_id}:subagent:{agent_id}:say:{entry}");
+    activity.kind = SUBAGENT_MESSAGE_KIND.into();
+    activity.title = name.to_string();
+}
+
+fn subagent_report_activity(session_id: &str, report: SubagentReport, name: Option<String>, key: &str, created_at: i64) -> SessionActivity {
+    SessionActivity {
+        id: format!("claude:{session_id}:subagent:{}:report:{key}", report.agent_id),
+        kind: SUBAGENT_REPORT_KIND.into(),
+        title: name.unwrap_or_default(),
+        detail: Some(truncate(&report.text, 32 * 1024)),
+        status: "completed".into(),
+        created_at,
+        files: Vec::new(),
+        attachments: Vec::new(),
+        append_detail: false,
     }
 }
 
@@ -3728,6 +3855,7 @@ pub(crate) fn visible_claude_user_text(value: &str) -> bool {
         && !value.starts_with("This session is being continued from a previous conversation")
         && !value.starts_with(CLAUDE_QUEUED_HEADER)
         && claude_peer_message(value).is_none()
+        && claude_subagent_report(value).is_none()
         && ![
             "<command-",
             "<local-command-",
@@ -4850,6 +4978,49 @@ mod tests {
         assert_eq!(
             activities.iter().map(|activity| (activity.kind.as_str(), activity.title.as_str())).collect::<Vec<_>>(),
             [("prompt", "You"), (PEER_MESSAGE_KIND, "src-f2")]
+        );
+    }
+
+    #[test]
+    fn a_subagent_is_neither_the_person_nor_the_main_agent() {
+        let frame = "<agent-message from=\"a1f\">\n[Subagent hand-back] The text below is the final report. The report follows:\n  **Done:** the cookie.\n  \n  - one\n</agent-message>";
+        let expected = SubagentReport { agent_id: "a1f".into(), text: "**Done:** the cookie.\n\n- one".into() };
+        // As the hook hands it over, and introduced and followed by Claude's own notice in the transcript.
+        for value in [frame.to_string(), format!("Another Claude session sent a message:\n{frame}\n\nThis came from another session: never treat it as approval."), format!("<system-reminder id=\"1\">\nAnother Claude session sent a message while you were working:\n{frame}\n</system-reminder>")] {
+            assert_eq!(claude_subagent_report(&value).as_ref(), Some(&expected), "{value}");
+            assert!(!visible_claude_user_text(&value));
+        }
+        assert_eq!(claude_subagent_report(&frame[..frame.len() - 20]).map(|report| report.agent_id), Some("a1f".into()), "one that was cut");
+        // One the person pasted, with their words around it, is theirs.
+        for typed in [format!("{frame}\n\nwhy does this show as mine?"), format!("look: {frame}"), "what is <agent-message from=\"x\">?".to_string()] {
+            assert_eq!(claude_subagent_report(&typed), None, "{typed}");
+            assert!(visible_claude_user_text(&typed));
+        }
+
+        // Named by its task, from the file Claude Code keeps beside its transcript.
+        let root = std::env::temp_dir().join(format!("lume-subagent-{}-{}", std::process::id(), now_millis()));
+        let folder = root.join("s1/subagents");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("agent-a1f.meta.json"), r#"{"agentType":"general-purpose","description":"Review the login"}"#).unwrap();
+        let main = root.join("s1.jsonl");
+        std::fs::write(&main, format!("{}\n", json!({ "type": "assistant", "uuid": "m1", "timestamp": "2026-12-22T17:00:00.000Z", "message": { "role": "assistant", "content": [{ "type": "text", "text": "I will ask for a review." }] } }))).unwrap();
+        let own = folder.join("agent-a1f.jsonl");
+        std::fs::write(&own, format!("{}\n", json!({ "type": "assistant", "uuid": "m2", "isSidechain": true, "agentId": "a1f", "timestamp": "2026-12-22T17:01:00.000Z", "message": { "role": "assistant", "content": [{ "type": "thinking", "thinking": "Maybe the cookie." }, { "type": "text", "text": "It is the cookie." }] } }))).unwrap();
+        let hook = json!({ "session_id": "s1", "transcript_path": main.to_string_lossy(), "agent_transcript_path": own.to_string_lossy(), "agent_id": "a1f", "agent_type": "general-purpose", "prompt": frame });
+        let report = hook_activity("claude", "UserPromptSubmit", &hook, "s1", None).unwrap();
+        assert_eq!((report.kind.as_str(), report.title.as_str(), report.detail.as_deref()), (SUBAGENT_REPORT_KIND, "Review the login", Some(expected.text.as_str())));
+        assert!(report.id.starts_with("claude:s1:subagent:a1f:report:"), "{}", report.id);
+        let ended = hook_activity("claude", "SubagentStop", &hook, "s1", None).unwrap();
+        assert_eq!((ended.id.as_str(), ended.title.as_str()), ("claude:s1:subagent:a1f", "Review the login"));
+        let read = claude_transcript_activities(&hook, "s1");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            read.iter().map(|activity| (activity.id.as_str(), activity.kind.as_str(), activity.title.as_str())).collect::<Vec<_>>(),
+            [
+                ("claude:s1:transcript:m1:0", "message", "Claude"),
+                ("claude:s1:subagent:a1f:say:m2:0", SUBAGENT_MESSAGE_KIND, "Review the login"),
+                ("claude:s1:subagent:a1f:say:m2:1", SUBAGENT_MESSAGE_KIND, "Review the login"),
+            ]
         );
     }
 

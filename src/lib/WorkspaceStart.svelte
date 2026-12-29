@@ -5,7 +5,8 @@
   import type { IntegrationStatus } from "$lib/domain";
   import type { Language } from "$lib/i18n";
   import LumeIcon from "$lib/LumeIcon.svelte";
-  import LumeMascot from "$lib/LumeMascot.svelte";
+  import EffortMascot from "$lib/EffortMascot.svelte";
+  import { followMascotChoice, mascotChoice } from "$lib/mascotChoice.svelte";
 
   type Agent = IntegrationStatus["kind"];
 
@@ -23,6 +24,8 @@
     onpalette: () => void;
   } = $props();
 
+  followMascotChoice();
+
   const tr = (english: string, portuguese: string) => (language === "pt-BR" ? portuguese : english);
   const agents = $derived(integrations?.filter(({ installed, canLaunch }) => installed && canLaunch) ?? []);
   const hour = new Date().getHours();
@@ -34,7 +37,7 @@
 <div class="workspace-start">
   <div class="start-page" data-reading-area>
     <header in:fly={arrive(0)}>
-      {#if !scenic}<LumeMascot status="idle" awake size={64} />{/if}
+      {#if !scenic}<EffortMascot tier={1} variant={mascotChoice.variant} size={76} />{/if}
       <h2>{greeting}. {tr("What shall we work on?", "No que vamos trabalhar?")}</h2>
       <p>{agents.length || !integrations
         ? tr("Pick an agent and the project folder. The chat opens here.", "Escolha um agente e a pasta do projeto. O chat abre aqui.")

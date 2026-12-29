@@ -9,7 +9,7 @@
   import { splitLinks } from "$lib/links";
   import { defaultComposerTriggers } from "$lib/composerTriggers";
   import { tokenizeInlineMessageMentions, type KnownMessageChat } from "$lib/richPromptModel";
-  import { parseAgentReport, parseChatHandoffPrompt, parseWorkflowPrompt, userMessagePresentation } from "$lib/userMessagePresentation";
+  import { parseChatHandoffPrompt, parseWorkflowPrompt, userMessagePresentation } from "$lib/userMessagePresentation";
 
   /** The webview does not follow links on its own, so the system browser opens them. */
   function openLink(event: MouseEvent, href: string) {
@@ -130,7 +130,6 @@
   .workflow-heading { display: flex; align-items: center; gap: 7px; color: var(--user-message-text, inherit); font-size: .9em; }
   .workflow-mark { width: 22px; height: 22px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 7px; color: var(--user-message-accent, var(--workspace-accent)); background: color-mix(in srgb, var(--user-message-accent, var(--workspace-accent)) 14%, transparent); }
   .workflow-objective { max-width: 100%; margin: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; color: var(--user-message-muted, var(--workspace-muted)); line-height: 1.5; overflow-wrap: anywhere; }
-  .agent-report-note { color: var(--user-message-muted, var(--workspace-muted)); font-size: .74em; }
   .workflow-prompt { max-height: 260px; padding: 8px 10px; overflow: auto; border-radius: 8px; background: color-mix(in srgb, currentColor 6%, transparent); font-size: .85em; }
   .chat-handoff-instruction { -webkit-line-clamp: 6; line-clamp: 6; white-space: pre-wrap; color: var(--user-message-text, inherit); }
   .chat-handoff-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }

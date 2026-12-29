@@ -93,6 +93,29 @@ await onPage({
   await wait("document.querySelector('.peer-message .body strong')?.textContent === 'só o total'");
   await screenshot("peer-message");
 
+  // What subagents say has their face and name, apart from the agent's; what they hand back is a closed card.
+  await evaluate(`(() => {
+    const { sessions, emit } = window.__fixture;
+    const say = (id, kind, title, detail) => ({ id: "claude:n:subagent:" + id, kind, title, detail, status: "completed", createdAt: Date.now() + sessions[0].activities.length, files: [], attachments: [] });
+    window.__before = sessions[0].activities;
+    sessions[0].activities = [...sessions[0].activities];
+    for (const item of [["a1:say:1", "subagent_message", "Revisar o login", "Vou abrir o formulário e ver o **cookie**."], ["a1:say:2", "subagent_message", "Revisar o login", "O cookie vence cedo demais. ".repeat(40)], ["b2:say:1", "subagent_message", "Procurar testes do carrinho", "Não há testes do carrinho."], ["a1:report:3", "subagent_report", "Revisar o login", "**Resultado:** o cookie vence cedo.\\n\\n- Mudar para 30 dias"]]) sessions[0].activities.push(say(...item));
+    sessions[0].updatedAt++;
+    emit("lume://sessions-changed", {});
+  })()`);
+  await wait("document.querySelectorAll('.subagent-message').length === 4");
+  assert.equal(await evaluate("document.querySelectorAll('.user-row').length"), 1);
+  assert.equal(await evaluate("Boolean(document.querySelector('.subagent-message .response-footer, .user-row .subagent-message'))"), false);
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.subagent-message')].map((card) => card.querySelector('.head')?.innerText.replace(/\\s+/g, ' ').trim() ?? null)"), [
+    "Subagente Revisar o login", null, "Subagente Procurar testes do carrinho", "Relatório do subagente Revisar o login Resultado: o cookie vence cedo.",
+  ]);
+  await screenshot("subagents");
+  await evaluate("document.querySelector('.subagent-message .more').click(); document.querySelector('.subagent-message.report button').click()");
+  await wait("document.querySelector('.subagent-message.report li')?.textContent === 'Mudar para 30 dias' && !document.querySelector('.subagent-message .clamped')");
+  await screenshot("subagents-open");
+  await evaluate("window.__fixture.sessions[0].activities = window.__before; window.__fixture.sessions[0].updatedAt++; window.__fixture.emit('lume://sessions-changed', {})");
+  await wait("!document.querySelector('.subagent-message')");
+
   // Floating panels are loose cards: none touches the chat, and closed ones leave no empty strip beside it.
   const gap = (panel) => evaluate(`document.querySelector(".${panel}").getBoundingClientRect().left - document.querySelector(".workbench").getBoundingClientRect().right`);
   const stageLeft = () => evaluate("Math.round(document.querySelector('.workspace-stage').getBoundingClientRect().right - document.querySelector('.workbench').getBoundingClientRect().right)");

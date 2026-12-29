@@ -158,7 +158,7 @@ export function sessionThinkingLabel(session: Pick<AgentSession, "status" | "act
 
 export function isPresentableTraceActivity(activity: SessionActivity): boolean {
   if (isUsageLimitActivity(activity)) return false;
-  if (["prompt", "message", "analysis", "interrupt", "compact", "connection", "model_change", "shell", "user_command", "peer_message", "queued_prompt", "codex_queued_prompt", "plan", "plan_document", "warning"].includes(activity.kind)) return false;
+  if (["prompt", "message", "analysis", "interrupt", "compact", "connection", "model_change", "shell", "user_command", "peer_message", "subagent_message", "subagent_report", "queued_prompt", "codex_queued_prompt", "plan", "plan_document", "warning"].includes(activity.kind)) return false;
   const title = normalizedToolTitle(activity.title).toLowerCase();
   return !/^(?:create_goal|get_goal|update_goal|update_plan)$/.test(title);
 }
@@ -236,7 +236,9 @@ export function activityDisplayTitle(activity: SessionActivity, language: Langua
   }
   if (activity.kind === "subagent") {
     // "Subagent · /root/Reviewer" names the agent by its path; the last part is its name.
-    const name = normalizedToolTitle(activity.title).replace(/^(?:Subagente|Subagent)\s*[·:]\s*/i, "").split(/[\\/]/).filter(Boolean).at(-1);
+    // One named by its task ("Review src/lib") is not a path.
+    const full = normalizedToolTitle(activity.title).replace(/^(?:Subagente|Subagent)\s*[·:]\s*/i, "");
+    const name = /\s/.test(full) ? full : full.split(/[\\/]/).filter(Boolean).at(-1);
     return pt ? `Subagente ${name || ""}`.trim() : `Subagent ${name || ""}`.trim();
   }
   if (category === "skill") {

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use rusqlite::{params, Connection};
 
@@ -282,38 +282,95 @@ impl Store {
 
         let store = Self { connection };
         store.reclassify_peer_messages()?;
+        // Unit tests never read the user's own Claude folder.
+        if let Some(root) = crate::integrations::claude_config_root().filter(|_| !cfg!(test)) {
+            if let Err(error) = store.reclassify_subagent_messages(&root.join("projects")) {
+                eprintln!("What subagents said stays among the agent's messages for now: {error}");
+            }
+        }
         Ok(store)
     }
 
-    /// What other Claude sessions sent was once kept among the person's prompts; it becomes what it is, so the
-    /// prompt index and the search stop listing it as something they wrote.
+    /// What other Claude sessions and subagents sent was once kept among the person's prompts; it becomes what it is, so
+    /// the prompt index and the search stop listing it as something they wrote.
     fn reclassify_peer_messages(&self) -> Result<(), String> {
+        let rows = self.activities_where(
+            "(payload LIKE '%<cross-session-message%' OR payload LIKE '%<agent-message from=%') AND json_extract(payload, '$.kind') = 'prompt'",
+        )?;
+        for (row, thread_key, activity) in rows {
+            let session_id = thread_key.split_once(':').map_or("", |(_, id)| id);
+            let activity = crate::adapters::as_peer_message(session_id, activity);
+            if activity.kind != "prompt" {
+                self.replace_activity(row, &activity)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What Claude's subagents said was once kept as if the main agent had said it. Their own transcripts, while Claude
+    /// still has them, tell which messages were theirs. Done once per database.
+    fn reclassify_subagent_messages(&self, projects: &Path) -> Result<(), String> {
+        const DONE: i64 = 1;
+        let version = self.connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).map_err(|error| error.to_string())?;
+        if version >= DONE {
+            return Ok(());
+        }
+        let mut said_by: HashMap<String, HashMap<String, (String, String)>> = HashMap::new();
+        for (_, thread_key, _) in self.activities_where("thread_key LIKE 'claude_code:%' AND json_extract(payload, '$.kind') = 'subagent'")? {
+            said_by.entry(thread_key.clone()).or_insert_with(|| {
+                let session_id = thread_key.split_once(':').map_or("", |(_, id)| id);
+                crate::integrations::claude_subagent_entries(projects, session_id)
+            });
+        }
+        said_by.retain(|_, entries| !entries.is_empty());
+        if !said_by.is_empty() {
+            let rows = self.activities_where("thread_key LIKE 'claude_code:%' AND json_extract(payload, '$.kind') IN ('message', 'subagent', 'subagent_report')")?;
+            for (row, thread_key, mut activity) in rows {
+                let Some(entries) = said_by.get(&thread_key) else {
+                    continue;
+                };
+                let session_id = thread_key.split_once(':').map_or("", |(_, id)| id);
+                if activity.kind == "message" {
+                    let entry = activity.id.split_once(":transcript:").and_then(|(_, entry)| entry.split(':').next());
+                    let Some((agent_id, name)) = entry.and_then(|entry| entries.get(entry)) else {
+                        continue;
+                    };
+                    crate::adapters::as_subagent_message(&mut activity, session_id, agent_id, name);
+                } else {
+                    let agent_id = activity.id.split_once(":subagent:").and_then(|(_, id)| id.split(':').next()).unwrap_or_default();
+                    let Some((_, name)) = entries.values().find(|(id, name)| id == agent_id && !name.is_empty()) else {
+                        continue;
+                    };
+                    activity.title = name.clone();
+                }
+                self.replace_activity(row, &activity)?;
+            }
+        }
+        self.connection.execute_batch(&format!("PRAGMA user_version = {DONE}")).map_err(|error| error.to_string())
+    }
+
+    fn activities_where(&self, condition: &str) -> Result<Vec<(i64, String, SessionActivity)>, String> {
         let rows = self
             .connection
-            .prepare(
-                "SELECT rowid, payload FROM conversation_activities
-                 WHERE payload LIKE '%<cross-session-message%' AND json_extract(payload, '$.kind') = 'prompt'",
-            )
+            .prepare(&format!("SELECT rowid, thread_key, payload FROM conversation_activities WHERE {condition}"))
             .and_then(|mut statement| {
                 statement
-                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
                     .collect::<Result<Vec<_>, _>>()
             })
             .map_err(|error| error.to_string())?;
-        for (row, payload) in rows {
-            let Ok(activity) = serde_json::from_str::<SessionActivity>(&payload) else {
-                continue;
-            };
-            let activity = crate::adapters::as_peer_message(activity);
-            if activity.kind == "prompt" {
-                continue;
-            }
-            let payload = serde_json::to_string(&activity).map_err(|error| error.to_string())?;
-            self.connection
-                .execute("UPDATE conversation_activities SET payload = ?1 WHERE rowid = ?2", params![payload, row])
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
+        Ok(rows
+            .into_iter()
+            .filter_map(|(row, thread_key, payload)| Some((row, thread_key, serde_json::from_str(&payload).ok()?)))
+            .collect())
+    }
+
+    fn replace_activity(&self, row: i64, activity: &SessionActivity) -> Result<(), String> {
+        let payload = serde_json::to_string(activity).map_err(|error| error.to_string())?;
+        self.connection
+            .execute("UPDATE OR REPLACE conversation_activities SET activity_id = ?1, payload = ?2 WHERE rowid = ?3", params![activity.id, payload, row])
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     pub fn load_sessions(&self) -> Result<Vec<AgentSession>, String> {
@@ -813,7 +870,7 @@ impl Store {
             // goes it becomes a prompt under another id, and a copy kept from before would come back as queued.
             || (activity.kind == "queued_prompt" && activity.status != "waiting")
             || (activity.kind == "message" && activity.status != "running")
-            || matches!(activity.kind.as_str(), "plan" | "plan_document" | "warning" | "compact" | "connection" | "model_change" | crate::adapters::PEER_MESSAGE_KIND)
+            || matches!(activity.kind.as_str(), "plan" | "plan_document" | "warning" | "compact" | "connection" | "model_change" | crate::adapters::PEER_MESSAGE_KIND | crate::adapters::SUBAGENT_MESSAGE_KIND | crate::adapters::SUBAGENT_REPORT_KIND)
             || (activity.kind == "tool"
                 && ["create_goal", "get_goal", "update_goal", "todo_write"]
                     .iter()
@@ -2595,6 +2652,45 @@ mod tests {
         assert_eq!(kept[1].1, "prompt", "a prompt that only mentions one is still the person's");
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn what_subagents_said_is_told_apart_from_the_main_agent_in_the_history() {
+        let root = std::env::temp_dir().join(format!("lume-said-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let folder = root.join("-home-me/chat-1/subagents");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("agent-a1.jsonl"), "{\"type\":\"user\",\"uuid\":\"asked\"}\n{\"type\":\"assistant\",\"uuid\":\"theirs\",\"isSidechain\":true}\n").unwrap();
+        std::fs::write(folder.join("agent-a1.meta.json"), r#"{"agentType":"general-purpose","description":"Review the login"}"#).unwrap();
+        let store = Store::open(Path::new(":memory:")).expect("database");
+        let add = |id: &str, kind: &str, title: &str, detail: &str| {
+            let activity = SessionActivity {
+                id: id.into(), kind: kind.into(), title: title.into(), detail: Some(detail.into()), status: "completed".into(),
+                created_at: 7, files: Vec::new(), attachments: Vec::new(), append_detail: false,
+            };
+            store.connection.execute(
+                "INSERT INTO conversation_activities(thread_key, activity_id, payload, created_at) VALUES ('claude_code:chat-1', ?1, ?2, 7)",
+                params![id, serde_json::to_string(&activity).unwrap()],
+            ).unwrap();
+        };
+        add("claude:chat-1:subagent:a1", "subagent", "general-purpose", "");
+        add("claude:chat-1:transcript:theirs:0", "message", "Claude", "I found the cause.");
+        add("claude:chat-1:transcript:mine:0", "message", "Claude", "I will ask for a review.");
+        add("claude:chat-1:prompt:7", "prompt", "Prompt enviado", "<agent-message from=\"a1\">\n[Subagent hand-back] It says so. The report follows:\n  It is the cookie.\n</agent-message>");
+        store.reclassify_peer_messages().unwrap();
+        store.reclassify_subagent_messages(&root).unwrap();
+        let mut kept = store.activities_where("1 = 1").unwrap().into_iter().map(|(_, _, activity)| (activity.id, activity.kind, activity.title, activity.detail.unwrap())).collect::<Vec<_>>();
+        kept.sort();
+        let row = |id: &str, kind: &str, title: &str, detail: &str| (id.to_string(), kind.to_string(), title.to_string(), detail.to_string());
+        assert_eq!(kept, [
+            row("claude:chat-1:subagent:a1", "subagent", "Review the login", ""),
+            row("claude:chat-1:subagent:a1:report:7", "subagent_report", "Review the login", "It is the cookie."),
+            row("claude:chat-1:subagent:a1:say:theirs:0", "subagent_message", "Review the login", "I found the cause."),
+            row("claude:chat-1:transcript:mine:0", "message", "Claude", "I will ask for a review."),
+        ]);
+        assert!(kept.iter().all(|(id, kind, title, _)| Store::is_archivable_conversation_activity(&SessionActivity {
+            id: id.clone(), kind: kind.clone(), title: title.clone(), detail: None, status: "completed".into(), created_at: 7, files: Vec::new(), attachments: Vec::new(), append_detail: false,
+        })), "all of them stay in the history");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -71,25 +71,42 @@ pub fn enabled() -> bool {
 /// How long a background task keeps the process from being closed as idle when its end never shows.
 const BACKGROUND_TASK_LIMIT: Duration = Duration::from_secs(3 * 60 * 60);
 
-/// The background tasks a line starts (`tool_use` with `run_in_background`) and the ones it reports
+/// How long `Monitor` watches when it is not told, and how much longer its last word may take.
+const MONITOR_DEFAULT_LIMIT: Duration = Duration::from_secs(5 * 60);
+const MONITOR_GRACE: Duration = Duration::from_secs(60);
+
+/// How long the task a tool call leaves in the background can last: a command with `run_in_background`, or a `Monitor`,
+/// which says its own limit. `None` for any other tool.
+fn background_limit(block: &Value) -> Option<Duration> {
+    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+        return None;
+    }
+    let input = |name: &str| block.pointer(&format!("/input/{name}"));
+    // Claude sometimes writes the flag as a text.
+    let on = |name: &str| input(name).is_some_and(|value| value.as_bool() == Some(true) || value.as_str() == Some("true"));
+    if on("run_in_background") {
+        return Some(BACKGROUND_TASK_LIMIT);
+    }
+    if block.get("name").and_then(Value::as_str) != Some("Monitor") {
+        return None;
+    }
+    if on("persistent") {
+        return Some(BACKGROUND_TASK_LIMIT);
+    }
+    let limit = input("timeout_ms").and_then(Value::as_u64).map_or(MONITOR_DEFAULT_LIMIT, Duration::from_millis);
+    Some((limit + MONITOR_GRACE).min(BACKGROUND_TASK_LIMIT))
+}
+
+/// The background tasks a line starts, with how long each can last, and the ones it reports
 /// as ended (a `<task-notification>` naming the tool use), by tool use id.
-fn background_changes(line: &str) -> (Vec<String>, Vec<String>) {
+fn background_changes(line: &str) -> (Vec<(String, Duration)>, Vec<String>) {
     let mut started = Vec::new();
     let mut finished = Vec::new();
-    if line.contains("run_in_background") {
+    if line.contains("run_in_background") || line.contains("\"Monitor\"") {
         if let Ok(message) = serde_json::from_str::<Value>(line.trim()) {
-            let content = message
-                .pointer("/message/content")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for block in content {
-                if block.get("type").and_then(Value::as_str) == Some("tool_use")
-                    && block.pointer("/input/run_in_background").and_then(Value::as_bool) == Some(true)
-                {
-                    if let Some(id) = block.get("id").and_then(Value::as_str) {
-                        started.push(id.to_string());
-                    }
+            for block in message.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
+                if let (Some(limit), Some(id)) = (background_limit(block), block.get("id").and_then(Value::as_str)) {
+                    started.push((id.to_string(), limit));
                 }
             }
         }
@@ -405,8 +422,8 @@ pub struct Live {
     /// read as a new one.
     interrupted: AtomicBool,
     last_used: Mutex<Instant>,
-    /// Background tasks Claude started (`run_in_background`) and has not heard the end of, by tool
-    /// use id: while one runs, Claude will wake up for it, so the process is not idle.
+    /// Background tasks Claude started (`run_in_background`, `Monitor`) and has not heard the end of, by tool use id, with
+    /// the time each is given: while one runs, Claude will wake up for it, so the process is not idle.
     background: Mutex<HashMap<String, Instant>>,
     pub controls: Controls,
     /// Held while a turn runs so background probes stay out of its way.
@@ -586,8 +603,8 @@ impl Live {
             return;
         }
         if let Ok(mut background) = self.background.lock() {
-            for id in started {
-                background.insert(id, Instant::now());
+            for (id, limit) in started {
+                background.insert(id, Instant::now() + limit);
             }
             for id in finished {
                 background.remove(&id);
@@ -598,7 +615,7 @@ impl Live {
     /// Whether a background task Claude started may still be running.
     pub fn has_background_work(&self) -> bool {
         self.background.lock().is_ok_and(|mut background| {
-            background.retain(|_, since| since.elapsed() < BACKGROUND_TASK_LIMIT);
+            background.retain(|_, until| *until > Instant::now());
             !background.is_empty()
         })
     }
@@ -836,7 +853,14 @@ mod tests {
     #[test]
     fn background_tasks_are_tracked_from_start_to_notification() {
         let start = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"npm run dev","run_in_background":true}},{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"ls"}}]}}"#;
-        assert_eq!(super::background_changes(start), (vec!["toolu_1".to_string()], vec![]));
+        assert_eq!(super::background_changes(start), (vec![("toolu_1".to_string(), super::BACKGROUND_TASK_LIMIT)], vec![]));
+        // A monitor says how long it watches; an idle process would take it down.
+        let watch = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"m1","name":"Monitor","input":{"command":"x","timeout_ms":1800000}},{"type":"tool_use","id":"m2","name":"Monitor","input":{"command":"x","persistent":"false"}},{"type":"tool_use","id":"m3","name":"Monitor","input":{"command":"x","persistent":true}}]}}"#;
+        assert_eq!(super::background_changes(watch).0, vec![
+            ("m1".to_string(), Duration::from_secs(31 * 60)),
+            ("m2".to_string(), Duration::from_secs(6 * 60)),
+            ("m3".to_string(), super::BACKGROUND_TASK_LIMIT),
+        ]);
         let end = r#"{"type":"user","message":{"content":"<task-notification>
 <task-id>b1</task-id>
 <tool-use-id>toolu_1</tool-use-id>

@@ -5,6 +5,7 @@
   import { normalizeBackdrop } from "$lib/appearance";
   import { activeLook, guideLooks, keepOwnLook, lookPatch, type AppearanceLook } from "$lib/appearanceLooks";
   import BrandIcon from "$lib/BrandIcon.svelte";
+  import { normalizeComposerTriggers } from "$lib/composerTriggers";
   import type { GitEventInfo } from "$lib/gitEvents";
   import GitEventChips from "$lib/GitEventChips.svelte";
   import type { IntegrationDiagnostic, IntegrationStatus, Preferences } from "$lib/domain";
@@ -50,6 +51,7 @@
 
   const language = $derived<Language>(preferences.language);
   const tr = (english: string, portuguese: string) => (language === "pt-BR" ? portuguese : english);
+  const triggers = $derived(normalizeComposerTriggers(preferences.composerTriggers));
   const steps = ["welcome", "look", "agents", "github", "ready"] as const;
   let index = $state(0);
   let forward = $state(true);
@@ -128,12 +130,12 @@
       {#if step === "welcome"}
         <p class="lead">{tr("Lume keeps an eye on every AI coding agent on your computer, so you always know who is working, who is waiting and who needs you.", "O Lume acompanha todos os agentes de IA do seu computador, para você saber quem está trabalhando, quem está esperando e quem precisa de você.")}</p>
         {@render points([
-          { icon: "agents", title: tr("See every session", "Veja todas as sessões"), text: tr("Claude Code, Codex, Gemini, OpenCode and more, in one place.", "Claude Code, Codex, Gemini, OpenCode e mais, em um só lugar.") },
+          { icon: "agents", title: tr("See every session", "Veja todas as sessões"), text: tr("Claude Code, Codex, Antigravity, OpenCode and more, in one place.", "Claude Code, Codex, Antigravity, OpenCode e mais, em um só lugar.") },
           { icon: "companions", title: tr("Answer without switching windows", "Responda sem trocar de janela"), text: tr("Approve permissions, reply to questions and send prompts from Lume.", "Aprove permissões, responda perguntas e envie prompts pelo Lume.") },
-          { icon: "shield", title: tr("Everything stays on your computer", "Tudo fica no seu computador"), text: tr("No account, and nothing is sent to the cloud.", "Sem conta, e nada é enviado para a nuvem.") },
+          { icon: "shield", title: tr("Everything stays on your computer", "Tudo fica no seu computador"), text: tr("No account and no telemetry. Access from outside your network is off until you turn it on.", "Sem conta e sem telemetria. O acesso de fora da sua rede só existe se você ligar.") },
         ])}
       {:else if step === "look"}
-        <p class="lead">{tr("Lume wears it right away. There are more looks in Settings → Appearance, and you can change it whenever you like.", "O Lume muda na hora. Em Configurações → Aparência há outros visuais, e dá para trocar quando quiser.")}</p>
+        <p class="lead">{tr("Lume wears it right away. There are more looks in Settings → Appearance, and you can change it whenever you like.", "O Lume muda na hora. Em Ajustes → Aparência há outros visuais, e dá para trocar quando quiser.")}</p>
         <div class="modes" role="radiogroup" aria-label={tr("Color mode", "Modo de cores")}>
           {#each modes as mode (mode.icon)}
             {@const on = (preferences.darkMode ?? undefined) === mode.value}
@@ -150,7 +152,7 @@
           {/each}
         </div>
       {:else if step === "agents"}
-        <p class="lead">{tr("Install the CLIs you want to use, then connect them so Lume can follow their sessions. You can do this later in Settings.", "Instale as CLIs que quer usar e conecte-as para o Lume acompanhar as sessões. Você pode fazer isso depois nas configurações.")}</p>
+        <p class="lead">{tr("Install the CLIs you want to use, then connect them so Lume can follow their sessions. You can do this later in Settings.", "Instale as CLIs que quer usar e conecte-as para o Lume acompanhar as sessões. Você pode fazer isso depois nos ajustes.")}</p>
         <AgentSetupCards {language} {integrations} {plans} {diagnostics} {configuring} {diagnosing} only="agents" compact {onInstall} {onConnect} {onDisconnect} {onTest} />
       {:else if step === "github"}
         <p class="lead">{tr("Optional. With the GitHub CLI, Lume shows previews of pull requests and issues in the chat and can commit your changes.", "Opcional. Com o GitHub CLI, o Lume mostra prévias de pull requests e issues no chat e consegue commitar suas mudanças.")}</p>
@@ -164,15 +166,16 @@
           {#if connected.length}
             {tr(`${connected.length} agent${connected.length === 1 ? "" : "s"} connected.`, `${connected.length} agente${connected.length === 1 ? "" : "s"} conectado${connected.length === 1 ? "" : "s"}.`)}
           {:else if installedCount}
-            {tr("You have agents installed but none connected yet. Connect them in Settings → Agents.", "Você tem agentes instalados, mas nenhum conectado ainda. Conecte em Configurações → Agentes.")}
+            {tr("You have agents installed but none connected yet. Connect them in Settings → Agents.", "Você tem agentes instalados, mas nenhum conectado ainda. Conecte em Ajustes → Agentes.")}
           {:else}
-            {tr("No agent yet. Install one in Settings → Agents whenever you like.", "Nenhum agente ainda. Instale um em Configurações → Agentes quando quiser.")}
+            {tr("No agent yet. Install one in Settings → Agents whenever you like.", "Nenhum agente ainda. Instale um em Ajustes → Agentes quando quiser.")}
           {/if}
         </p>
         {@render points([
-          { icon: "interface", title: tr("Open the panel", "Abra o painel"), text: tr("Click the capsule at the top of the screen. You can drag it anywhere.", "Clique na cápsula no topo da tela. Você pode arrastá-la para qualquer lugar.") },
-          { icon: "agents", title: tr("Chat with your agents", "Converse com seus agentes"), text: tr("Open the Workspace to run several agents side by side. Type @ to reference files and / for commands.", "Abra o Workspace para rodar vários agentes lado a lado. Digite @ para citar arquivos e / para comandos.") },
-          { icon: "preferences", title: tr("Come back anytime", "Volte quando quiser"), text: tr("Settings → Agents lets you install, connect or test any agent, and reopen this guide.", "Configurações → Agentes permite instalar, conectar ou testar qualquer agente e reabrir este guia.") },
+          { icon: "interface", title: tr("Open the panel", "Abra o painel"), text: tr("Click the capsule; drag it anywhere you like.", "Clique na cápsula; arraste para onde quiser.") },
+          { icon: "agents", title: tr("Chat with your agents", "Converse com seus agentes"), text: tr(`Side by side, in the Workspace. Type ${triggers.files} for files, ${triggers.chats} for other chats and ${triggers.commands} for commands.`, `Lado a lado, no Workspace. Digite ${triggers.files} para arquivos, ${triggers.chats} para outros chats e ${triggers.commands} para comandos.`) },
+          { icon: "mobile", title: tr("Use it from your phone", "Use pelo celular"), text: tr("Pair it in Settings → Mobile access.", "Pareie em Ajustes → Acesso mobile.") },
+          { icon: "preferences", title: tr("Come back anytime", "Volte quando quiser"), text: tr("This guide stays in Settings → Agents.", "Este guia fica em Ajustes → Agentes.") },
         ])}
       {/if}
     </div>

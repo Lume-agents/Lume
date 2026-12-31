@@ -3637,8 +3637,8 @@
         <button class:active={extensionsOpen} class="inspector-button" data-tour="extensions" type="button" title={tr("Extensions", "Extensões")} aria-label={tr("Extensions", "Extensões")} aria-pressed={extensionsOpen} onclick={() => showExtensions(!extensionsOpen)}><WorkspaceHeaderIcon name="extensions" size={22} /></button>
         <button class:active={inspectorOpen && !stageTakeover} class="inspector-button" data-tour="inspector" type="button" title={tr("Toggle inspector", "Alternar inspector")} aria-label={tr("Toggle inspector", "Alternar inspector")} aria-pressed={inspectorOpen && !stageTakeover} onclick={() => { if (stageTakeover) { showWorkflowBoard(false); showExtensions(false); showNotes(false); showAutomations(false); if (!inspectorOpen) toggleInspector(); } else toggleInspector(); }}><WorkspaceHeaderIcon name="inspector" size={23} /></button>
         <button class:active={boardOpen} class="inspector-button" data-tour="board" type="button" title={tr("Workflow board", "Board de workflow")} aria-label={tr("Workflow board", "Board de workflow")} aria-pressed={boardOpen} onclick={() => showWorkflowBoard(!boardOpen)}><WorkspaceHeaderIcon name="workflow" size={22} /></button>
-        <button class:active={notesOpen} class="inspector-button" type="button" title={tr("Notes", "Notas")} aria-label={tr("Notes", "Notas")} aria-pressed={notesOpen} onclick={() => showNotes(!notesOpen)}><WorkspaceHeaderIcon name="notes" size={22} /></button>
-        <button class:active={automationsOpen} class="inspector-button" type="button" title={tr("Automations (Scheduled tasks)", "Automações (Tarefas agendadas)")} aria-label={tr("Automations", "Automações")} aria-pressed={automationsOpen} onclick={() => showAutomations(!automationsOpen)}><WorkspaceHeaderIcon name="automations" size={22} /></button>
+        <button class:active={notesOpen} class="inspector-button" data-tour="notes" type="button" title={tr("Notes", "Notas")} aria-label={tr("Notes", "Notas")} aria-pressed={notesOpen} onclick={() => showNotes(!notesOpen)}><WorkspaceHeaderIcon name="notes" size={22} /></button>
+        <button class:active={automationsOpen} class="inspector-button" data-tour="automations" type="button" title={tr("Automations (Scheduled tasks)", "Automações (Tarefas agendadas)")} aria-label={tr("Automations", "Automações")} aria-pressed={automationsOpen} onclick={() => showAutomations(!automationsOpen)}><WorkspaceHeaderIcon name="automations" size={22} /></button>
       {#if headerControl === null}
       <div class="header-utilities">
         <button class:active={settingsOpen} class="settings-button" data-tour="settings" type="button" title={tr("Workspace settings", "Ajustes do Workspace")} aria-label={tr("Workspace settings", "Ajustes do Workspace")} aria-expanded={settingsOpen} onclick={() => settingsOpen ? closeSettings() : void openSettings()}><WorkspaceHeaderIcon name="settings" size={22} /></button>
@@ -4727,7 +4727,7 @@
     <MacosAutomationDialog {language} onClose={() => { automationRequired = false; }} />
   {/if}
   {#if activeTour}
-    <GuidedTour steps={activeTour === "board" ? boardTour : workspaceTour} {language} onPrepare={prepareTourStep} onDone={finishTour} />
+    <GuidedTour steps={activeTour === "board" ? boardTour : workspaceTour(resolvedComposerTriggers)} {language} onPrepare={prepareTourStep} onDone={finishTour} />
   {/if}
 </main>
 

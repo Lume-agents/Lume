@@ -1,11 +1,11 @@
 <script lang="ts" module>
-  export type TourDemoName = "orb-approve" | "orb-dock" | "orb-capsule";
+  export type TourDemoName = "orb-approve" | "orb-dock" | "orb-capsule" | "panes" | "diff" | "handoff" | "build" | "phone" | "scene";
 </script>
 
 <script lang="ts">
   import type { Language } from "$lib/i18n";
 
-  // Small looping drawings of a gesture, for surfaces too small for a recorded clip (the Orb).
+  // Small looping drawings of a gesture, in the colors in use, so they never show an older Lume.
   let { name, language = "en" } = $props<{ name: TourDemoName; language?: Language }>();
   const pt = $derived(language === "pt-BR");
 </script>
@@ -33,6 +33,43 @@
     {/each}
     <i class="link link-0"></i><i class="link link-1"></i>
     <i class="baton"></i>
+  {:else if name === "panes"}
+    <div class="window">
+      <div class="side">{#each [0, 1, 2] as row (row)}<span class="chip chip-{row}"><i class="avatar"></i><b></b></span>{/each}</div>
+      <div class="chat chat-a"><span class="line l1"></span><span class="line l2"></span><span class="line l3"></span><i class="box"></i></div>
+      <div class="chat chat-b"><span class="line l3"></span><span class="line l1"></span><span class="line l2"></span><i class="box"></i></div>
+    </div>
+    <span class="chip carried"><i class="avatar"></i><b></b></span>
+    <i class="cursor"></i>
+  {:else if name === "diff"}
+    <div class="sheet">
+      <span class="step"><i></i>npm run check</span>
+      <span class="step file"><i></i>Navigation.svelte<em>+3</em><em class="less">−1</em></span>
+      <div class="lines">
+        <code>&lt;nav class="menu"&gt;</code>
+        <code class="del">− &lt;ul&gt;</code>
+        <code class="add">+ &lt;button&gt;Menu&lt;/button&gt;</code>
+        <code class="add">+ &lt;ul hidden=&#123;!isOpen&#125;&gt;</code>
+      </div>
+    </div>
+    <i class="cursor"></i>
+  {:else if name === "handoff" || name === "build"}
+    <i class="wire wire-0"></i><i class="wire wire-1"></i>
+    {#each pt ? ["Planejar", "Implementar", "Revisar"] : ["Plan", "Build", "Review"] as role, card (card)}
+      <div class="card card-{card}"><i class="avatar"></i><strong>{role}</strong><b></b><em class="state"></em></div>
+    {/each}
+    {#if name === "handoff"}<i class="parcel"></i>{:else}<i class="cursor"></i>{/if}
+  {:else if name === "phone"}
+    <div class="desk"><div class="desk-bar"></div><span class="line l1"></span><span class="line l2"></span><span class="line l3"></span></div>
+    {#each [0, 1, 2] as dot (dot)}<i class="signal signal-{dot}"></i>{/each}
+    <div class="handset">
+      <i class="notch"></i>
+      <span class="line l1"></span><span class="line l2"></span>
+      <div class="request"><strong>{pt ? "Precisa de você" : "Needs you"}</strong><i>{pt ? "Permitir" : "Allow"}</i></div>
+    </div>
+  {:else if name === "scene"}
+    <div class="sky"><i class="moon"></i>{#each [0, 1, 2, 3, 4, 5] as star (star)}<i class="star star-{star}"></i>{/each}<i class="hill hill-back"></i><i class="hill hill-front"></i><i class="fire"></i></div>
+    <div class="glass"><span class="line l1"></span><span class="line l2"></span><span class="line l3"></span><i class="box"></i></div>
   {:else}
     <div class="shell">
       <div class="panel-lines"><b></b><b></b><b></b></div>
@@ -113,5 +150,97 @@
   @keyframes badge { 0%, 40% { opacity: 0; transform: scale(.4); } 46% { opacity: 1; transform: scale(1.15); } 50%, 76% { opacity: 1; transform: none; } 82%, 100% { opacity: 0; } }
   @keyframes caption { 0%, 44% { opacity: 0; } 50%, 74% { opacity: 1; } 80%, 100% { opacity: 0; } }
 
-  @media (prefers-reduced-motion: reduce) { .demo :global(*) { animation: none !important; } .ask, .link, .badge, .caption { opacity: 1; transform: none; } }
+  /* Dragging an agent from the list to the side of a chat. */
+  .window { position: absolute; inset: 10% 8%; display: flex; gap: 6px; padding: 6px; border: 1px solid var(--c-line); border-radius: 11px; background: color-mix(in srgb, var(--c-raised) 80%, #0b120e); box-shadow: 0 10px 26px rgba(0, 0, 0, .3); }
+  .side { width: 24%; flex: 0 0 auto; display: grid; align-content: start; gap: 6px; padding-top: 4px; }
+  .chip { height: 24px; padding: 0 5px; display: flex; align-items: center; gap: 5px; border-radius: 7px; }
+  .chip .avatar { width: 14px; height: 14px; border-radius: 5px; }
+  .chip b { width: 55%; height: 4px; border-radius: 2px; background: var(--c-muted); opacity: .6; }
+  .chip-0 { background: color-mix(in srgb, var(--c-accent) 16%, transparent); }
+  .chip-1 .avatar, .carried .avatar { background: #e2c66d; }
+  .chip-2 .avatar { background: #b49ae8; }
+  .chat { position: relative; min-width: 0; flex: 1 1 0; padding: 4px 9px; overflow: hidden; border: 1px solid var(--c-line); border-radius: 8px; background: var(--c-raised); }
+  .chat .box, .glass .box { position: absolute; right: 8px; bottom: 8px; left: 8px; height: 16px; border: 1px solid var(--c-line); border-radius: 6px; }
+  .chat-b { margin-left: -6px; flex-grow: 0; padding-inline: 0; border-color: var(--c-accent); opacity: 0; animation: pane 6.5s infinite cubic-bezier(.2, .8, .2, 1); }
+  .carried { position: absolute; left: 11%; top: 31%; width: 20%; border: 1px solid var(--c-accent); background: var(--c-raised); box-shadow: 0 8px 18px rgba(0, 0, 0, .35); opacity: 0; animation: carry 6.5s infinite; }
+  .demo-panes .cursor { animation: carry-cursor 6.5s infinite; }
+  @keyframes pane { 0%, 44% { flex-grow: 0; margin-left: -6px; padding-inline: 0; opacity: 0; } 58%, 92% { flex-grow: 1; margin-left: 0; padding-inline: 9px; opacity: 1; } 100% { flex-grow: 0; margin-left: -6px; padding-inline: 0; opacity: 0; } }
+  @keyframes carry { 0%, 14% { left: 11%; top: 31%; opacity: 0; } 18% { left: 11%; top: 31%; opacity: 1; } 42% { left: 66%; top: 42%; opacity: 1; } 50%, 100% { left: 66%; top: 42%; opacity: 0; } }
+  @keyframes carry-cursor { 0% { left: 36%; top: 70%; } 14%, 18% { left: 24%; top: 38%; } 42%, 60% { left: 79%; top: 49%; opacity: 1; } 72%, 100% { left: 79%; top: 49%; opacity: 0; } }
+
+  /* Opening the diff of an edited file. */
+  .sheet { position: absolute; top: 12%; left: 14%; right: 14%; display: grid; gap: 7px; }
+  .step { height: 26px; padding: 0 9px; display: flex; align-items: center; gap: 7px; border: 1px solid var(--c-line); border-radius: 8px; color: var(--c-strong); background: var(--c-raised); font: 600 11px/1 var(--lume-font-code, monospace); }
+  .step > i { width: 8px; height: 8px; border-radius: 3px; background: var(--c-muted); }
+  .step em { color: var(--c-accent); font-style: normal; }
+  .step em:first-of-type { margin-left: auto; }
+  .step em.less, .lines .del { color: #d0726a; }
+  .step.file > i { background: #e0703c; }
+  .step.file { animation: tapped 6s infinite; }
+  .lines { padding: 7px 9px; display: grid; gap: 2px; overflow: hidden; border: 1px solid var(--c-line); border-radius: 8px; background: var(--c-raised); opacity: 0; clip-path: inset(0 0 100% 0 round 8px); animation: unfold 6s infinite cubic-bezier(.2, .8, .2, 1); }
+  .lines code { padding: 2px 5px; border-radius: 4px; color: var(--c-muted); font: 10.5px/1.4 var(--lume-font-code, monospace); white-space: nowrap; }
+  .lines .del { background: color-mix(in srgb, #d0726a 14%, transparent); }
+  .lines .add { color: var(--c-accent); background: color-mix(in srgb, var(--c-accent) 14%, transparent); }
+  .demo-diff .cursor { animation: open-cursor 6s infinite; }
+  @keyframes tapped { 0%, 24% { border-color: var(--c-line); } 28%, 88% { border-color: var(--c-accent); } 100% { border-color: var(--c-line); } }
+  @keyframes unfold { 0%, 28% { opacity: 0; clip-path: inset(0 0 100% 0 round 8px); } 42%, 88% { opacity: 1; clip-path: inset(0 0 0 0 round 8px); } 96%, 100% { opacity: 0; clip-path: inset(0 0 100% 0 round 8px); } }
+  @keyframes open-cursor { 0% { left: 74%; top: 86%; opacity: 1; } 22% { left: 48%; top: 33%; transform: none; } 26% { left: 48%; top: 33%; transform: scale(.82); } 30%, 44% { left: 48%; top: 33%; transform: none; opacity: 1; } 54%, 100% { left: 48%; top: 33%; opacity: 0; } }
+
+  /* Steps of a workflow: the work going from one to the next, and the cards being placed and connected. */
+  .card { position: absolute; top: 28%; width: 23%; height: 44%; padding-bottom: 6px; display: grid; justify-items: center; align-content: center; gap: 6px; border: 1px solid var(--c-line); border-radius: 11px; background: var(--c-raised); box-shadow: 0 8px 20px rgba(0, 0, 0, .28); }
+  .card strong { color: var(--c-strong); font: 700 11px/1.2 var(--lume-font-ui, Inter, sans-serif); }
+  .card > b { width: 46%; height: 4px; border-radius: 2px; background: var(--c-muted); opacity: .4; }
+  .card .state { position: absolute; top: 7px; right: 7px; background: color-mix(in srgb, var(--c-muted) 50%, transparent); }
+  .card-0 { left: 6%; } .card-1 { left: 38.5%; } .card-2 { left: 71%; }
+  .card-1 .avatar { background: #8fc0ea; }
+  .card-2 .avatar { background: #e2c66d; }
+  .wire { position: absolute; top: calc(50% - 1px); width: 9.5%; height: 2px; background: color-mix(in srgb, var(--c-accent) 55%, var(--c-line)); }
+  .wire-0 { left: 29%; } .wire-1 { left: 61.5%; }
+  .parcel { position: absolute; top: calc(50% - 5px); left: 28%; width: 10px; height: 10px; border-radius: 50%; background: var(--c-accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--c-accent) 24%, transparent); opacity: 0; animation: parcel 7s infinite; }
+  .demo-handoff .card-0 { animation: turn-0 7s infinite; } .demo-handoff .card-0 .state { animation: done-0 7s infinite; }
+  .demo-handoff .card-1 { animation: turn-1 7s infinite; } .demo-handoff .card-1 .state { animation: done-1 7s infinite; }
+  .demo-handoff .card-2 { animation: turn-2 7s infinite; } .demo-handoff .card-2 .state { animation: done-2 7s infinite; }
+  @keyframes parcel { 0%, 24% { left: 28%; opacity: 0; } 27% { left: 28%; opacity: 1; } 34% { left: 37%; opacity: 1; } 36%, 54% { left: 60%; opacity: 0; } 57% { left: 60%; opacity: 1; } 64% { left: 70%; opacity: 1; } 66%, 100% { left: 70%; opacity: 0; } }
+  @keyframes turn-0 { 0%, 25% { border-color: var(--c-accent); } 29%, 97% { border-color: var(--c-line); } 100% { border-color: var(--c-accent); } }
+  @keyframes turn-1 { 0%, 34% { border-color: var(--c-line); } 38%, 55% { border-color: var(--c-accent); } 59%, 100% { border-color: var(--c-line); } }
+  @keyframes turn-2 { 0%, 64% { border-color: var(--c-line); } 68%, 86% { border-color: var(--c-accent); } 90%, 100% { border-color: var(--c-line); } }
+  @keyframes done-0 { 0%, 24% { background: var(--c-amber); } 27%, 96% { background: var(--c-accent); } 100% { background: var(--c-amber); } }
+  @keyframes done-1 { 0%, 34% { background: color-mix(in srgb, var(--c-muted) 50%, transparent); } 38%, 54% { background: var(--c-amber); } 57%, 96% { background: var(--c-accent); } 100% { background: color-mix(in srgb, var(--c-muted) 50%, transparent); } }
+  @keyframes done-2 { 0%, 64% { background: color-mix(in srgb, var(--c-muted) 50%, transparent); } 68%, 85% { background: var(--c-amber); } 88%, 96% { background: var(--c-accent); } 100% { background: color-mix(in srgb, var(--c-muted) 50%, transparent); } }
+  .demo-build .card-2 { animation: place 7s infinite cubic-bezier(.2, .8, .2, 1); }
+  .demo-build .wire-1 { transform-origin: left; animation: connect 7s infinite; }
+  .demo-build .cursor { animation: build-cursor 7s infinite; }
+  @keyframes place { 0%, 6% { opacity: 0; transform: translate(-70%, 60%) scale(.7); } 12% { opacity: 1; transform: translate(-60%, 50%) scale(.8); } 32%, 92% { opacity: 1; transform: none; } 100% { opacity: 0; transform: none; } }
+  @keyframes connect { 0%, 50% { transform: scaleX(0); } 66%, 92% { transform: scaleX(1); opacity: 1; } 100% { transform: scaleX(1); opacity: 0; } }
+  @keyframes build-cursor { 0%, 6% { left: 60%; top: 88%; } 32% { left: 83%; top: 62%; } 46%, 50% { left: 61%; top: 50%; } 66%, 76% { left: 71%; top: 50%; opacity: 1; } 86%, 100% { left: 71%; top: 50%; opacity: 0; } }
+
+  /* The computer and the phone on the same chat. */
+  .desk { position: absolute; left: 12%; top: 20%; width: 42%; height: 58%; padding: 0 10px; border: 1px solid var(--c-line); border-radius: 10px; background: var(--c-raised); box-shadow: 0 10px 24px rgba(0, 0, 0, .3); }
+  .desk-bar { height: 15%; margin: 0 -10px 4px; border-bottom: 1px solid var(--c-line); }
+  .handset { position: absolute; right: 13%; top: 9%; width: 21%; height: 82%; padding: 12px 7px 0; border: 1.5px solid color-mix(in srgb, var(--c-strong) 32%, transparent); border-radius: 13px; background: var(--c-raised); box-shadow: 0 10px 24px rgba(0, 0, 0, .35); }
+  .notch { position: absolute; top: 5px; left: 50%; width: 22px; height: 3px; border-radius: 3px; background: var(--c-muted); opacity: .5; transform: translateX(-50%); }
+  .request { position: absolute; right: 5px; bottom: 7px; left: 5px; padding: 7px 5px; display: grid; justify-items: center; gap: 6px; border: 1px solid color-mix(in srgb, var(--c-amber) 50%, var(--c-line)); border-radius: 8px; opacity: 0; animation: request 6s infinite; }
+  .request strong { color: var(--c-amber); font: 700 10px/1.15 var(--lume-font-ui, Inter, sans-serif); text-align: center; }
+  .request i { padding: 4px 8px; border-radius: 5px; color: #0d1a13; background: var(--c-accent); font: 700 10px/1 var(--lume-font-ui, Inter, sans-serif); font-style: normal; animation: request-press 6s infinite; }
+  .signal { position: absolute; top: calc(50% - 3px); width: 6px; height: 6px; border-radius: 50%; background: var(--c-accent); opacity: .2; animation: signal 1.5s infinite; }
+  .signal-0 { left: 56.5%; } .signal-1 { left: 59.3%; animation-delay: .2s; } .signal-2 { left: 62.1%; animation-delay: .4s; }
+  @keyframes signal { 0%, 60%, 100% { opacity: .2; } 25% { opacity: 1; } }
+  @keyframes request { 0%, 22% { opacity: 0; transform: translateY(8px); } 30%, 66% { opacity: 1; transform: none; } 74%, 100% { opacity: 0; transform: translateY(6px); } }
+  @keyframes request-press { 0%, 56% { filter: none; transform: none; } 60% { filter: brightness(1.3); transform: scale(.93); } 64%, 100% { filter: none; transform: none; } }
+
+  /* A scene behind the chat, changing color. */
+  .sky { position: absolute; inset: 0; background: linear-gradient(#16213d, #3c3a63 60%, #6d4a63); animation: dusk 9s infinite; }
+  .moon { position: absolute; top: 14%; right: 12%; width: 22px; height: 22px; background: #f3e7c3; box-shadow: 0 0 0 6px rgba(243, 231, 195, .12); }
+  .star { position: absolute; width: 3px; height: 3px; background: #fff; opacity: .7; animation: twinkle 3s steps(2) infinite; }
+  .star-0 { left: 8%; top: 14%; } .star-1 { left: 19%; top: 30%; animation-delay: .5s; } .star-2 { left: 42%; top: 9%; animation-delay: 1s; } .star-3 { left: 62%; top: 12%; animation-delay: 1.5s; } .star-4 { left: 92%; top: 42%; animation-delay: 2s; } .star-5 { left: 5%; top: 46%; animation-delay: 2.4s; }
+  .hill { position: absolute; right: 0; bottom: 0; left: 0; }
+  .hill-back { height: 42%; background: #2a3558; clip-path: polygon(0 60%, 12% 60%, 12% 40%, 24% 40%, 24% 20%, 38% 20%, 38% 44%, 58% 44%, 58% 24%, 70% 24%, 70% 6%, 84% 6%, 84% 34%, 100% 34%, 100% 100%, 0 100%); }
+  .hill-front { height: 22%; background: #18203a; clip-path: polygon(0 30%, 18% 30%, 18% 0, 34% 0, 34% 34%, 72% 34%, 72% 12%, 100% 12%, 100% 100%, 0 100%); }
+  .fire { position: absolute; bottom: 14%; left: 9%; width: 8px; height: 12px; background: #ffb454; box-shadow: 0 0 14px 5px rgba(255, 160, 70, .45); animation: fire .8s steps(2) infinite; }
+  .glass { position: absolute; top: 17%; left: 27%; width: 46%; height: 66%; padding: 5px 12px; border: 1px solid rgba(255, 255, 255, .2); border-radius: 11px; background: color-mix(in srgb, var(--c-raised) 82%, transparent); }
+  @keyframes dusk { 0%, 36% { filter: none; } 46%, 86% { filter: hue-rotate(-75deg) saturate(1.1); } 96%, 100% { filter: none; } }
+  @keyframes twinkle { 0% { opacity: .85; } 100% { opacity: .25; } }
+  @keyframes fire { 0% { height: 12px; } 100% { height: 7px; } }
+
+  @media (prefers-reduced-motion: reduce) { .demo :global(*) { animation: none !important; } .ask, .link, .badge, .caption, .lines, .request { opacity: 1; clip-path: none; transform: none; } .chat-b { flex-grow: 1; margin-left: 0; padding-inline: 9px; opacity: 1; } }
 </style>

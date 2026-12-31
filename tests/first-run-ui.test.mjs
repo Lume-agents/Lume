@@ -94,6 +94,9 @@ await onPage({
   await next("GitHub CLI");
   await next("Tudo pronto");
   assert.match(await evaluate("document.querySelector('.lead').textContent"), /1 agente conectado\./);
+  assert.match(await evaluate("document.querySelector('.points').textContent"), /Digite # para arquivos, @ para outros chats e \/ para comandos/);
+  assert.equal(await evaluate("[...document.querySelectorAll('.points li')].at(-1).getBoundingClientRect().bottom <= document.querySelector('.onboarding footer').getBoundingClientRect().top"), true, "every point fits without scrolling");
+  await screenshot("ready");
   await evaluate("document.querySelector('.onboarding footer .primary').click()");
 
   // Then the Orb or the Workspace, each in the look just chosen.

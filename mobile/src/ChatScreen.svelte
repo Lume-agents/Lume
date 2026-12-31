@@ -20,6 +20,10 @@
   import { BoundedRenderCache } from "$lib/boundedRenderCache";
   import { displayText } from "$lib/i18n";
   import { usageGaugeGroups } from "$lib/usageGauges";
+  import { collectAgentAlerts } from "$lib/agentAlerts";
+  import { hasUsageAlertDismissal, usageAlertDismissals } from "$lib/usageAlertDismissals";
+  import UsageBanner from "$lib/UsageBanner.svelte";
+  import ChatInspector from "./ChatInspector.svelte";
   import { chatMentionHandle } from "$lib/promptMentions";
   import type { KnownMessageChat } from "$lib/richPromptModel";
   import ActivityTraceGroup from "$lib/ActivityTraceGroup.svelte";
@@ -100,6 +104,17 @@
   const newestMessageId = $derived(feed.findLast((item) => item.kind === "entry" && item.entry.activity.kind === "message")?.id ?? null);
   const usage = $derived(usageGaugeGroups(session?.rateLimits ?? [], client.language).flatMap((group) => group.gauges));
   const tightest = $derived(usage.length ? usage.reduce((low, gauge) => gauge.remaining < low.remaining ? gauge : low) : null);
+  let inspecting = $state(false);
+  // A limit leaves the warning when its window resets, so the warning is checked again as time passes.
+  let usageClock = $state(Date.now());
+  $effect(() => {
+    const timer = setInterval(() => (usageClock = Date.now()), 15_000);
+    return () => clearInterval(timer);
+  });
+  const usageNotices = $derived(session
+    ? collectAgentAlerts([session], client.language, Math.max(usageClock, session.updatedAt))
+      .filter((alert) => alert.usage && (alert.critical || !hasUsageAlertDismissal($usageAlertDismissals, alert.id)))
+    : []);
   const canStop = $derived(Boolean(session && client.canTerminate(session) && ["running", "permission_required"].includes(session.status)));
 
   // Subagents Codex and Oh My Pi start keep their own thread; each opens its timeline in a sheet.
@@ -184,9 +199,13 @@
           {/if}
         </small>
       </span>
-      {#if tightest}
-        <span class="usage" class:low={tightest.remaining <= 20} class:mid={tightest.remaining > 20 && tightest.remaining <= 50} style:--remaining={`${tightest.remaining * 3.6}deg`} title={tightest.title} role="img" aria-label={tightest.title}><b>{tightest.remaining}</b></span>
-      {/if}
+      <button class="inspect" type="button" aria-label={tightest ? `${client.tr("Open the Inspector", "Abrir o Inspector")} · ${tightest.title}` : client.tr("Open the Inspector", "Abrir o Inspector")} aria-haspopup="dialog" onclick={() => (inspecting = true)}>
+        {#if tightest}
+          <span class="usage" class:low={tightest.remaining <= 20} class:mid={tightest.remaining > 20 && tightest.remaining <= 50} class:out={tightest.remaining === 0} style:--remaining={`${tightest.remaining * 3.6}deg`}><b>{tightest.remaining}</b></span>
+        {:else}
+          <LumeIcon name="inspector" size={18} />
+        {/if}
+      </button>
       {#if canStop}
         <button class="stop" type="button" aria-label={session.capabilities?.canInterrupt ? client.tr("Interrupt", "Interromper") : client.tr("Stop agent", "Parar agente")} onclick={() => void client.stop(session)}><LumeIcon name="stop" size={16} /></button>
       {/if}
@@ -341,6 +360,11 @@
         <button class="latest" type="button" aria-label={client.tr("Scroll to latest", "Ir para o final")} onclick={scrollToLatest} transition:fly={{ y: 10, duration: 180, easing: cubicOut }}><LumeIcon name="arrow-down" size={18} /></button>
       {/if}
     </div>
+    {#if usageNotices.length}
+      <div class="usage-notice">
+        <UsageBanner alerts={usageNotices} language={client.language} onDismiss={(id) => usageAlertDismissals.dismiss(id)} />
+      </div>
+    {/if}
     <Composer {client} {session} />
   {:else}
     <div class="closed" in:fade>
@@ -383,6 +407,10 @@
   </div>
 {/if}
 
+{#if inspecting && session}
+  <ChatInspector {client} {session} onClose={() => (inspecting = false)} />
+{/if}
+
 {#if lightbox}
   <ImageLightbox src={lightbox.src} alt={lightbox.alt} load={lightbox.load} language={client.language} onclose={() => (lightbox = null)} />
 {/if}
@@ -410,6 +438,11 @@
   .usage b { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 50%; color: var(--workspace-strong); background: var(--workspace-sidebar); font-size: 10px; font-weight: 800; }
   .usage.mid { --tone: #d6a24d; }
   .usage.low { --tone: #d0645c; }
+  .usage.out { background: var(--tone); }
+  .usage.out b { color: var(--tone); }
+  .inspect { width: 40px; height: 40px; padding: 0; display: grid; place-items: center; flex: 0 0 auto; border: 0; border-radius: 12px; color: var(--workspace-muted); background: transparent; }
+  .usage-notice { padding: 0 12px; }
+  .usage-notice :global(.usage-close) { width: 34px; height: 34px; }
   .stop { width: 38px; height: 38px; display: grid; place-items: center; flex: 0 0 auto; border: 1px solid color-mix(in srgb, #d0645c 40%, var(--workspace-line)); border-radius: 12px; color: #d76e66; background: color-mix(in srgb, #d0645c 8%, transparent); }
   .subagents { padding: 8px 12px 0; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
   .subagent { height: 32px; padding: 0 11px; display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; border: 1px solid var(--workspace-line); border-radius: 999px; color: var(--workspace-strong); background: var(--workspace-raised); font-size: 12.5px; font-weight: 650; }

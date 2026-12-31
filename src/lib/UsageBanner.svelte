@@ -48,7 +48,7 @@
           <BrandIcon name={info.agent} size={14} />
           <span class="usage-text">
             <strong>{info.remaining === 0 ? tr("Limit reached", "Limite atingido") : tr(`${info.remaining}% left`, `${info.remaining}% restante`)}</strong>
-            <small>{info.agentLabel} · {info.windowLabel}{#if resetIn(info.resetsAt)} · {resetIn(info.resetsAt)}{/if}</small>
+            <small>{info.agentLabel} · {info.windowLabel}{#if resetIn(info.resetsAt)}{` · ${resetIn(info.resetsAt)}`}{/if}</small>
           </span>
           <span class="usage-meter" aria-hidden="true"><i></i></span>
           {#if !alert.critical}

@@ -106,6 +106,7 @@
   const compaction = $derived(normalizeContextCompaction(client.desktopContextCompaction));
 
   const sessionScopes = $derived(client.scopesForSession(session));
+  const checkingPermissions = $derived(client.tr("Checking with your computer what this phone can do…", "Consultando no computador o que este celular pode fazer…"));
   const sessionComputerId = $derived((session as { computerId?: string }).computerId ?? null);
   const canPrompt = $derived(Boolean(client.canPrompt(session)));
   const canTakeControl = $derived(sessionScopes.includes("prompt") && Boolean(session.capabilities?.canTakeControl));
@@ -759,7 +760,7 @@
           {/each}
         </div>
       {:else}
-        <p class="note">{client.tr("Approvals are off for this phone. Turn them on in Lume on your computer.", "As aprovações estão desligadas para este celular. Ative no Lume do computador.")}</p>
+        <p class="note">{!client.permissionsKnown(session) ? checkingPermissions : client.tr("Approvals are off for this phone. Turn them on in Lume on your computer.", "As aprovações estão desligadas para este celular. Ative no Lume do computador.")}</p>
       {/if}
     </section>
   {/if}
@@ -1067,7 +1068,7 @@
       </button>
     </form>
   {:else if !permission && !question}
-    <p class="unavailable">{sessionScopes.includes("prompt")
+    <p class="unavailable">{!client.permissionsKnown(session) ? checkingPermissions : sessionScopes.includes("prompt")
       ? client.tr("This session cannot receive messages from the phone.", "Esta sessão não recebe mensagens pelo celular.")
       : client.tr("Prompts are off for this phone. Turn them on in Lume on your computer.", "Os prompts estão desligados para este celular. Ative no Lume do computador.")}</p>
   {/if}

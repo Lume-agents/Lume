@@ -201,6 +201,8 @@ export class MobileClient {
   private realtimeListeners = false;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private polling = false;
+  private loadingDevice = false;
+  private deviceAskedAt = 0;
   private bannerTimer: ReturnType<typeof setTimeout> | undefined;
   private autoPairTimer: ReturnType<typeof setTimeout> | undefined;
   private previousStatuses = new Map<string, string>();
@@ -338,6 +340,12 @@ export class MobileClient {
 
   isComputerMonitored(id: string): boolean {
     return this.monitoredComputerIds.includes(id);
+  }
+
+  /** False until the computer says what this phone may do; until then nothing may be called turned off. */
+  permissionsKnown(session: HubSession | MobileSession): boolean {
+    const cid = (session as Partial<MobileSession>).computerId;
+    return Boolean((cid && this.computerDevices[cid]) || this.device);
   }
 
   scopesForSession(session: HubSession | MobileSession): string[] {
@@ -1872,13 +1880,28 @@ export class MobileClient {
     void this.poll();
   }
 
+  /** What this phone may do on the main computer. Kept as soon as it arrives: a list of chats that fails does not lose it. */
+  private async loadDevice(): Promise<Device> {
+    const computerId = this.activeComputerId;
+    const device: Device = await this.api("/api/v1/me");
+    if (computerId === this.activeComputerId) {
+      this.device = device;
+      if (computerId) this.computerDevices = { ...this.computerDevices, [computerId]: device };
+    }
+    return device;
+  }
+
+  /** The live connection brings only chats, so permissions that failed to load are asked for again here. */
+  private retryDevice() {
+    if (this.device || this.loadingDevice || !this.paired || Date.now() - this.deviceAskedAt < 3_000) return;
+    this.loadingDevice = true;
+    this.deviceAskedAt = Date.now();
+    void this.loadDevice().catch(() => undefined).finally(() => { this.loadingDevice = false; });
+  }
+
   async refresh({ silentConnecting = false } = {}) {
     try {
-      const [snapshot, device] = await Promise.all([this.api("/api/v1/snapshot"), this.api("/api/v1/me")]);
-      this.device = device;
-      if (this.activeComputerId) {
-        this.computerDevices = { ...this.computerDevices, [this.activeComputerId]: device };
-      }
+      const [snapshot, device] = await Promise.all([this.api("/api/v1/snapshot"), this.loadDevice()]);
       void this.syncActiveComputerMetadata(device);
       this.applySnapshot(snapshot);
       if (this.transport === "lan") void this.syncRelayRegistration();
@@ -1925,7 +1948,8 @@ export class MobileClient {
   private async poll() {
     if (!this.paired || this.polling) return;
     if (this.realtimeConnected) {
-      this.pollTimer = setTimeout(() => void this.poll(), 10_000);
+      this.retryDevice();
+      this.pollTimer = setTimeout(() => void this.poll(), this.device ? 10_000 : 3_000);
       return;
     }
     // While Android's native realtime service is actively connecting/reconnecting, let it finish quietly.
@@ -2073,6 +2097,7 @@ export class MobileClient {
     } else {
       this.connection = { state: "online", label: this.connectedLabel() };
       this.hideBanner("connection");
+      this.retryDevice();
     }
   }
 

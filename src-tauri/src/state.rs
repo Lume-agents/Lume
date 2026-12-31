@@ -5385,25 +5385,32 @@ fn explicit_response_targets(value: &str) -> Vec<String> {
             }
             remaining = &target[end + 1..];
         }
-        if !has_response_delivery_cue(line) {
-            continue;
-        }
+        let delivered = has_response_delivery_cue(line);
         let mut code = line;
         while let Some(start) = code.find('`') {
             let tail = &code[start + 1..];
             let Some(end) = tail.find('`') else {
                 break;
             };
-            push_response_target(&mut targets, &tail[..end]);
+            // A picture named by its full path is shown even when the line does not announce it.
+            if delivered || is_full_image_path(&tail[..end]) {
+                push_response_target(&mut targets, &tail[..end]);
+            }
             code = &tail[end + 1..];
         }
-        if !line.contains("](") {
+        if delivered && !line.contains("](") {
             if let Some((_, tail)) = line.split_once(':') {
                 push_response_target(&mut targets, tail);
             }
         }
     }
     targets
+}
+
+fn is_full_image_path(value: &str) -> bool {
+    let value = value.trim();
+    (Path::new(value).is_absolute() || looks_like_windows_path(value))
+        && response_file_mime(Path::new(value)).starts_with("image/")
 }
 
 fn has_response_delivery_cue(value: &str) -> bool {
@@ -8829,6 +8836,16 @@ mod tests {
             explicit_response_targets("Download: `/work/lume/output/package.zip`"),
             vec!["/work/lume/output/package.zip"]
         );
+    }
+
+    #[test]
+    fn a_full_image_path_in_a_reply_is_shown_without_a_delivery_cue() {
+        assert_eq!(
+            explicit_response_targets("The screens:\n- `/tmp/shot/chat.png`\n- `C:\\shot\\panel.JPG`"),
+            vec!["/tmp/shot/chat.png", "C:\\shot\\panel.JPG"]
+        );
+        // A relative image is part of the project being talked about, and other files still need the cue.
+        assert!(explicit_response_targets("See `static/logo.png` and `/work/lume/src/state.rs`.").is_empty());
     }
 
     #[test]

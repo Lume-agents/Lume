@@ -3,7 +3,7 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -103,6 +103,36 @@ pub fn lume_executable() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|error| error.to_string())
 }
 
+const CLAUDE_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The exit code and output of a command, or None when it takes longer than `limit`; it is ended then.
+fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Option<(Option<i32>, Vec<u8>)>> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let deadline = Instant::now() + limit;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Some(mut stdout) = child.stdout.take() {
+        // Read apart: a process it started can keep the output open after it ends.
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stdout.read_to_end(&mut bytes);
+            let _ = sender.send(bytes);
+        });
+    }
+    let answer = receiver.recv_timeout(limit).ok();
+    while let Some(bytes) = &answer {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some((status.code(), bytes.clone())));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(None)
+}
+
 pub fn ensure_claude_connected() -> Result<(), String> {
     if ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]
         .into_iter()
@@ -122,13 +152,17 @@ pub fn ensure_claude_connected() -> Result<(), String> {
     command.args(["auth", "status", "--json"]);
     #[cfg(target_os = "windows")]
     command.creation_flags(0x0800_0000);
-    let output = command
-        .output()
+    let answer = output_within(&mut command, CLAUDE_LOGIN_TIMEOUT)
         .map_err(|error| format!("Não foi possível verificar a conexão do Claude: {error}"))?;
-    let logged_in = serde_json::from_slice::<Value>(&output.stdout)
+    let Some((code, stdout)) = answer else {
+        // A check that never answers must not hold the message: without a login, Claude itself says so.
+        eprintln!("Claude Code login check: no answer in {CLAUDE_LOGIN_TIMEOUT:?}, going on without it");
+        return Ok(());
+    };
+    let logged_in = serde_json::from_slice::<Value>(&stdout)
         .ok()
         .and_then(|status| status["loggedIn"].as_bool());
-    match (output.status.code(), logged_in) {
+    match (code, logged_in) {
         (Some(0), Some(true)) => Ok(()),
         (Some(1), _) | (_, Some(false)) => Err(
             "AGENT_CONNECTION_REQUIRED:Claude Code não está conectado. Execute `claude auth login` e tente novamente."
@@ -4043,6 +4077,22 @@ pub(crate) fn code_command() -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_never_answers_is_ended_at_its_limit() {
+        let shell = |script: &str, limit| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            output_within(&mut command, limit).unwrap()
+        };
+        assert_eq!(shell("echo hi; exit 1", Duration::from_secs(5)), Some((Some(1), b"hi\n".to_vec())));
+        let started = Instant::now();
+        assert_eq!(shell("exec sleep 20", Duration::from_millis(100)), None);
+        // A process left behind with the output open does not hold it either.
+        assert_eq!(shell("sleep 3 & exit 0", Duration::from_millis(100)), None);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn claude_registry_names_the_conversation_a_process_holds() {

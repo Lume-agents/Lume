@@ -1,4 +1,10 @@
-use std::{fs, io::Read, path::Path};
+use std::{
+    fs,
+    io::Read,
+    path::Path,
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -203,7 +209,107 @@ pub fn open_session_source(
     }
 }
 
+/// How long the checks before a Claude prompt may take. Each has its own shorter limit; this one is for what none foresaw.
+const SEND_CHECKS_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(PartialEq)]
+enum SendStage {
+    Checking(&'static str),
+    /// From here on the prompt goes to the agent, so giving up could send it twice.
+    Committed,
+    GivenUp,
+}
+
+/// One prompt on its way to an agent. Until it is committed, the sender can give up knowing it will not go out later.
+struct SendAttempt(Mutex<SendStage>);
+
+impl SendAttempt {
+    fn new() -> Self {
+        Self(Mutex::new(SendStage::Checking("looking for a running Claude")))
+    }
+
+    fn stage(&self) -> std::sync::MutexGuard<'_, SendStage> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Names the check that is running, for the log.
+    fn step(&self, name: &'static str) {
+        let mut stage = self.stage();
+        if matches!(*stage, SendStage::Checking(_)) {
+            *stage = SendStage::Checking(name);
+        }
+    }
+
+    fn commit(&self) -> Result<(), String> {
+        let mut stage = self.stage();
+        if *stage == SendStage::GivenUp {
+            return Err("The sender gave up on this prompt".into());
+        }
+        *stage = SendStage::Committed;
+        Ok(())
+    }
+
+    /// The check it was stuck at, or None when the prompt is already going out.
+    fn give_up(&self) -> Option<&'static str> {
+        let mut stage = self.stage();
+        let SendStage::Checking(name) = *stage else { return None };
+        *stage = SendStage::GivenUp;
+        Some(name)
+    }
+}
+
+/// Runs a send apart from its caller, which gets an answer even if a check before the prompt never ends.
+fn send_within(
+    limit: Duration,
+    send: impl FnOnce(&SendAttempt) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let attempt = Arc::new(SendAttempt::new());
+    let (sender, receiver) = mpsc::channel();
+    let running = attempt.clone();
+    std::thread::Builder::new()
+        .name("lume-send-prompt".into())
+        .spawn(move || {
+            let _ = sender.send(send(&running));
+        })
+        .map_err(|error| error.to_string())?;
+    let ended = |_| "O envio do prompt terminou de forma inesperada".to_string();
+    match receiver.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ended(mpsc::RecvError)),
+        Err(mpsc::RecvTimeoutError::Timeout) => match attempt.give_up() {
+            Some(step) => {
+                eprintln!("Prompt not sent: stuck for {limit:?} at: {step}");
+                Err("O Claude Code não respondeu a tempo e a mensagem não foi enviada. Tente de novo.".into())
+            }
+            None => receiver.recv().map_err(ended)?,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn submit_prompt(
+    app: &AppHandle,
+    state: &AppState,
+    bridge: &CodexBridge,
+    browser: &BrowserControl,
+    session_id: &str,
+    prompt: &str,
+    attachments: Vec<PromptAttachmentInput>,
+    delivery: PromptDelivery,
+    allow_local_paths: bool,
+) -> Result<(), String> {
+    let (app, state, bridge, browser) = (app.clone(), state.clone(), bridge.clone(), browser.clone());
+    let (session_id, prompt) = (session_id.to_string(), prompt.to_string());
+    send_within(SEND_CHECKS_TIMEOUT, move |attempt| {
+        submit_prompt_attempt(
+            attempt, &app, &state, &bridge, &browser, &session_id, &prompt, attachments, delivery, allow_local_paths,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_prompt_attempt(
+    attempt: &SendAttempt,
     app: &AppHandle,
     state: &AppState,
     bridge: &CodexBridge,
@@ -223,6 +329,7 @@ pub fn submit_prompt(
     }
     // A session of another computer: the prompt goes back through the Relay, text only.
     if crate::remote_sessions::is_remote(session_id) {
+        attempt.commit()?;
         if !attachments.is_empty() {
             return Err("Images cannot be sent to a session on another computer yet".into());
         }
@@ -231,6 +338,10 @@ pub fn submit_prompt(
         return Ok(());
     }
     let session = state.connected_session(session_id)?;
+    // Only a Claude prompt has checks before it that can be given up on.
+    if session.agent != AgentKind::ClaudeCode || session.pending_question.is_some() {
+        attempt.commit()?;
+    }
     ensure_monitor_control_available(&session)?;
     if is_legacy_gemini_monitoring_only(&session.agent, &session.source) {
         return Err("A CLI legada do Gemini é somente monitorada pelo Lume".into());
@@ -303,6 +414,7 @@ pub fn submit_prompt(
         SessionStatus::Running | SessionStatus::PermissionRequired
     );
     let attachment_inputs = attachments.clone();
+    attempt.step("attachments");
     let attachments = prepare_prompt_attachments(app, attachments, allow_local_paths)?;
     let image_paths = attachments
         .iter()
@@ -321,6 +433,7 @@ pub fn submit_prompt(
         .collect::<Vec<_>>();
     let queued_for_later = is_running && delivery == PromptDelivery::Queue;
     let result = if is_running {
+        attempt.commit()?;
         if session.agent == AgentKind::ClaudeCode
             && session.control_origin == SessionControlOrigin::Lume
         {
@@ -377,7 +490,8 @@ pub fn submit_prompt(
                     // The turn ended without Lume hearing it: the message starts a new one.
                     Err(error) if is_no_active_prompt(&error) => {
                         state.mark_prompt_interrupted(session_id)?;
-                        return submit_prompt(
+                        return submit_prompt_attempt(
+                            attempt,
                             app,
                             state,
                             bridge,
@@ -564,7 +678,9 @@ pub fn submit_prompt(
             .collect::<Vec<_>>();
         let prompt = prompt_with_attachment_paths(prompt, &attachment_paths);
         if agent == IntegrationKind::Claude {
+            attempt.step("model and login check");
             let (request, permission_mode) = claude_launch_request(state, &session, &prompt)?;
+            attempt.commit()?;
             // Messages a cancel left queued stay paused until you send them.
             let recorded = if session.source != SessionSource::Web {
                 Some(state.record_prompt_activity_reversible(
@@ -3350,6 +3466,32 @@ pub fn compact_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_send_stuck_in_its_checks_gives_up_and_never_goes_out_later() {
+        let (release, held) = mpsc::channel::<()>();
+        let (told, outcome) = mpsc::channel();
+        let result = send_within(Duration::from_millis(50), move |attempt| {
+            let _ = held.recv();
+            let committed = attempt.commit();
+            told.send(committed.is_ok()).unwrap();
+            committed
+        });
+        assert!(result.unwrap_err().contains("não foi enviada"));
+        release.send(()).unwrap();
+        assert!(!outcome.recv().unwrap(), "a prompt given up on must not reach the agent");
+    }
+
+    #[test]
+    fn a_send_already_going_out_is_waited_for() {
+        let result = send_within(Duration::from_millis(20), |attempt| {
+            attempt.commit()?;
+            std::thread::sleep(Duration::from_millis(120));
+            Err("refused by the agent".into())
+        });
+        assert_eq!(result, Err("refused by the agent".to_string()));
+        assert_eq!(send_within(Duration::from_secs(5), |attempt| attempt.commit()), Ok(()));
+    }
 
     #[test]
     fn bounded_file_reads_stop_at_the_limit_and_reject_non_files() {
